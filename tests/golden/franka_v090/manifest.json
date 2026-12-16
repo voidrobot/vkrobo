@@ -1,0 +1,131 @@
+{
+  "schema_version": "1.0",
+  "upstream_tag": "v0.9.0",
+  "git_commit": "unknown",
+  "robot_cfg": "franka.yml",
+  "gpu_name": "NVIDIA GeForce RTX 5080 Laptop GPU",
+  "torch_version": "2.11.0+cu128",
+  "dof": 7,
+  "joint_names": [
+    "panda_joint1",
+    "panda_joint2",
+    "panda_joint3",
+    "panda_joint4",
+    "panda_joint5",
+    "panda_joint6",
+    "panda_joint7"
+  ],
+  "tool_frames": [
+    "panda_hand"
+  ],
+  "base_link": "panda_link0",
+  "tensors": {
+    "fk_q_input": {
+      "file": "fk_q_input.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        7
+      ],
+      "bytes": 112,
+      "sha256": "71dd7926a4ef4e81d6b9404636e9f125a0c5bdbb7bd4bb550e6c22d768c0cfbc"
+    },
+    "fk_tool_position": {
+      "file": "fk_tool_position.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1,
+        1,
+        3
+      ],
+      "bytes": 48,
+      "sha256": "438dce64414d1c53b9152887dc61b917dc5e883ea284ee117b98badc20a7e17b"
+    },
+    "fk_tool_quaternion_wxyz": {
+      "file": "fk_tool_quaternion_wxyz.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1,
+        1,
+        4
+      ],
+      "bytes": 64,
+      "sha256": "426dec338eceae4bca2d5d2ac19e2778cab84aeda71076fb6363bfbad0b3dddf"
+    },
+    "fk_robot_spheres": {
+      "file": "fk_robot_spheres.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1,
+        65,
+        4
+      ],
+      "bytes": 4160,
+      "sha256": "0a638d7e6aa6accbe319931ffda21901d95428e73e3629aa2f3437d370f56311"
+    },
+    "ik_goal_position": {
+      "file": "ik_goal_position.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        3
+      ],
+      "bytes": 48,
+      "sha256": "438dce64414d1c53b9152887dc61b917dc5e883ea284ee117b98badc20a7e17b"
+    },
+    "ik_goal_quaternion_wxyz": {
+      "file": "ik_goal_quaternion_wxyz.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        4
+      ],
+      "bytes": 64,
+      "sha256": "426dec338eceae4bca2d5d2ac19e2778cab84aeda71076fb6363bfbad0b3dddf"
+    },
+    "ik_solution_q": {
+      "file": "ik_solution_q.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1,
+        9
+      ],
+      "bytes": 144,
+      "sha256": "d02a5b4de0e061eab35626cd69091beaf95491e444d1ad053968f8b9c9825ebd"
+    },
+    "ik_success": {
+      "file": "ik_success.bin",
+      "dtype": "uint32",
+      "shape": [
+        4,
+        1
+      ],
+      "bytes": 16,
+      "sha256": "1b897dddd4c151e2a2e6e3e91b7ea0f7fc4fd5ed00ef1c9669e8566393a02586"
+    },
+    "ik_position_error": {
+      "file": "ik_position_error.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1
+      ],
+      "bytes": 16,
+      "sha256": "dacc58851a2975ae105a946e20da0fda53917e9eb25a09b5ac9f4332ee09eb02"
+    },
+    "ik_rotation_error": {
+      "file": "ik_rotation_error.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        1
+      ],
+      "bytes": 16,
+      "sha256": "5aaa5839e3289d5cd628117200c265bed223081e63459b0017000945173f2a52"
+    }
+  }
+}

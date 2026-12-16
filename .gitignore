@@ -16,6 +16,11 @@ __pycache__/
 # Distribution / packaging
 .Python
 build/
+build-*/
+cmake-build-*/
+out/
+*.spv
+compile_commands.json
 develop-eggs/
 dist/
 downloads/
@@ -156,6 +161,7 @@ docker/pkgs/*
 *.csv
 *.json
 !cpp_runtime/mapper/configs/small_mapper.json
+!tests/golden/**/*.json
 *.SLDPRT
 *.xacro
 *.gazebo
