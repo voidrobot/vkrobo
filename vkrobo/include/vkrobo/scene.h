@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace vkrobo {
@@ -33,9 +34,13 @@ struct alignas(16) CuboidObstacle {
   float full_x = 0.0f;
   float full_y = 0.0f;
   float full_z = 0.0f;
-  std::uint32_t enabled = 1u;  // uint32 (Adreno A623: VK_KHR_8bit_storage = NO)
+  std::uint32_t enabled = 1u;
+  std::uint32_t layer_mask = 1u;
+  std::uint32_t pad0 = 0u;
+  std::uint32_t pad1 = 0u;
+  std::uint32_t pad2 = 0u;
 };
-static_assert(sizeof(CuboidObstacle) == 48u);
+static_assert(sizeof(CuboidObstacle) == 64u);
 
 struct alignas(16) CapsuleObstacle {
   InvPose inv_pose;
@@ -48,9 +53,9 @@ struct alignas(16) CapsuleObstacle {
   float axis_z = 1.0f;
   float radius = 0.0f;
   std::uint32_t enabled = 1u;
+  std::uint32_t layer_mask = 1u;
   std::uint32_t pad0 = 0u;
   std::uint32_t pad1 = 0u;
-  std::uint32_t pad2 = 0u;
 };
 static_assert(sizeof(CapsuleObstacle) == 80u);
 
@@ -61,14 +66,15 @@ CapsuleObstacle make_capsule_obstacle(
     const std::array<float, 3>& base,
     const std::array<float, 3>& tip,
     float radius,
-    bool enabled = true) noexcept;
+    bool enabled = true,
+    std::uint32_t layer_mask = 1u) noexcept;
 
 struct alignas(16) CylinderObstacle {
   InvPose inv_pose;
   float radius = 0.0f;
   float height = 0.0f;
   std::uint32_t enabled = 1u;
-  std::uint32_t pad = 0u;
+  std::uint32_t layer_mask = 1u;
 };
 static_assert(sizeof(CylinderObstacle) == 48u);
 
@@ -81,7 +87,7 @@ struct alignas(16) VoxelGridHeader {
   std::uint32_t data_offset = 0u;
   float max_dist = 100.0f;
   std::uint32_t enabled = 1u;
-  std::uint32_t pad = 0u;
+  std::uint32_t layer_mask = 1u;
 };
 static_assert(sizeof(VoxelGridHeader) == 64u);
 
@@ -92,6 +98,95 @@ struct SceneData {
   std::vector<VoxelGridHeader> voxel_grids;
   // Flat C-order ESDF values (x * ny * nz + y * nz + z) concatenated across voxel_grids.
   std::vector<float> voxel_esdf_data;
+};
+
+enum class ObstacleKind : std::uint32_t {
+  kCuboid = 0u,
+  kCapsule = 1u,
+  kCylinder = 2u,
+  kVoxelGrid = 3u,
+};
+
+struct ObstacleHandle {
+  ObstacleKind kind = ObstacleKind::kCuboid;
+  std::uint32_t index = 0u;
+  bool valid = false;
+};
+
+struct SceneConfig {
+  std::uint32_t max_cuboids = 64u;
+  std::uint32_t max_capsules = 64u;
+  std::uint32_t max_cylinders = 32u;
+  std::uint32_t max_voxel_grids = 4u;
+  float max_esdf_distance = 100.0f;
+};
+
+// Persistent mutable Scene runtime with fixed capacities and monotonic version tracking
+// so Vulkan backends upload obstacle buffers only when mutated.
+class SceneRuntime {
+ public:
+  explicit SceneRuntime(const SceneConfig& cfg = SceneConfig{});
+  SceneRuntime(const SceneRuntime& other);
+  SceneRuntime& operator=(const SceneRuntime& other);
+  SceneRuntime(SceneRuntime&& other) noexcept;
+  SceneRuntime& operator=(SceneRuntime&& other) noexcept;
+
+  ObstacleHandle add_cuboid(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      const std::array<float, 3>& full_extents,
+      std::uint32_t layer_mask = 1u);
+
+  // Upstream maps spheres to zero-length capsules (scene_runtime.cpp:563-571).
+  ObstacleHandle add_sphere(
+      const std::array<float, 3>& position,
+      float radius,
+      std::uint32_t layer_mask = 1u);
+
+  ObstacleHandle add_capsule(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      const std::array<float, 3>& base,
+      const std::array<float, 3>& tip,
+      float radius,
+      std::uint32_t layer_mask = 1u);
+
+  ObstacleHandle add_cylinder(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      float radius,
+      float height,
+      std::uint32_t layer_mask = 1u);
+
+  ObstacleHandle add_voxel_grid(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      std::int32_t nx,
+      std::int32_t ny,
+      std::int32_t nz,
+      float voxel_size,
+      const std::vector<float>& esdf_values,
+      std::uint32_t layer_mask = 1u);
+
+  bool update_pose(
+      const ObstacleHandle& handle,
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz);
+
+  bool set_enabled(const ObstacleHandle& handle, bool enabled);
+  bool set_layers(const ObstacleHandle& handle, std::uint32_t layer_mask);
+  void clear();
+
+  std::uint64_t id() const noexcept { return id_; }
+  std::uint64_t version() const noexcept { return version_; }
+  const SceneConfig& config() const noexcept { return cfg_; }
+  const SceneData& data() const noexcept { return data_; }
+
+ private:
+  SceneConfig cfg_;
+  SceneData data_;
+  std::uint64_t id_ = 0u;
+  std::uint64_t version_ = 1u;
 };
 
 }  // namespace vkrobo

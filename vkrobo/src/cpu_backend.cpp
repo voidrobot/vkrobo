@@ -265,9 +265,9 @@ inline Vec4 voxel_local_sdf(
     return Vec4{hdr.max_dist, 0.0f, 0.0f, 0.0f};
   }
   if (nx < 2 || ny < 2 || nz < 2) {
-    const int ix = static_cast<int>((p.x + 0.5f * static_cast<float>(nx) * vs) / vs);
-    const int iy = static_cast<int>((p.y + 0.5f * static_cast<float>(ny) * vs) / vs);
-    const int iz = static_cast<int>((p.z + 0.5f * static_cast<float>(nz) * vs) / vs);
+    const int ix = static_cast<int>(std::floor((p.x + 0.5f * static_cast<float>(nx) * vs) / vs));
+    const int iy = static_cast<int>(std::floor((p.y + 0.5f * static_cast<float>(ny) * vs) / vs));
+    const int iz = static_cast<int>(std::floor((p.z + 0.5f * static_cast<float>(nz) * vs) / vs));
     if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) {
       return Vec4{hdr.max_dist, 0.0f, 0.0f, 0.0f};
     }
@@ -427,21 +427,23 @@ class CpuBackend final : public ComputeBackend {
     const int D = artifact_.num_dof;
     const int T = artifact_.num_tool_frames;
     const int S = artifact_.num_spheres;
-    if (batch_size <= 0 || static_cast<std::size_t>(batch_size * D) != q_batch.size()) {
+    if (batch_size <= 0 ||
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D) != q_batch.size()) {
       error_out = "Invalid q_batch size for compute_kinematics";
       return false;
     }
 
-    out.tool_positions.assign(static_cast<std::size_t>(batch_size * T * 3), 0.0f);
-    out.tool_quaternions_wxyz.assign(static_cast<std::size_t>(batch_size * T * 4), 0.0f);
-    out.tool_jacobians.assign(static_cast<std::size_t>(batch_size * T * 6 * D), 0.0f);
-    out.robot_spheres.assign(static_cast<std::size_t>(batch_size * S * 4), 0.0f);
+    out.tool_positions.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(T) * 3u, 0.0f);
+    out.tool_quaternions_wxyz.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(T) * 4u, 0.0f);
+    out.tool_jacobians.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(T) * 6u * static_cast<std::size_t>(D), 0.0f);
+    out.robot_spheres.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u, 0.0f);
+    out.cumul_transforms.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) * 12u, 0.0f);
 
-    std::vector<float> cumul(static_cast<std::size_t>(L * 12), 0.0f);
     float local_m[12];
 
     for (int b = 0; b < batch_size; ++b) {
-      const float* q = q_batch.data() + static_cast<std::size_t>(b * D);
+      const float* q = q_batch.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
+      float* cumul = out.cumul_transforms.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
 
       // Base link l = 0: cumul[0] = fixed_transforms[0]
       for (int k = 0; k < 12; ++k) {
@@ -497,15 +499,15 @@ class CpuBackend final : public ComputeBackend {
         }
         const int parent = artifact_.link_map[static_cast<std::size_t>(l)];
         mul_3x4(
-            cumul.data() + static_cast<std::size_t>(parent * 12),
+            cumul + static_cast<std::size_t>(parent) * 12u,
             local_m,
-            cumul.data() + static_cast<std::size_t>(l * 12));
+            cumul + static_cast<std::size_t>(l) * 12u);
       }
 
       // Tool poses & Geometric Jacobians
       for (int t = 0; t < T; ++t) {
         const int link_idx = artifact_.tool_frame_map[static_cast<std::size_t>(t)];
-        const float* tm = cumul.data() + static_cast<std::size_t>(link_idx * 12);
+        const float* tm = cumul + static_cast<std::size_t>(link_idx) * 12u;
         const Vec3 ee_pos{tm[3], tm[7], tm[11]};
 
         const std::size_t pos_base = static_cast<std::size_t>((b * T + t) * 3);
@@ -527,7 +529,7 @@ class CpuBackend final : public ComputeBackend {
           float col[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
           for (int k = start; k < end; ++k) {
             const int jl = artifact_.tool_joint_links_data[static_cast<std::size_t>(k)];
-            const float* jm = cumul.data() + static_cast<std::size_t>(jl * 12);
+            const float* jm = cumul + static_cast<std::size_t>(jl) * 12u;
             const int jtype = artifact_.joint_map_type[static_cast<std::size_t>(jl)];
             const float axis_sign = artifact_.joint_offset_map[static_cast<std::size_t>(jl * 2)];
             const Vec3 jpos{jm[3], jm[7], jm[11]};
@@ -560,7 +562,7 @@ class CpuBackend final : public ComputeBackend {
       // Robot spheres
       for (int s = 0; s < S; ++s) {
         const int link_idx = artifact_.link_sphere_map[static_cast<std::size_t>(s)];
-        const float* lm = cumul.data() + static_cast<std::size_t>(link_idx * 12);
+        const float* lm = cumul + static_cast<std::size_t>(link_idx) * 12u;
         const float lx = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 0)];
         const float ly = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 1)];
         const float lz = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 2)];
@@ -576,6 +578,142 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  bool compute_kinematics_backward(
+      const std::vector<float>& cumul_transforms,
+      const std::vector<float>& grad_spheres,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      std::int32_t batch_size,
+      KinematicsBackwardOutput& out,
+      std::string& error_out) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    const int T = artifact_.num_tool_frames;
+    const int S = artifact_.num_spheres;
+    const int W = artifact_.influence_word_count;
+    if (batch_size <= 0 ||
+        cumul_transforms.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) * 12u ||
+        grad_spheres.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u ||
+        grad_tool_pos.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(T) * 3u ||
+        grad_tool_quat_wxyz.size() != static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(T) * 4u) {
+      error_out = "Invalid tensor size for compute_kinematics_backward";
+      return false;
+    }
+
+    out.grad_q.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D), 0.0f);
+    std::vector<Vec3> link_moment(static_cast<std::size_t>(L));
+    std::vector<Vec3> link_force(static_cast<std::size_t>(L));
+
+    for (int b = 0; b < batch_size; ++b) {
+      const float* cumul = cumul_transforms.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
+      std::fill(link_moment.begin(), link_moment.end(), Vec3{0.0f, 0.0f, 0.0f});
+      std::fill(link_force.begin(), link_force.end(), Vec3{0.0f, 0.0f, 0.0f});
+
+      // 1. Sphere gradients
+      const float* gs = grad_spheres.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(S) * 4u;
+      for (int s = 0; s < S; ++s) {
+        const Vec3 f{gs[s * 4 + 0], gs[s * 4 + 1], gs[s * 4 + 2]};
+        if (f.x == 0.0f && f.y == 0.0f && f.z == 0.0f) continue;
+        const int link_idx = artifact_.link_sphere_map[static_cast<std::size_t>(s)];
+        const float* lm = cumul + static_cast<std::size_t>(link_idx) * 12u;
+        const float lx = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 0u];
+        const float ly = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 1u];
+        const float lz = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 2u];
+        const Vec3 p_world{
+            lm[0] * lx + lm[1] * ly + lm[2] * lz + lm[3],
+            lm[4] * lx + lm[5] * ly + lm[6] * lz + lm[7],
+            lm[8] * lx + lm[9] * ly + lm[10] * lz + lm[11],
+        };
+        const Vec3 m = cross3(p_world, f);
+        link_moment[static_cast<std::size_t>(link_idx)].x += m.x;
+        link_moment[static_cast<std::size_t>(link_idx)].y += m.y;
+        link_moment[static_cast<std::size_t>(link_idx)].z += m.z;
+        link_force[static_cast<std::size_t>(link_idx)].x += f.x;
+        link_force[static_cast<std::size_t>(link_idx)].y += f.y;
+        link_force[static_cast<std::size_t>(link_idx)].z += f.z;
+      }
+
+      // 2. Tool pose gradients
+      for (int t = 0; t < T; ++t) {
+        const std::size_t p_idx = (static_cast<std::size_t>(b) * static_cast<std::size_t>(T) + static_cast<std::size_t>(t)) * 3u;
+        const std::size_t q_idx = (static_cast<std::size_t>(b) * static_cast<std::size_t>(T) + static_cast<std::size_t>(t)) * 4u;
+        const Vec3 p_grad{grad_tool_pos[p_idx + 0u], grad_tool_pos[p_idx + 1u], grad_tool_pos[p_idx + 2u]};
+        const float dqw = grad_tool_quat_wxyz[q_idx + 0u];
+        const float dqx = grad_tool_quat_wxyz[q_idx + 1u];
+        const float dqy = grad_tool_quat_wxyz[q_idx + 2u];
+        const float dqz = grad_tool_quat_wxyz[q_idx + 3u];
+        if (p_grad.x == 0.0f && p_grad.y == 0.0f && p_grad.z == 0.0f &&
+            dqw == 0.0f && dqx == 0.0f && dqy == 0.0f && dqz == 0.0f) {
+          continue;
+        }
+        const int link_idx = artifact_.tool_frame_map[static_cast<std::size_t>(t)];
+        const float* lm = cumul + static_cast<std::size_t>(link_idx) * 12u;
+        const Vec3 p_tool{lm[3], lm[7], lm[11]};
+        const auto q = rot_matrix_to_quat_wxyz(lm);
+        const float qw = q[0], qx = q[1], qy = q[2], qz = q[3];
+        const Vec3 orient_grad{
+            0.5f * (-qx * dqw + qw * dqx - qz * dqy + qy * dqz),
+            0.5f * (-qy * dqw + qz * dqx + qw * dqy - qx * dqz),
+            0.5f * (-qz * dqw - qy * dqx + qx * dqy + qw * dqz),
+        };
+        const Vec3 m = cross3(p_tool, p_grad);
+        link_moment[static_cast<std::size_t>(link_idx)].x += m.x + orient_grad.x;
+        link_moment[static_cast<std::size_t>(link_idx)].y += m.y + orient_grad.y;
+        link_moment[static_cast<std::size_t>(link_idx)].z += m.z + orient_grad.z;
+        link_force[static_cast<std::size_t>(link_idx)].x += p_grad.x;
+        link_force[static_cast<std::size_t>(link_idx)].y += p_grad.y;
+        link_force[static_cast<std::size_t>(link_idx)].z += p_grad.z;
+      }
+
+      // 3. Project subtree wrenches onto each DOF
+      for (int j = 0; j < D; ++j) {
+        float gq = 0.0f;
+        const int start = artifact_.joint_links_offsets[static_cast<std::size_t>(j)];
+        const int end = artifact_.joint_links_offsets[static_cast<std::size_t>(j + 1)];
+        for (int k = start; k < end; ++k) {
+          const int jlink = artifact_.joint_links_data[static_cast<std::size_t>(k)];
+          Vec3 sub_m{0.0f, 0.0f, 0.0f};
+          Vec3 sub_f{0.0f, 0.0f, 0.0f};
+          for (int wi = 0; wi < W; ++wi) {
+            const std::uint32_t word =
+                artifact_.joint_link_influence_words[static_cast<std::size_t>(jlink) * static_cast<std::size_t>(W) + static_cast<std::size_t>(wi)];
+            for (int bit = 0; bit < 32; ++bit) {
+              const int out_l = wi * 32 + bit;
+              if (out_l >= L) break;
+              if ((word & (1u << static_cast<std::uint32_t>(bit))) != 0u) {
+                sub_m.x += link_moment[static_cast<std::size_t>(out_l)].x;
+                sub_m.y += link_moment[static_cast<std::size_t>(out_l)].y;
+                sub_m.z += link_moment[static_cast<std::size_t>(out_l)].z;
+                sub_f.x += link_force[static_cast<std::size_t>(out_l)].x;
+                sub_f.y += link_force[static_cast<std::size_t>(out_l)].y;
+                sub_f.z += link_force[static_cast<std::size_t>(out_l)].z;
+              }
+            }
+          }
+          const float* jm = cumul + static_cast<std::size_t>(jlink) * 12u;
+          const int jtype = artifact_.joint_map_type[static_cast<std::size_t>(jlink)];
+          const float axis_scale = artifact_.joint_offset_map[static_cast<std::size_t>(jlink) * 2u];
+          if (jtype >= static_cast<int>(JointType::kXRevolute) &&
+              jtype <= static_cast<int>(JointType::kZRevolute)) {
+            const int a = jtype - static_cast<int>(JointType::kXRevolute);
+            const Vec3 axis{jm[0 + a], jm[4 + a], jm[8 + a]};
+            const Vec3 j_origin{jm[3], jm[7], jm[11]};
+            const Vec3 torque = cross3(j_origin, sub_f);
+            const Vec3 net_m{sub_m.x - torque.x, sub_m.y - torque.y, sub_m.z - torque.z};
+            gq += axis_scale * (axis.x * net_m.x + axis.y * net_m.y + axis.z * net_m.z);
+          } else if (jtype >= static_cast<int>(JointType::kXPrismatic) &&
+                     jtype <= static_cast<int>(JointType::kZPrismatic)) {
+            const int a = jtype - static_cast<int>(JointType::kXPrismatic);
+            const Vec3 axis{jm[0 + a], jm[4 + a], jm[8 + a]};
+            gq += axis_scale * (axis.x * sub_f.x + axis.y * sub_f.y + axis.z * sub_f.z);
+          }
+        }
+        out.grad_q[static_cast<std::size_t>(b) * static_cast<std::size_t>(D) + static_cast<std::size_t>(j)] = gq;
+      }
+    }
+    return true;
+  }
+
   bool compute_self_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
@@ -585,7 +723,8 @@ class CpuBackend final : public ComputeBackend {
       std::string& error_out) override {
     const int S = artifact_.num_spheres;
     const int P = artifact_.num_self_collision_pairs;
-    if (batch_size <= 0 || static_cast<std::size_t>(batch_size * S * 4) != robot_spheres.size()) {
+    if (batch_size <= 0 ||
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
       error_out = "Invalid robot_spheres size for compute_self_collision";
       return false;
     }
@@ -730,19 +869,26 @@ class CpuBackend final : public ComputeBackend {
   bool compute_scene_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
-      const SceneData& scene,
+      const SceneRuntime& scene_rt,
       float weight,
       float activation_distance,
+      const SceneCollisionOptions& options,
       SceneCollisionOutput& out,
       std::string& error_out) override {
+    const SceneData& scene = scene_rt.data();
     const int S = artifact_.num_spheres;
     if (batch_size <= 0 ||
         static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
       error_out = "Invalid robot_spheres size for compute_scene_collision";
       return false;
     }
-    if (!(activation_distance >= 0.0f)) {
+    if (!std::isfinite(activation_distance) || activation_distance < 0.0f) {
       error_out = "Invalid activation_distance (must be finite and >= 0)";
+      return false;
+    }
+    if (!options.sphere_collision_mask.empty() &&
+        options.sphere_collision_mask.size() != static_cast<std::size_t>(S)) {
+      error_out = "sphere_collision_mask size mismatch";
       return false;
     }
     for (const auto& hdr : scene.voxel_grids) {
@@ -760,65 +906,138 @@ class CpuBackend final : public ComputeBackend {
     }
 
     const std::size_t total = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S);
-    out.distances.assign(total, 0.0f);
-    out.sphere_gradients.assign(total * 4u, 0.0f);
-
-    for (std::size_t idx = 0; idx < total; ++idx) {
-      const float r = robot_spheres[idx * 4u + 3u];
-      if (r < 0.0f) {
-        continue;
-      }
-      const Vec3 world_pt{
-          robot_spheres[idx * 4u + 0u],
-          robot_spheres[idx * 4u + 1u],
-          robot_spheres[idx * 4u + 2u],
-      };
-
-      float cost_sum = 0.0f;
-      Vec3 grad_sum{0.0f, 0.0f, 0.0f};
-
-      auto accumulate_obs = [&](const InvPose& inv, const Vec4& sdf_res) noexcept {
-        float c = 0.0f;
-        Vec3 g_local{};
-        if (apply_collision_activation(
-                sdf_res.x, Vec3{sdf_res.y, sdf_res.z, sdf_res.w}, r, activation_distance, c, g_local)) {
-          // Rotate local gradient back to world frame by q_fwd = conj(q_inv) = (qw, -qx, -qy, -qz)
-          const Vec3 g_world = rotate_quat_wxyz(inv.qw, -inv.qx, -inv.qy, -inv.qz, g_local);
-          cost_sum += c;
-          grad_sum.x += g_world.x;
-          grad_sum.y += g_world.y;
-          grad_sum.z += g_world.z;
-        }
-      };
-
-      auto to_local = [&](const InvPose& inv) noexcept -> Vec3 {
-        const Vec3 rot = rotate_quat_wxyz(inv.qw, inv.qx, inv.qy, inv.qz, world_pt);
-        return Vec3{rot.x + inv.tx, rot.y + inv.ty, rot.z + inv.tz};
-      };
-
-      for (const auto& obs : scene.cuboids) {
-        if (obs.enabled == 0u) continue;
-        accumulate_obs(obs.inv_pose, cuboid_local_sdf(obs, to_local(obs.inv_pose)));
-      }
-      for (const auto& obs : scene.capsules) {
-        if (obs.enabled == 0u) continue;
-        accumulate_obs(obs.inv_pose, capsule_local_sdf(obs, to_local(obs.inv_pose)));
-      }
-      for (const auto& obs : scene.cylinders) {
-        if (obs.enabled == 0u) continue;
-        accumulate_obs(obs.inv_pose, cylinder_local_sdf(obs, to_local(obs.inv_pose)));
-      }
-      for (const auto& hdr : scene.voxel_grids) {
-        if (hdr.enabled == 0u) continue;
-        accumulate_obs(hdr.inv_pose, voxel_local_sdf(hdr, scene.voxel_esdf_data, to_local(hdr.inv_pose)));
-      }
-
-      out.distances[idx] = weight * cost_sum;
-      out.sphere_gradients[idx * 4u + 0u] = weight * grad_sum.x;
-      out.sphere_gradients[idx * 4u + 1u] = weight * grad_sum.y;
-      out.sphere_gradients[idx * 4u + 2u] = weight * grad_sum.z;
-      out.sphere_gradients[idx * 4u + 3u] = 0.0f;
+    const std::size_t dist_size = options.sum_distance ? static_cast<std::size_t>(batch_size) : total;
+    if (!options.accumulate) {
+      out.distances.assign(dist_size, 0.0f);
+      out.sphere_gradients.assign(total * 4u, 0.0f);
+    } else if (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u) {
+      error_out = "Pre-sized output buffers required when accumulate=true";
+      return false;
     }
+
+    for (int b = 0; b < batch_size; ++b) {
+      float state_cost_sum = 0.0f;
+      for (int s = 0; s < S; ++s) {
+        const std::size_t idx = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) + static_cast<std::size_t>(s);
+        const float r = robot_spheres[idx * 4u + 3u];
+        const std::uint32_t s_mask = options.sphere_collision_mask.empty()
+                                         ? 0xFFFFFFFFu
+                                         : options.sphere_collision_mask[static_cast<std::size_t>(s)];
+        float cost_sum = 0.0f;
+        Vec3 grad_sum{0.0f, 0.0f, 0.0f};
+
+        if (r >= 0.0f && s_mask != 0u) {
+          const Vec3 world_pt{
+              robot_spheres[idx * 4u + 0u],
+              robot_spheres[idx * 4u + 1u],
+              robot_spheres[idx * 4u + 2u],
+          };
+
+          auto accumulate_obs = [&](const InvPose& inv, const Vec4& sdf_res) noexcept {
+            float c = 0.0f;
+            Vec3 g_local{};
+            if (apply_collision_activation(
+                    sdf_res.x, Vec3{sdf_res.y, sdf_res.z, sdf_res.w}, r, activation_distance, c, g_local)) {
+              const Vec3 g_world = rotate_quat_wxyz(inv.qw, -inv.qx, -inv.qy, -inv.qz, g_local);
+              cost_sum += c;
+              grad_sum.x += g_world.x;
+              grad_sum.y += g_world.y;
+              grad_sum.z += g_world.z;
+            }
+          };
+
+          auto to_local = [&](const InvPose& inv) noexcept -> Vec3 {
+            const Vec3 rot = rotate_quat_wxyz(inv.qw, inv.qx, inv.qy, inv.qz, world_pt);
+            return Vec3{rot.x + inv.tx, rot.y + inv.ty, rot.z + inv.tz};
+          };
+
+          for (const auto& obs : scene.cuboids) {
+            if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+            accumulate_obs(obs.inv_pose, cuboid_local_sdf(obs, to_local(obs.inv_pose)));
+          }
+          for (const auto& obs : scene.capsules) {
+            if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+            accumulate_obs(obs.inv_pose, capsule_local_sdf(obs, to_local(obs.inv_pose)));
+          }
+          for (const auto& obs : scene.cylinders) {
+            if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+            accumulate_obs(obs.inv_pose, cylinder_local_sdf(obs, to_local(obs.inv_pose)));
+          }
+          for (const auto& hdr : scene.voxel_grids) {
+            if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
+            accumulate_obs(hdr.inv_pose, voxel_local_sdf(hdr, scene.voxel_esdf_data, to_local(hdr.inv_pose)));
+          }
+        }
+
+        const float w_cost = weight * cost_sum;
+        state_cost_sum += w_cost;
+        if (!options.sum_distance) {
+          out.distances[idx] = options.accumulate ? (out.distances[idx] + w_cost) : w_cost;
+        }
+        if (options.accumulate) {
+          out.sphere_gradients[idx * 4u + 0u] += weight * grad_sum.x;
+          out.sphere_gradients[idx * 4u + 1u] += weight * grad_sum.y;
+          out.sphere_gradients[idx * 4u + 2u] += weight * grad_sum.z;
+        } else {
+          out.sphere_gradients[idx * 4u + 0u] = weight * grad_sum.x;
+          out.sphere_gradients[idx * 4u + 1u] = weight * grad_sum.y;
+          out.sphere_gradients[idx * 4u + 2u] = weight * grad_sum.z;
+          out.sphere_gradients[idx * 4u + 3u] = 0.0f;
+        }
+      }
+      if (options.sum_distance) {
+        out.distances[static_cast<std::size_t>(b)] =
+            options.accumulate ? (out.distances[static_cast<std::size_t>(b)] + state_cost_sum) : state_cost_sum;
+      }
+    }
+    return true;
+  }
+
+  bool compute_rollout_step(
+      const std::vector<float>& q_batch,
+      std::int32_t batch_size,
+      const SceneRuntime& scene,
+      float self_coll_weight,
+      SelfCollisionMode self_coll_mode,
+      float scene_weight,
+      float scene_eta,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      const std::vector<std::uint32_t>& sphere_collision_mask,
+      RolloutStepOutput& out,
+      std::string& error_out) override {
+    if (!compute_kinematics(q_batch, batch_size, out.kinematics, error_out)) return false;
+
+    SelfCollisionOutput sc_out;
+    if (!compute_self_collision(out.kinematics.robot_spheres, batch_size, self_coll_weight, self_coll_mode, sc_out, error_out)) {
+      return false;
+    }
+    out.self_collision_distances = std::move(sc_out.distances);
+
+    SceneCollisionOutput scene_out;
+    scene_out.distances.assign(static_cast<std::size_t>(batch_size), 0.0f);
+    scene_out.sphere_gradients = std::move(sc_out.sphere_gradients);
+    SceneCollisionOptions opts{};
+    opts.sum_distance = true;
+    opts.accumulate = true;
+    opts.sphere_collision_mask = sphere_collision_mask;
+    if (!compute_scene_collision(out.kinematics.robot_spheres, batch_size, scene, scene_weight, scene_eta, opts, scene_out, error_out)) {
+      return false;
+    }
+    out.scene_collision_distances = std::move(scene_out.distances);
+
+    KinematicsBackwardOutput bwd_out;
+    if (!compute_kinematics_backward(
+            out.kinematics.cumul_transforms,
+            scene_out.sphere_gradients,
+            grad_tool_pos,
+            grad_tool_quat_wxyz,
+            batch_size,
+            bwd_out,
+            error_out)) {
+      return false;
+    }
+    out.grad_q = std::move(bwd_out.grad_q);
     return true;
   }
 

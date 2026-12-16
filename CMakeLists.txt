@@ -92,6 +92,7 @@ endfunction()
 
 vkrobo_add_compute_shader(vkrobo_shader_noop vkrobo/shaders/noop.comp)
 vkrobo_add_compute_shader(vkrobo_shader_kinematics vkrobo/shaders/kinematics_forward.comp)
+vkrobo_add_compute_shader(vkrobo_shader_kinematics_bwd vkrobo/shaders/kinematics_backward.comp)
 vkrobo_add_compute_shader(vkrobo_shader_self_collision vkrobo/shaders/self_collision.comp)
 vkrobo_add_compute_shader(vkrobo_shader_scene_collision vkrobo/shaders/scene_collision.comp)
 
@@ -133,6 +134,7 @@ if(VKROBO_COMPILE_SHADERS)
   add_dependencies(vkrobo
     vkrobo_shader_noop
     vkrobo_shader_kinematics
+    vkrobo_shader_kinematics_bwd
     vkrobo_shader_self_collision
     vkrobo_shader_scene_collision
   )

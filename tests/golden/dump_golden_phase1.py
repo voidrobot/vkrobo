@@ -102,6 +102,36 @@ def export_vkrobo_artifact_v1(kin, out_dir: Path, robot_cfg_name: str) -> None:
             "self_collision_offsets",
             sc.sphere_padding.detach().cpu().numpy().astype(np.float32),
         ),
+        "joint_links_offsets": save_bin(
+            out_dir,
+            "joint_links_offsets",
+            kp.joint_links_offsets.detach().cpu().numpy().astype(np.int32),
+        ),
+        "joint_links_data": save_bin(
+            out_dir,
+            "joint_links_data",
+            kp.joint_links_data.detach().cpu().numpy().astype(np.int32),
+        ),
+        "joint_link_influence_words": save_bin(
+            out_dir,
+            "joint_link_influence_words",
+            kp.joint_link_influence_words.detach().cpu().numpy().astype(np.uint32),
+        ),
+        "joint_position_bounds": save_bin(
+            out_dir,
+            "joint_position_bounds",
+            kin.get_joint_limits().position.detach().cpu().numpy().astype(np.float32).reshape(2, kin.dof),
+        ),
+        "joint_velocity_bounds": save_bin(
+            out_dir,
+            "joint_velocity_bounds",
+            kin.get_joint_limits().velocity.detach().cpu().numpy().astype(np.float32).reshape(2, kin.dof),
+        ),
+        "default_joint_position": save_bin(
+            out_dir,
+            "default_joint_position",
+            kin.default_joint_position.detach().cpu().numpy().astype(np.float32).reshape(kin.dof),
+        ),
     }
 
     link_names = list(getattr(kp, "link_names", []))
@@ -188,13 +218,30 @@ def main() -> int:
     # Geometric Jacobian from Kinematics(compute_jacobian=True): [B, H=1, T, 6, dof]
     jac_np = kin_state.tool_jacobians[:, 0, :, :, :].detach().cpu().numpy().astype(np.float32)
 
-    # 2. Self-Collision (MAX mode=0 and SUM mode=1)
+    # 1b. Kinematics Backward (VJP: grad_spheres + grad_tool_pos + grad_tool_quat -> grad_q)
+    rng = np.random.default_rng(42)
+    bwd_grad_spheres_np = rng.normal(0.0, 0.5, size=(B, 1, spheres.shape[1], 4)).astype(np.float32)
+    bwd_grad_spheres_np[..., 3] = 0.0
+    bwd_grad_pos_np = rng.normal(0.0, 1.0, size=(B, 1, len(kin.tool_frames), 3)).astype(np.float32)
+    bwd_grad_quat_np = rng.normal(0.0, 1.0, size=(B, 1, len(kin.tool_frames), 4)).astype(np.float32)
+
+    q_bwd = torch.tensor(q_batch_np, device=device_cfg.device, dtype=torch.float32, requires_grad=True)
+    kin_bwd_state = kin.compute_kinematics(JointState.from_position(q_bwd, joint_names=kin.joint_names))
+    loss_bwd = (
+        (kin_bwd_state.robot_spheres * torch.tensor(bwd_grad_spheres_np, device=device_cfg.device)).sum()
+        + (kin_bwd_state.tool_poses.position * torch.tensor(bwd_grad_pos_np, device=device_cfg.device)).sum()
+        + (kin_bwd_state.tool_poses.quaternion * torch.tensor(bwd_grad_quat_np, device=device_cfg.device)).sum()
+    )
+    loss_bwd.backward()
+    bwd_grad_q_np = q_bwd.grad.detach().cpu().numpy().astype(np.float32)
+
+    # 2. Self-Collision (MAX=0, SUM=1, PER_SPHERE_MAX=2)
     spheres_bh = kin_state.robot_spheres.contiguous()  # [B, 1, S, 4]
     S = spheres_bh.shape[2]
     num_pairs = int(sc.collision_pairs.shape[0])
     sc_weight = torch.tensor([10.0], device=device_cfg.device, dtype=torch.float32)
 
-    def run_self_collision(sum_collisions: bool):
+    def run_self_collision(sum_collisions: bool, per_sphere_max: bool = False):
         out_dist = torch.zeros((B, 1), device=device_cfg.device, dtype=torch.float32)
         out_grad = torch.zeros_like(spheres_bh)
         pair_dist = torch.zeros((B, 1, num_pairs), device=device_cfg.device, dtype=torch.float32)
@@ -216,15 +263,16 @@ def main() -> int:
             store_pair_distance=False,
             compute_grad=True,
             sum_collisions=sum_collisions,
-            per_sphere_max_collisions=False,
+            per_sphere_max_collisions=per_sphere_max,
         )
         return (
             out_dist[:, 0].detach().cpu().numpy().astype(np.float32),
             out_grad[:, 0, :, :].detach().cpu().numpy().astype(np.float32),
         )
 
-    sc_dist_max, sc_grad_max = run_self_collision(sum_collisions=False)
-    sc_dist_sum, sc_grad_sum = run_self_collision(sum_collisions=True)
+    sc_dist_max, sc_grad_max = run_self_collision(sum_collisions=False, per_sphere_max=False)
+    sc_dist_sum, sc_grad_sum = run_self_collision(sum_collisions=True, per_sphere_max=False)
+    sc_dist_psm, sc_grad_psm = run_self_collision(sum_collisions=False, per_sphere_max=True)
 
     # 3. Scene Collision (Cuboid, Capsule, Cylinder, Voxel ESDF)
     # Build deterministic obstacles placed right inside the Franka workspace to exercise both
@@ -336,10 +384,16 @@ def main() -> int:
         "fk_tool_quaternion_wxyz": save_bin(args.output_dir, "fk_tool_quaternion_wxyz", tool_quat),
         "fk_jacobian": save_bin(args.output_dir, "fk_jacobian", jac_np),
         "fk_robot_spheres": save_bin(args.output_dir, "fk_robot_spheres", spheres),
+        "bwd_grad_spheres_in": save_bin(args.output_dir, "bwd_grad_spheres_in", bwd_grad_spheres_np[:, 0, :, :]),
+        "bwd_grad_tool_pos_in": save_bin(args.output_dir, "bwd_grad_tool_pos_in", bwd_grad_pos_np[:, 0, :, :]),
+        "bwd_grad_tool_quat_in": save_bin(args.output_dir, "bwd_grad_tool_quat_in", bwd_grad_quat_np[:, 0, :, :]),
+        "bwd_grad_q_out": save_bin(args.output_dir, "bwd_grad_q_out", bwd_grad_q_np),
         "self_coll_dist_max": save_bin(args.output_dir, "self_coll_dist_max", sc_dist_max),
         "self_coll_grad_max": save_bin(args.output_dir, "self_coll_grad_max", sc_grad_max),
         "self_coll_dist_sum": save_bin(args.output_dir, "self_coll_dist_sum", sc_dist_sum),
         "self_coll_grad_sum": save_bin(args.output_dir, "self_coll_grad_sum", sc_grad_sum),
+        "self_coll_dist_psm": save_bin(args.output_dir, "self_coll_dist_psm", sc_dist_psm),
+        "self_coll_grad_psm": save_bin(args.output_dir, "self_coll_grad_psm", sc_grad_psm),
         "scene_cuboid_dist": save_bin(args.output_dir, "scene_cuboid_dist", cuboid_dist),
         "scene_cuboid_grad": save_bin(args.output_dir, "scene_cuboid_grad", cuboid_grad),
         "scene_capsule_dist": save_bin(args.output_dir, "scene_capsule_dist", capsule_dist),

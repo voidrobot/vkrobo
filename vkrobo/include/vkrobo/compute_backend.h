@@ -29,6 +29,11 @@ struct KinematicsOutput {
   std::vector<float> tool_quaternions_wxyz;  // [B * num_tool_frames * 4]
   std::vector<float> tool_jacobians;         // [B * num_tool_frames * 6 * num_dof]
   std::vector<float> robot_spheres;          // [B * num_spheres * 4]
+  std::vector<float> cumul_transforms;       // [B * num_links * 12] row-major 3x4
+};
+
+struct KinematicsBackwardOutput {
+  std::vector<float> grad_q;  // [B * num_dof]
 };
 
 struct SelfCollisionOutput {
@@ -36,9 +41,25 @@ struct SelfCollisionOutput {
   std::vector<float> sphere_gradients;  // [B * num_spheres * 4]
 };
 
+struct SceneCollisionOptions {
+  bool sum_distance = false;  // true -> [B] state-summed distances; false -> [B * num_spheres]
+  bool accumulate = false;    // true -> add into existing out.distances / out.sphere_gradients
+  // Per-sphere bitmask [num_spheres]. Empty means all spheres use 0xFFFFFFFFu.
+  std::vector<std::uint32_t> sphere_collision_mask;
+};
+
 struct SceneCollisionOutput {
-  std::vector<float> distances;         // [B * num_spheres]
+  std::vector<float> distances;         // [B] if sum_distance else [B * num_spheres]
   std::vector<float> sphere_gradients;  // [B * num_spheres * 4]
+};
+
+// Fused GPU-chained rollout evaluation (FK -> SelfColl -> SceneColl(accumulate) -> KinBackward)
+// executed in a single command buffer submission on Vulkan with persistent pooled buffers.
+struct RolloutStepOutput {
+  KinematicsOutput kinematics;
+  std::vector<float> self_collision_distances;   // [B]
+  std::vector<float> scene_collision_distances;  // [B]
+  std::vector<float> grad_q;                     // [B * num_dof]
 };
 
 class ComputeBackend {
@@ -55,6 +76,15 @@ class ComputeBackend {
       KinematicsOutput& out,
       std::string& error_out) = 0;
 
+  virtual bool compute_kinematics_backward(
+      const std::vector<float>& cumul_transforms,
+      const std::vector<float>& grad_spheres,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      std::int32_t batch_size,
+      KinematicsBackwardOutput& out,
+      std::string& error_out) = 0;
+
   virtual bool compute_self_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
@@ -66,10 +96,25 @@ class ComputeBackend {
   virtual bool compute_scene_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
-      const SceneData& scene,
+      const SceneRuntime& scene,
       float weight,
       float activation_distance,
+      const SceneCollisionOptions& options,
       SceneCollisionOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_rollout_step(
+      const std::vector<float>& q_batch,
+      std::int32_t batch_size,
+      const SceneRuntime& scene,
+      float self_coll_weight,
+      SelfCollisionMode self_coll_mode,
+      float scene_weight,
+      float scene_eta,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      const std::vector<std::uint32_t>& sphere_collision_mask,
+      RolloutStepOutput& out,
       std::string& error_out) = 0;
 };
 

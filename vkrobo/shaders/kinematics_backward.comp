@@ -1,0 +1,196 @@
+#version 450
+
+// Phase 1-B: Kinematics Backward (Link Wrench VJP: grad_spheres + grad_tool_pose -> grad_q)
+// Matches reference/curobo/curobo/_src/curobolib/kernels/kinematics/kinematics_backward_kernel.cuh:149-321
+// and common/quaternion_util.cuh:86-107.
+// Adreno A623 constraints: local_size_x = 128, zero float atomics, zero 8-bit storage, explicit std430.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    int batch_size;
+    int num_links;
+    int num_dof;
+    int num_tool_frames;
+    int num_spheres;
+    int influence_word_count;
+} pc;
+
+// Static robot artifact buffers
+layout(std430, set = 0, binding = 0) readonly buffer JointMapType { int data[]; } joint_map_type;
+layout(std430, set = 0, binding = 1) readonly buffer ToolFrameMap { int data[]; } tool_frame_map;
+layout(std430, set = 0, binding = 2) readonly buffer JointOffsetMap { float data[]; } joint_offset_map;
+layout(std430, set = 0, binding = 3) readonly buffer LinkSphereMap { int data[]; } link_sphere_map;
+layout(std430, set = 0, binding = 4) readonly buffer LinkSpheres { vec4 data[]; } link_spheres;
+layout(std430, set = 0, binding = 5) readonly buffer JointLinksOffsets { int data[]; } jl_offsets;
+layout(std430, set = 0, binding = 6) readonly buffer JointLinksData { int data[]; } jl_data;
+layout(std430, set = 0, binding = 7) readonly buffer InfluenceWords { uint data[]; } influence_words;
+
+// Dynamic batch I/O
+layout(std430, set = 0, binding = 8) readonly buffer CumulTransforms { float data[]; } cumul_buf;
+layout(std430, set = 0, binding = 9) readonly buffer GradSpheres { vec4 data[]; } grad_spheres;
+layout(std430, set = 0, binding = 10) readonly buffer GradToolPos { float data[]; } grad_tool_pos;
+layout(std430, set = 0, binding = 11) readonly buffer GradToolQuat { vec4 data[]; } grad_tool_quat;
+layout(std430, set = 0, binding = 12) writeonly buffer OutGradQ { float data[]; } out_grad_q;
+
+// Returns normalized quaternion in (w, x, y, z) with w >= 0
+vec4 rot_matrix_to_quat_wxyz(int base_addr) {
+    float t0 = cumul_buf.data[base_addr + 0];
+    float t1 = cumul_buf.data[base_addr + 1];
+    float t2 = cumul_buf.data[base_addr + 2];
+    float t3 = cumul_buf.data[base_addr + 4];
+    float t4 = cumul_buf.data[base_addr + 5];
+    float t5 = cumul_buf.data[base_addr + 6];
+    float t6 = cumul_buf.data[base_addr + 8];
+    float t7 = cumul_buf.data[base_addr + 9];
+    float t8 = cumul_buf.data[base_addr + 10];
+
+    float qx, qy, qz, qw;
+    if (t8 < 0.0) {
+        if (t0 > t4) {
+            float n = 1.0 + t0 - t4 - t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = n * s; qy = (t1 + t3) * s; qz = (t6 + t2) * s; qw = -(t5 - t7) * s;
+        } else {
+            float n = 1.0 - t0 + t4 - t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t1 + t3) * s; qy = n * s; qz = (t5 + t7) * s; qw = -(t6 - t2) * s;
+        }
+    } else {
+        if (t0 < -t4) {
+            float n = 1.0 - t0 - t4 + t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t6 + t2) * s; qy = (t5 + t7) * s; qz = n * s; qw = -(t1 - t3) * s;
+        } else {
+            float n = 1.0 + t0 + t4 + t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t5 - t7) * s; qy = (t6 - t2) * s; qz = (t1 - t3) * s; qw = -n * s;
+        }
+    }
+    float inv_len = inversesqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qw < 0.0) inv_len = -inv_len;
+    return vec4(qw * inv_len, qx * inv_len, qy * inv_len, qz * inv_len);
+}
+
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    if (b >= pc.batch_size) {
+        return;
+    }
+
+    int L = pc.num_links;
+    int D = pc.num_dof;
+    int T = pc.num_tool_frames;
+    int S = pc.num_spheres;
+    int W = pc.influence_word_count;
+    int cumul_batch_base = b * L * 12;
+
+    // Accumulate per-link wrench (moment, force) deterministically in registers (L <= 64)
+    vec3 link_moment[64];
+    vec3 link_force[64];
+    for (int l = 0; l < L; ++l) {
+        link_moment[l] = vec3(0.0);
+        link_force[l] = vec3(0.0);
+    }
+
+    // 1. Sphere gradient contributions
+    int sph_batch_base = b * S;
+    for (int s = 0; s < S; ++s) {
+        vec3 f = grad_spheres.data[sph_batch_base + s].xyz;
+        if (f.x == 0.0 && f.y == 0.0 && f.z == 0.0) {
+            continue;
+        }
+        int link_idx = link_sphere_map.data[s];
+        int lm = cumul_batch_base + link_idx * 12;
+        vec4 ls = link_spheres.data[s];
+        vec3 p_world = vec3(
+            cumul_buf.data[lm + 0] * ls.x + cumul_buf.data[lm + 1] * ls.y + cumul_buf.data[lm + 2] * ls.z + cumul_buf.data[lm + 3],
+            cumul_buf.data[lm + 4] * ls.x + cumul_buf.data[lm + 5] * ls.y + cumul_buf.data[lm + 6] * ls.z + cumul_buf.data[lm + 7],
+            cumul_buf.data[lm + 8] * ls.x + cumul_buf.data[lm + 9] * ls.y + cumul_buf.data[lm + 10] * ls.z + cumul_buf.data[lm + 11]
+        );
+        link_moment[link_idx] += cross(p_world, f);
+        link_force[link_idx] += f;
+    }
+
+    // 2. Tool pose (position + wxyz quaternion) gradient contributions
+    int tool_batch_base = b * T;
+    for (int t = 0; t < T; ++t) {
+        int pos_idx = (tool_batch_base + t) * 3;
+        vec3 p_grad = vec3(
+            grad_tool_pos.data[pos_idx + 0],
+            grad_tool_pos.data[pos_idx + 1],
+            grad_tool_pos.data[pos_idx + 2]
+        );
+        vec4 q_grad = grad_tool_quat.data[tool_batch_base + t]; // wxyz
+        if (p_grad == vec3(0.0) && q_grad == vec4(0.0)) {
+            continue;
+        }
+        int link_idx = tool_frame_map.data[t];
+        int lm = cumul_batch_base + link_idx * 12;
+        vec3 p_tool = vec3(
+            cumul_buf.data[lm + 3],
+            cumul_buf.data[lm + 7],
+            cumul_buf.data[lm + 11]
+        );
+        vec4 q = rot_matrix_to_quat_wxyz(lm); // (w, x, y, z)
+        float qw = q.x, qx = q.y, qy = q.z, qz = q.w;
+        float dqw = q_grad.x, dqx = q_grad.y, dqy = q_grad.z, dqz = q_grad.w;
+        vec3 orient_grad = 0.5 * vec3(
+            -qx * dqw + qw * dqx - qz * dqy + qy * dqz,
+            -qy * dqw + qz * dqx + qw * dqy - qx * dqz,
+            -qz * dqw - qy * dqx + qx * dqy + qw * dqz
+        );
+        link_moment[link_idx] += cross(p_tool, p_grad) + orient_grad;
+        link_force[link_idx] += p_grad;
+    }
+
+    // 3. Project subtree wrenches onto each DOF
+    for (int j = 0; j < D; ++j) {
+        float gq = 0.0;
+        int start = jl_offsets.data[j];
+        int end = jl_offsets.data[j + 1];
+        for (int k = start; k < end; ++k) {
+            int jlink = jl_data.data[k];
+            vec3 sub_m = vec3(0.0);
+            vec3 sub_f = vec3(0.0);
+            int inf_base = jlink * W;
+            for (int w_idx = 0; w_idx < W; ++w_idx) {
+                uint word = influence_words.data[inf_base + w_idx];
+                for (int bit = 0; bit < 32; ++bit) {
+                    int out_l = w_idx * 32 + bit;
+                    if (out_l >= L) break;
+                    if ((word & (1u << uint(bit))) != 0u) {
+                        sub_m += link_moment[out_l];
+                        sub_f += link_force[out_l];
+                    }
+                }
+            }
+
+            int jm = cumul_batch_base + jlink * 12;
+            int jtype = joint_map_type.data[jlink];
+            float axis_scale = joint_offset_map.data[jlink * 2];
+            if (jtype >= 3 && jtype <= 5) {
+                int a = jtype - 3;
+                vec3 axis = vec3(
+                    cumul_buf.data[jm + 0 + a],
+                    cumul_buf.data[jm + 4 + a],
+                    cumul_buf.data[jm + 8 + a]
+                );
+                vec3 j_origin = vec3(
+                    cumul_buf.data[jm + 3],
+                    cumul_buf.data[jm + 7],
+                    cumul_buf.data[jm + 11]
+                );
+                gq += axis_scale * dot(axis, sub_m - cross(j_origin, sub_f));
+            } else if (jtype >= 0 && jtype <= 2) {
+                int a = jtype;
+                vec3 axis = vec3(
+                    cumul_buf.data[jm + 0 + a],
+                    cumul_buf.data[jm + 4 + a],
+                    cumul_buf.data[jm + 8 + a]
+                );
+                gq += axis_scale * dot(axis, sub_f);
+            }
+        }
+        out_grad_q.data[b * D + j] = gq;
+    }
+}

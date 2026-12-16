@@ -27,24 +27,37 @@ struct RobotArtifact {
   std::int32_t num_tool_frames = 0;
   std::int32_t num_spheres = 0;
   std::int32_t num_self_collision_pairs = 0;
+  std::int32_t influence_word_count = 0;  // (num_links + 31) / 32
 
-  // All integer maps are normalized to int32 for Adreno A623 (VK_KHR_8bit_storage = NO).
-  std::vector<float> fixed_transforms;            // [num_links * 12] row-major 3x4
-  std::vector<std::int32_t> joint_map_type;       // [num_links]
-  std::vector<std::int32_t> joint_map;            // [num_links]
-  std::vector<std::int32_t> link_map;             // [num_links]
-  std::vector<std::int32_t> tool_frame_map;       // [num_tool_frames]
-  std::vector<float> joint_offset_map;            // [num_links * 2] (scale, bias)
+  std::vector<std::string> link_names;
+  std::vector<std::string> joint_names;
+  std::vector<std::string> tool_frames;
+
+  // All integer maps are normalized to int32/uint32 for Adreno A623 (VK_KHR_8bit_storage = NO).
+  std::vector<float> fixed_transforms;                 // [num_links * 12] row-major 3x4
+  std::vector<std::int32_t> joint_map_type;            // [num_links]
+  std::vector<std::int32_t> joint_map;                 // [num_links]
+  std::vector<std::int32_t> link_map;                  // [num_links]
+  std::vector<std::int32_t> tool_frame_map;            // [num_tool_frames]
+  std::vector<float> joint_offset_map;                 // [num_links * 2] (scale, bias)
   std::vector<std::int32_t> tool_joint_links_offsets;  // [num_tool_frames * num_dof + 1]
   std::vector<std::int32_t> tool_joint_links_data;     // [nnz]
-  std::vector<std::int32_t> link_sphere_map;      // [num_spheres]
-  std::vector<float> link_spheres;                // [num_spheres * 4] (x, y, z, r)
-  std::vector<std::int32_t> self_collision_pairs; // [num_self_collision_pairs * 2]
-  std::vector<float> self_collision_offsets;      // [num_spheres]
+  std::vector<std::int32_t> link_sphere_map;           // [num_spheres]
+  std::vector<float> link_spheres;                     // [num_spheres * 4] (x, y, z, r)
+  std::vector<std::int32_t> self_collision_pairs;      // [num_self_collision_pairs * 2]
+  std::vector<float> self_collision_offsets;           // [num_spheres]
+
+  // Backward VJP & solver bounds tensors
+  std::vector<std::int32_t> joint_links_offsets;       // [num_dof + 1]
+  std::vector<std::int32_t> joint_links_data;          // [nnz_bwd]
+  std::vector<std::uint32_t> joint_link_influence_words;  // [num_links * influence_word_count]
+  std::vector<float> joint_position_bounds;            // [2 * num_dof] (lower, upper)
+  std::vector<float> joint_velocity_bounds;            // [2 * num_dof] (lower, upper)
+  std::vector<float> default_joint_position;           // [num_dof]
 };
 
-// Loads a vkrobo_artifact_v1 directory (robot_data_manifest.json + raw .bin tensors).
-// Returns false and populates error_out on any missing file, schema mismatch, or byte-size mismatch.
+// Loads a vkrobo_artifact_v1 directory (robot_data_manifest.json + raw .bin tensors)
+// using an RFC 8259 recursive-descent JSON parser with strict byte-size and index-bounds checks.
 bool load_robot_artifact(
     const std::string& artifact_dir,
     RobotArtifact& out,

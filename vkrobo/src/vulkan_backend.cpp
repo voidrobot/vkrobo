@@ -3,7 +3,9 @@
 #include "vkrobo/compute_backend.h"
 #include "vkrobo/target_limits.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -44,6 +46,7 @@ struct ComputePipelineHandle {
   VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
   VkPipelineLayout layout = VK_NULL_HANDLE;
   VkPipeline pipeline = VK_NULL_HANDLE;
+  VkDescriptorSet dset = VK_NULL_HANDLE;
 };
 
 struct KinematicsPushConstants {
@@ -55,6 +58,16 @@ struct KinematicsPushConstants {
 };
 static_assert(sizeof(KinematicsPushConstants) == 20u);
 
+struct KinematicsBackwardPushConstants {
+  std::int32_t batch_size;
+  std::int32_t num_links;
+  std::int32_t num_dof;
+  std::int32_t num_tool_frames;
+  std::int32_t num_spheres;
+  std::int32_t influence_word_count;
+};
+static_assert(sizeof(KinematicsBackwardPushConstants) == 24u);
+
 struct SelfCollisionPushConstants {
   std::int32_t batch_size;
   std::int32_t num_spheres;
@@ -65,15 +78,17 @@ struct SelfCollisionPushConstants {
 static_assert(sizeof(SelfCollisionPushConstants) == 20u);
 
 struct SceneCollisionPushConstants {
-  std::int32_t total_spheres;
+  std::int32_t batch_size;
+  std::int32_t num_spheres;
   std::int32_t num_cuboids;
   std::int32_t num_capsules;
   std::int32_t num_cylinders;
   std::int32_t num_voxel_grids;
+  std::uint32_t flags;
   float weight;
   float eta;
 };
-static_assert(sizeof(SceneCollisionPushConstants) == 28u);
+static_assert(sizeof(SceneCollisionPushConstants) == 36u);
 
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -112,17 +127,27 @@ bool read_spirv(const std::string& path, std::vector<std::uint32_t>& out, std::s
 
 int score_device_type(VkPhysicalDeviceType type) {
   switch (type) {
-    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
-      return 4;
-    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
-      return 3;
-    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
-      return 2;
-    case VK_PHYSICAL_DEVICE_TYPE_CPU:
-      return 1;
-    default:
-      return 0;
+    case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU: return 4;
+    case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return 3;
+    case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: return 2;
+    case VK_PHYSICAL_DEVICE_TYPE_CPU: return 1;
+    default: return 0;
   }
+}
+
+void cmd_compute_barrier(VkCommandBuffer cmd, VkAccessFlags dst_access) {
+  VkMemoryBarrier barrier{};
+  barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+  barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+  barrier.dstAccessMask = dst_access;
+  vkCmdPipelineBarrier(
+      cmd,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+      0,
+      1, &barrier,
+      0, nullptr,
+      0, nullptr);
 }
 
 class VulkanBackend final : public ComputeBackend {
@@ -132,13 +157,21 @@ class VulkanBackend final : public ComputeBackend {
   ~VulkanBackend() override { cleanup(); }
 
   bool init(const std::string& spirv_dir, bool enable_validation, std::string& err) {
+    if (artifact_.num_links > 64) {
+      err = "num_links exceeds shader register array limit (64)";
+      return false;
+    }
     if (!create_instance(enable_validation, err)) return false;
     if (!select_device_and_queue(err)) return false;
-    if (!create_command_and_descriptor_pools(err)) return false;
+    if (!create_pools_and_sync(err)) return false;
     if (!upload_static_artifact(err)) return false;
     if (!create_pipeline(spirv_dir + "/kinematics_forward.comp.spv", 16u, sizeof(KinematicsPushConstants), kin_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/kinematics_backward.comp.spv", 13u, sizeof(KinematicsBackwardPushConstants), kin_bwd_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/self_collision.comp.spv", 5u, sizeof(SelfCollisionPushConstants), sc_pipe_, err)) return false;
-    if (!create_pipeline(spirv_dir + "/scene_collision.comp.spv", 8u, sizeof(SceneCollisionPushConstants), scene_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/scene_collision.comp.spv", 9u, sizeof(SceneCollisionPushConstants), scene_pipe_, err)) return false;
+    // Pre-allocate minimum scene & workspace buffers so steady-state dispatches do zero allocations.
+    if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, err)) return false;
+    if (!ensure_batch_workspace(1, err)) return false;
     return true;
   }
 
@@ -153,75 +186,90 @@ class VulkanBackend final : public ComputeBackend {
       std::int32_t batch_size,
       KinematicsOutput& out,
       std::string& err) override {
-    const int L = artifact_.num_links;
-    const int D = artifact_.num_dof;
-    const int T = artifact_.num_tool_frames;
-    const int S = artifact_.num_spheres;
-    if (batch_size <= 0 || static_cast<std::size_t>(batch_size * D) != q_batch.size()) {
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
+    const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (batch_size <= 0 || static_cast<std::size_t>(batch_size) * D != q_batch.size()) {
       err = "Invalid q_batch size for Vulkan compute_kinematics";
       return false;
     }
+    if (!ensure_batch_workspace(batch_size, err)) return false;
 
-    VkBufferHandle q_buf, cumul_buf, pos_buf, quat_buf, jac_buf, sph_buf;
-    auto destroy_temps = [&]() {
-      destroy_buffer(q_buf);
-      destroy_buffer(cumul_buf);
-      destroy_buffer(pos_buf);
-      destroy_buffer(quat_buf);
-      destroy_buffer(jac_buf);
-      destroy_buffer(sph_buf);
-    };
+    std::memcpy(ws_q_.mapped, q_batch.data(), q_batch.size() * sizeof(float));
 
-    if (!create_storage_buffer(q_batch.size() * sizeof(float), q_batch.data(), q_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * L * 12) * sizeof(float), nullptr, cumul_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * T * 3) * sizeof(float), nullptr, pos_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * T * 4) * sizeof(float), nullptr, quat_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * T * 6 * D) * sizeof(float), nullptr, jac_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * S * 4) * sizeof(float), nullptr, sph_buf, err)) {
-      destroy_temps();
-      return false;
-    }
-
-    const std::vector<VkBufferHandle*> bindings = {
-        &buf_fixed_transforms_,
-        &buf_joint_map_type_,
-        &buf_joint_map_,
-        &buf_link_map_,
-        &buf_tool_frame_map_,
-        &buf_joint_offset_map_,
-        &buf_tj_offsets_,
-        &buf_tj_data_,
-        &buf_link_sphere_map_,
-        &buf_link_spheres_,
-        &q_buf,
-        &cumul_buf,
-        &pos_buf,
-        &quat_buf,
-        &jac_buf,
-        &sph_buf,
-    };
-
-    const KinematicsPushConstants pc{batch_size, L, D, T, S};
+    const KinematicsPushConstants pc{
+        batch_size, artifact_.num_links, artifact_.num_dof, artifact_.num_tool_frames, artifact_.num_spheres};
     const std::uint32_t groups_x =
         (static_cast<std::uint32_t>(batch_size) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
         TargetLimits::kPreferredWorkGroupSizeX;
 
-    if (!dispatch_sync(kin_pipe_, bindings, &pc, sizeof(pc), groups_x, err)) {
-      destroy_temps();
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.layout, 0, 1, &kin_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, kin_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    out.tool_positions.resize(B * T * 3u);
+    out.tool_quaternions_wxyz.resize(B * T * 4u);
+    out.tool_jacobians.resize(B * T * 6u * D);
+    out.robot_spheres.resize(B * S * 4u);
+    out.cumul_transforms.resize(B * L * 12u);
+
+    safe_memcpy(out.tool_positions.data(), ws_tool_pos_.mapped, out.tool_positions.size() * sizeof(float));
+    safe_memcpy(out.tool_quaternions_wxyz.data(), ws_tool_quat_.mapped, out.tool_quaternions_wxyz.size() * sizeof(float));
+    safe_memcpy(out.tool_jacobians.data(), ws_jac_.mapped, out.tool_jacobians.size() * sizeof(float));
+    safe_memcpy(out.robot_spheres.data(), ws_spheres_.mapped, out.robot_spheres.size() * sizeof(float));
+    safe_memcpy(out.cumul_transforms.data(), ws_cumul_.mapped, out.cumul_transforms.size() * sizeof(float));
+    return true;
+  }
+
+  bool compute_kinematics_backward(
+      const std::vector<float>& cumul_transforms,
+      const std::vector<float>& grad_spheres,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      std::int32_t batch_size,
+      KinematicsBackwardOutput& out,
+      std::string& err) override {
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
+    const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (batch_size <= 0 ||
+        cumul_transforms.size() != B * L * 12u ||
+        grad_spheres.size() != B * S * 4u ||
+        grad_tool_pos.size() != B * T * 3u ||
+        grad_tool_quat_wxyz.size() != B * T * 4u) {
+      err = "Invalid tensor size for Vulkan compute_kinematics_backward";
       return false;
     }
+    if (!ensure_batch_workspace(batch_size, err)) return false;
 
-    out.tool_positions.resize(static_cast<std::size_t>(batch_size * T * 3));
-    out.tool_quaternions_wxyz.resize(static_cast<std::size_t>(batch_size * T * 4));
-    out.tool_jacobians.resize(static_cast<std::size_t>(batch_size * T * 6 * D));
-    out.robot_spheres.resize(static_cast<std::size_t>(batch_size * S * 4));
+    safe_memcpy(ws_cumul_.mapped, cumul_transforms.data(), cumul_transforms.size() * sizeof(float));
+    safe_memcpy(ws_grad_spheres_.mapped, grad_spheres.data(), grad_spheres.size() * sizeof(float));
+    safe_memcpy(ws_grad_tool_pos_.mapped, grad_tool_pos.data(), grad_tool_pos.size() * sizeof(float));
+    safe_memcpy(ws_grad_tool_quat_.mapped, grad_tool_quat_wxyz.data(), grad_tool_quat_wxyz.size() * sizeof(float));
 
-    std::memcpy(out.tool_positions.data(), pos_buf.mapped, out.tool_positions.size() * sizeof(float));
-    std::memcpy(out.tool_quaternions_wxyz.data(), quat_buf.mapped, out.tool_quaternions_wxyz.size() * sizeof(float));
-    std::memcpy(out.tool_jacobians.data(), jac_buf.mapped, out.tool_jacobians.size() * sizeof(float));
-    std::memcpy(out.robot_spheres.data(), sph_buf.mapped, out.robot_spheres.size() * sizeof(float));
+    const KinematicsBackwardPushConstants pc{
+        batch_size, artifact_.num_links, artifact_.num_dof,
+        artifact_.num_tool_frames, artifact_.num_spheres, artifact_.influence_word_count};
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(batch_size) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
 
-    destroy_temps();
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.layout, 0, 1, &kin_bwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, kin_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.grad_q.resize(B * D);
+    std::memcpy(out.grad_q.data(), ws_grad_q_.mapped, out.grad_q.size() * sizeof(float));
     return true;
   }
 
@@ -238,142 +286,214 @@ class VulkanBackend final : public ComputeBackend {
       err = "num_spheres exceeds TargetLimits::kMaxSelfCollisionSpheres (256)";
       return false;
     }
-    if (batch_size <= 0 ||
-        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    if (batch_size <= 0 || B * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
       err = "Invalid robot_spheres size for Vulkan compute_self_collision";
       return false;
     }
+    if (!ensure_batch_workspace(batch_size, err)) return false;
 
-    VkBufferHandle sph_buf, dist_buf, grad_buf;
-    auto destroy_temps = [&]() {
-      destroy_buffer(sph_buf);
-      destroy_buffer(dist_buf);
-      destroy_buffer(grad_buf);
-    };
+    safe_memcpy(ws_spheres_.mapped, robot_spheres.data(), robot_spheres.size() * sizeof(float));
 
-    if (!create_storage_buffer(robot_spheres.size() * sizeof(float), robot_spheres.data(), sph_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size) * sizeof(float), nullptr, dist_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(batch_size * S * 4) * sizeof(float), nullptr, grad_buf, err)) {
-      destroy_temps();
-      return false;
-    }
+    const SelfCollisionPushConstants pc{batch_size, S, P, static_cast<std::uint32_t>(mode), weight};
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.layout, 0, 1, &sc_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, sc_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!submit_and_wait(err)) return false;
 
-    const std::vector<VkBufferHandle*> bindings = {
-        &sph_buf,
-        &buf_sc_offsets_,
-        &buf_sc_pairs_,
-        &dist_buf,
-        &grad_buf,
-    };
-
-    const SelfCollisionPushConstants pc{
-        batch_size, S, P, static_cast<std::uint32_t>(mode), weight};
-    if (!dispatch_sync(sc_pipe_, bindings, &pc, sizeof(pc), static_cast<std::uint32_t>(batch_size), err)) {
-      destroy_temps();
-      return false;
-    }
-
-    out.distances.resize(static_cast<std::size_t>(batch_size));
-    out.sphere_gradients.resize(static_cast<std::size_t>(batch_size * S * 4));
-    std::memcpy(out.distances.data(), dist_buf.mapped, out.distances.size() * sizeof(float));
-    std::memcpy(out.sphere_gradients.data(), grad_buf.mapped, out.sphere_gradients.size() * sizeof(float));
-
-    destroy_temps();
+    out.distances.resize(B);
+    out.sphere_gradients.resize(B * static_cast<std::size_t>(S) * 4u);
+    safe_memcpy(out.distances.data(), ws_sc_dist_.mapped, out.distances.size() * sizeof(float));
+    safe_memcpy(out.sphere_gradients.data(), ws_grad_spheres_.mapped, out.sphere_gradients.size() * sizeof(float));
     return true;
   }
 
   bool compute_scene_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
-      const SceneData& scene,
+      const SceneRuntime& scene_rt,
       float weight,
       float activation_distance,
+      const SceneCollisionOptions& options,
       SceneCollisionOutput& out,
       std::string& err) override {
     const int S = artifact_.num_spheres;
-    if (batch_size <= 0 ||
-        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    const std::size_t total = B * static_cast<std::size_t>(S);
+    if (batch_size <= 0 || total * 4u != robot_spheres.size()) {
       err = "Invalid robot_spheres size for Vulkan compute_scene_collision";
       return false;
     }
-    if (!(activation_distance >= 0.0f)) {
+    if (!std::isfinite(activation_distance) || activation_distance < 0.0f) {
       err = "Invalid activation_distance (must be finite and >= 0)";
       return false;
     }
-    for (const auto& hdr : scene.voxel_grids) {
-      if (hdr.enabled == 0u) continue;
-      if (hdr.nx <= 0 || hdr.ny <= 0 || hdr.nz <= 0 || !(hdr.voxel_size > 0.0f)) {
-        err = "Invalid VoxelGridHeader dims or voxel_size";
-        return false;
-      }
-      const std::uint64_t count =
-          static_cast<std::uint64_t>(hdr.nx) * static_cast<std::uint64_t>(hdr.ny) * static_cast<std::uint64_t>(hdr.nz);
-      if (static_cast<std::uint64_t>(hdr.data_offset) + count > scene.voxel_esdf_data.size()) {
-        err = "VoxelGridHeader data_offset + volume exceeds voxel_esdf_data size";
-        return false;
-      }
+    if (!options.sphere_collision_mask.empty() &&
+        options.sphere_collision_mask.size() != static_cast<std::size_t>(S)) {
+      err = "sphere_collision_mask size mismatch";
+      return false;
     }
-
-    const int total = batch_size * S;
-    VkBufferHandle sph_buf, cub_buf, cap_buf, cyl_buf, vhdr_buf, vdat_buf, dist_buf, grad_buf;
-    auto destroy_temps = [&]() {
-      destroy_buffer(sph_buf);
-      destroy_buffer(cub_buf);
-      destroy_buffer(cap_buf);
-      destroy_buffer(cyl_buf);
-      destroy_buffer(vhdr_buf);
-      destroy_buffer(vdat_buf);
-      destroy_buffer(dist_buf);
-      destroy_buffer(grad_buf);
-    };
-
-    if (!create_storage_buffer(robot_spheres.size() * sizeof(float), robot_spheres.data(), sph_buf, err) ||
-        !create_storage_buffer(scene.cuboids.size() * sizeof(CuboidObstacle), scene.cuboids.empty() ? nullptr : scene.cuboids.data(), cub_buf, err) ||
-        !create_storage_buffer(scene.capsules.size() * sizeof(CapsuleObstacle), scene.capsules.empty() ? nullptr : scene.capsules.data(), cap_buf, err) ||
-        !create_storage_buffer(scene.cylinders.size() * sizeof(CylinderObstacle), scene.cylinders.empty() ? nullptr : scene.cylinders.data(), cyl_buf, err) ||
-        !create_storage_buffer(scene.voxel_grids.size() * sizeof(VoxelGridHeader), scene.voxel_grids.empty() ? nullptr : scene.voxel_grids.data(), vhdr_buf, err) ||
-        !create_storage_buffer(scene.voxel_esdf_data.size() * sizeof(float), scene.voxel_esdf_data.empty() ? nullptr : scene.voxel_esdf_data.data(), vdat_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(total) * sizeof(float), nullptr, dist_buf, err) ||
-        !create_storage_buffer(static_cast<std::size_t>(total * 4) * sizeof(float), nullptr, grad_buf, err)) {
-      destroy_temps();
+    const std::size_t dist_size = options.sum_distance ? B : total;
+    if (options.accumulate && (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u)) {
+      err = "Pre-sized output buffers required when accumulate=true";
       return false;
     }
 
-    const std::vector<VkBufferHandle*> bindings = {
-        &sph_buf,
-        &cub_buf,
-        &cap_buf,
-        &cyl_buf,
-        &vhdr_buf,
-        &vdat_buf,
-        &dist_buf,
-        &grad_buf,
-    };
+    if (!ensure_batch_workspace(batch_size, err)) return false;
+    if (!sync_scene(scene_rt, err)) return false;
+    upload_sphere_mask(options.sphere_collision_mask);
 
+    safe_memcpy(ws_spheres_.mapped, robot_spheres.data(), robot_spheres.size() * sizeof(float));
+    if (options.accumulate) {
+      safe_memcpy(ws_scene_dist_.mapped, out.distances.data(), dist_size * sizeof(float));
+      safe_memcpy(ws_grad_spheres_.mapped, out.sphere_gradients.data(), total * 4u * sizeof(float));
+    }
+
+    const SceneData& sc = scene_rt.data();
+    const std::uint32_t flags = (options.accumulate ? 1u : 0u) | (options.sum_distance ? 2u : 0u);
     const SceneCollisionPushConstants pc{
-        total,
-        static_cast<std::int32_t>(scene.cuboids.size()),
-        static_cast<std::int32_t>(scene.capsules.size()),
-        static_cast<std::int32_t>(scene.cylinders.size()),
-        static_cast<std::int32_t>(scene.voxel_grids.size()),
+        batch_size,
+        S,
+        static_cast<std::int32_t>(sc.cuboids.size()),
+        static_cast<std::int32_t>(sc.capsules.size()),
+        static_cast<std::int32_t>(sc.cylinders.size()),
+        static_cast<std::int32_t>(sc.voxel_grids.size()),
+        flags,
         weight,
         activation_distance,
     };
-    const std::uint32_t groups_x =
-        (static_cast<std::uint32_t>(total) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
-        TargetLimits::kPreferredWorkGroupSizeX;
 
-    if (!dispatch_sync(scene_pipe_, bindings, &pc, sizeof(pc), groups_x, err)) {
-      destroy_temps();
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.distances.resize(dist_size);
+    out.sphere_gradients.resize(total * 4u);
+    safe_memcpy(out.distances.data(), ws_scene_dist_.mapped, dist_size * sizeof(float));
+    safe_memcpy(out.sphere_gradients.data(), ws_grad_spheres_.mapped, total * 4u * sizeof(float));
+    return true;
+  }
+
+  bool compute_rollout_step(
+      const std::vector<float>& q_batch,
+      std::int32_t batch_size,
+      const SceneRuntime& scene_rt,
+      float self_coll_weight,
+      SelfCollisionMode self_coll_mode,
+      float scene_weight,
+      float scene_eta,
+      const std::vector<float>& grad_tool_pos,
+      const std::vector<float>& grad_tool_quat_wxyz,
+      const std::vector<std::uint32_t>& sphere_collision_mask,
+      RolloutStepOutput& out,
+      std::string& err) override {
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
+    const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (artifact_.num_spheres > TargetLimits::kMaxSelfCollisionSpheres) {
+      err = "num_spheres exceeds TargetLimits::kMaxSelfCollisionSpheres (256)";
+      return false;
+    }
+    if (batch_size <= 0 || q_batch.size() != B * D ||
+        grad_tool_pos.size() != B * T * 3u || grad_tool_quat_wxyz.size() != B * T * 4u ||
+        !std::isfinite(scene_eta) || scene_eta < 0.0f) {
+      err = "Invalid input dimensions or scene_eta for Vulkan compute_rollout_step";
+      return false;
+    }
+    if (!sphere_collision_mask.empty() && sphere_collision_mask.size() != S) {
+      err = "sphere_collision_mask size mismatch";
       return false;
     }
 
-    out.distances.resize(static_cast<std::size_t>(total));
-    out.sphere_gradients.resize(static_cast<std::size_t>(total * 4));
-    std::memcpy(out.distances.data(), dist_buf.mapped, out.distances.size() * sizeof(float));
-    std::memcpy(out.sphere_gradients.data(), grad_buf.mapped, out.sphere_gradients.size() * sizeof(float));
+    if (!ensure_batch_workspace(batch_size, err)) return false;
+    if (!sync_scene(scene_rt, err)) return false;
+    upload_sphere_mask(sphere_collision_mask);
 
-    destroy_temps();
+    // Upload only inputs once; all intermediate tensors stay GPU-resident across the 4-kernel chain!
+    std::memcpy(ws_q_.mapped, q_batch.data(), q_batch.size() * sizeof(float));
+    std::memcpy(ws_grad_tool_pos_.mapped, grad_tool_pos.data(), grad_tool_pos.size() * sizeof(float));
+    std::memcpy(ws_grad_tool_quat_.mapped, grad_tool_quat_wxyz.data(), grad_tool_quat_wxyz.size() * sizeof(float));
+    std::memset(ws_scene_dist_.mapped, 0, B * sizeof(float));
+
+    const std::uint32_t batch_groups =
+        (static_cast<std::uint32_t>(batch_size) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+
+    const KinematicsPushConstants kin_pc{
+        batch_size, artifact_.num_links, artifact_.num_dof, artifact_.num_tool_frames, artifact_.num_spheres};
+    const SelfCollisionPushConstants sc_pc{
+        batch_size, artifact_.num_spheres, artifact_.num_self_collision_pairs,
+        static_cast<std::uint32_t>(self_coll_mode), self_coll_weight};
+    const SceneData& sc = scene_rt.data();
+    const SceneCollisionPushConstants scene_pc{
+        batch_size, artifact_.num_spheres,
+        static_cast<std::int32_t>(sc.cuboids.size()),
+        static_cast<std::int32_t>(sc.capsules.size()),
+        static_cast<std::int32_t>(sc.cylinders.size()),
+        static_cast<std::int32_t>(sc.voxel_grids.size()),
+        1u | 2u,  // accumulate=true (adds onto self-collision grad_spheres), sum_distance=true
+        scene_weight,
+        scene_eta,
+    };
+    const KinematicsBackwardPushConstants bwd_pc{
+        batch_size, artifact_.num_links, artifact_.num_dof,
+        artifact_.num_tool_frames, artifact_.num_spheres, artifact_.influence_word_count};
+
+    // Single command buffer recording: FK -> Barrier -> SelfColl -> Barrier -> SceneColl -> Barrier -> KinBwd
+    if (!begin_cmd(err)) return false;
+
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.layout, 0, 1, &kin_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, kin_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kin_pc), &kin_pc);
+    vkCmdDispatch(cmd_, batch_groups, 1, 1);
+
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.layout, 0, 1, &sc_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, sc_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sc_pc), &sc_pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scene_pc), &scene_pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.layout, 0, 1, &kin_bwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, kin_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bwd_pc), &bwd_pc);
+    vkCmdDispatch(cmd_, batch_groups, 1, 1);
+
+    if (!submit_and_wait(err)) return false;
+
+    out.kinematics.tool_positions.resize(B * T * 3u);
+    out.kinematics.tool_quaternions_wxyz.resize(B * T * 4u);
+    out.kinematics.tool_jacobians.resize(B * T * 6u * D);
+    out.kinematics.robot_spheres.resize(B * S * 4u);
+    out.kinematics.cumul_transforms.resize(B * L * 12u);
+    out.self_collision_distances.resize(B);
+    out.scene_collision_distances.resize(B);
+    out.grad_q.resize(B * D);
+
+    safe_memcpy(out.kinematics.tool_positions.data(), ws_tool_pos_.mapped, out.kinematics.tool_positions.size() * sizeof(float));
+    safe_memcpy(out.kinematics.tool_quaternions_wxyz.data(), ws_tool_quat_.mapped, out.kinematics.tool_quaternions_wxyz.size() * sizeof(float));
+    safe_memcpy(out.kinematics.tool_jacobians.data(), ws_jac_.mapped, out.kinematics.tool_jacobians.size() * sizeof(float));
+    safe_memcpy(out.kinematics.robot_spheres.data(), ws_spheres_.mapped, out.kinematics.robot_spheres.size() * sizeof(float));
+    safe_memcpy(out.kinematics.cumul_transforms.data(), ws_cumul_.mapped, out.kinematics.cumul_transforms.size() * sizeof(float));
+    safe_memcpy(out.self_collision_distances.data(), ws_sc_dist_.mapped, B * sizeof(float));
+    safe_memcpy(out.scene_collision_distances.data(), ws_scene_dist_.mapped, B * sizeof(float));
+    safe_memcpy(out.grad_q.data(), ws_grad_q_.mapped, out.grad_q.size() * sizeof(float));
     return true;
   }
 
@@ -504,7 +624,7 @@ class VulkanBackend final : public ComputeBackend {
     return true;
   }
 
-  bool create_command_and_descriptor_pools(std::string& err) {
+  bool create_pools_and_sync(std::string& err) {
     VkCommandPoolCreateInfo cpci{};
     cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     cpci.queueFamilyIndex = compute_queue_family_;
@@ -514,14 +634,30 @@ class VulkanBackend final : public ComputeBackend {
       return false;
     }
 
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = cmd_pool_;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(device_, &cbai, &cmd_) != VK_SUCCESS) {
+      err = "vkAllocateCommandBuffers failed";
+      return false;
+    }
+
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    if (vkCreateFence(device_, &fci, nullptr, &fence_) != VK_SUCCESS) {
+      err = "vkCreateFence failed";
+      return false;
+    }
+
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     pool_size.descriptorCount = 128;
 
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dpci.maxSets = 32;
+    dpci.maxSets = 16;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &pool_size;
     if (vkCreateDescriptorPool(device_, &dpci, nullptr, &desc_pool_) != VK_SUCCESS) {
@@ -539,20 +675,14 @@ class VulkanBackend final : public ComputeBackend {
       if ((type_bits & (1u << i)) == 0) continue;
       const VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
       if ((flags & required) == required) {
-        if ((flags & preferred) == preferred) {
-          return static_cast<std::int32_t>(i);
-        }
+        if ((flags & preferred) == preferred) return static_cast<std::int32_t>(i);
         if (fallback < 0) fallback = static_cast<std::int32_t>(i);
       }
     }
     return fallback;
   }
 
-  bool create_storage_buffer(
-      std::size_t byte_size,
-      const void* initial_data,
-      VkBufferHandle& out,
-      std::string& err) {
+  bool create_storage_buffer(std::size_t byte_size, const void* initial_data, VkBufferHandle& out, std::string& err) {
     const std::size_t alloc_size = (byte_size == 0) ? 16u : byte_size;
     if (alloc_size > TargetLimits::kMaxStorageBufferRangeBytes) {
       err = "Requested SSBO exceeds Adreno A623 128 MiB maxStorageBufferRange";
@@ -590,13 +720,9 @@ class VulkanBackend final : public ComputeBackend {
       destroy_buffer(out);
       return false;
     }
-    if (vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS) {
-      err = "vkBindBufferMemory failed";
-      destroy_buffer(out);
-      return false;
-    }
-    if (vkMapMemory(device_, out.memory, 0, alloc_size, 0, &out.mapped) != VK_SUCCESS) {
-      err = "vkMapMemory failed";
+    if (vkBindBufferMemory(device_, out.buffer, out.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(device_, out.memory, 0, alloc_size, 0, &out.mapped) != VK_SUCCESS) {
+      err = "vkBindBufferMemory or vkMapMemory failed";
       destroy_buffer(out);
       return false;
     }
@@ -638,7 +764,178 @@ class VulkanBackend final : public ComputeBackend {
            create_storage_buffer(artifact_.link_sphere_map.size() * sizeof(std::int32_t), artifact_.link_sphere_map.data(), buf_link_sphere_map_, err) &&
            create_storage_buffer(artifact_.link_spheres.size() * sizeof(float), artifact_.link_spheres.data(), buf_link_spheres_, err) &&
            create_storage_buffer(artifact_.self_collision_pairs.size() * sizeof(std::int32_t), artifact_.self_collision_pairs.data(), buf_sc_pairs_, err) &&
-           create_storage_buffer(artifact_.self_collision_offsets.size() * sizeof(float), artifact_.self_collision_offsets.data(), buf_sc_offsets_, err);
+           create_storage_buffer(artifact_.self_collision_offsets.size() * sizeof(float), artifact_.self_collision_offsets.data(), buf_sc_offsets_, err) &&
+           create_storage_buffer(artifact_.joint_links_offsets.size() * sizeof(std::int32_t), artifact_.joint_links_offsets.data(), buf_jl_offsets_, err) &&
+           create_storage_buffer(artifact_.joint_links_data.size() * sizeof(std::int32_t), artifact_.joint_links_data.data(), buf_jl_data_, err) &&
+           create_storage_buffer(artifact_.joint_link_influence_words.size() * sizeof(std::uint32_t), artifact_.joint_link_influence_words.data(), buf_influence_words_, err) &&
+           create_storage_buffer(static_cast<std::size_t>(artifact_.num_spheres) * sizeof(std::uint32_t), nullptr, ws_sphere_mask_, err);
+  }
+
+  void upload_sphere_mask(const std::vector<std::uint32_t>& mask) {
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    auto* dst = static_cast<std::uint32_t*>(ws_sphere_mask_.mapped);
+    if (mask.empty()) {
+      for (std::size_t i = 0; i < S; ++i) dst[i] = 0xFFFFFFFFu;
+    } else {
+      std::memcpy(dst, mask.data(), S * sizeof(std::uint32_t));
+    }
+  }
+
+  void update_dset(VkDescriptorSet dset, const std::vector<VkBufferHandle*>& buffers) {
+    std::vector<VkDescriptorBufferInfo> infos(buffers.size());
+    std::vector<VkWriteDescriptorSet> writes(buffers.size());
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+      infos[i].buffer = buffers[i]->buffer;
+      infos[i].offset = 0;
+      infos[i].range = buffers[i]->size;
+      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+      writes[i].dstSet = dset;
+      writes[i].dstBinding = static_cast<std::uint32_t>(i);
+      writes[i].descriptorCount = 1;
+      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      writes[i].pBufferInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+  }
+
+  void rebind_all_descriptors() {
+    update_dset(kin_pipe_.dset, {
+        &buf_fixed_transforms_, &buf_joint_map_type_, &buf_joint_map_, &buf_link_map_,
+        &buf_tool_frame_map_, &buf_joint_offset_map_, &buf_tj_offsets_, &buf_tj_data_,
+        &buf_link_sphere_map_, &buf_link_spheres_,
+        &ws_q_, &ws_cumul_, &ws_tool_pos_, &ws_tool_quat_, &ws_jac_, &ws_spheres_,
+    });
+    update_dset(kin_bwd_pipe_.dset, {
+        &buf_joint_map_type_, &buf_tool_frame_map_, &buf_joint_offset_map_,
+        &buf_link_sphere_map_, &buf_link_spheres_,
+        &buf_jl_offsets_, &buf_jl_data_, &buf_influence_words_,
+        &ws_cumul_, &ws_grad_spheres_, &ws_grad_tool_pos_, &ws_grad_tool_quat_, &ws_grad_q_,
+    });
+    update_dset(sc_pipe_.dset, {
+        &ws_spheres_, &buf_sc_offsets_, &buf_sc_pairs_, &ws_sc_dist_, &ws_grad_spheres_,
+    });
+    update_dset(scene_pipe_.dset, {
+        &ws_spheres_, &sc_cuboids_, &sc_capsules_, &sc_cylinders_,
+        &sc_voxel_grids_, &sc_voxel_data_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_,
+    });
+  }
+
+  bool ensure_batch_workspace(std::int32_t batch_size, std::string& err) {
+    if (batch_size <= ws_batch_capacity_) return true;
+    destroy_workspace_buffers();
+
+    const std::size_t B = static_cast<std::size_t>(batch_size);
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
+    const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+
+    if (!create_storage_buffer(B * D * sizeof(float), nullptr, ws_q_, err) ||
+        !create_storage_buffer(B * L * 12u * sizeof(float), nullptr, ws_cumul_, err) ||
+        !create_storage_buffer(B * T * 3u * sizeof(float), nullptr, ws_tool_pos_, err) ||
+        !create_storage_buffer(B * T * 4u * sizeof(float), nullptr, ws_tool_quat_, err) ||
+        !create_storage_buffer(B * T * 6u * D * sizeof(float), nullptr, ws_jac_, err) ||
+        !create_storage_buffer(B * S * 4u * sizeof(float), nullptr, ws_spheres_, err) ||
+        !create_storage_buffer(B * sizeof(float), nullptr, ws_sc_dist_, err) ||
+        !create_storage_buffer(std::max<std::size_t>(B, B * S) * sizeof(float), nullptr, ws_scene_dist_, err) ||
+        !create_storage_buffer(B * S * 4u * sizeof(float), nullptr, ws_grad_spheres_, err) ||
+        !create_storage_buffer(B * T * 3u * sizeof(float), nullptr, ws_grad_tool_pos_, err) ||
+        !create_storage_buffer(B * T * 4u * sizeof(float), nullptr, ws_grad_tool_quat_, err) ||
+        !create_storage_buffer(B * D * sizeof(float), nullptr, ws_grad_q_, err)) {
+      destroy_workspace_buffers();
+      return false;
+    }
+    ws_batch_capacity_ = batch_size;
+    rebind_all_descriptors();
+    return true;
+  }
+
+  void destroy_workspace_buffers() {
+    destroy_buffer(ws_q_);
+    destroy_buffer(ws_cumul_);
+    destroy_buffer(ws_tool_pos_);
+    destroy_buffer(ws_tool_quat_);
+    destroy_buffer(ws_jac_);
+    destroy_buffer(ws_spheres_);
+    destroy_buffer(ws_sc_dist_);
+    destroy_buffer(ws_scene_dist_);
+    destroy_buffer(ws_grad_spheres_);
+    destroy_buffer(ws_grad_tool_pos_);
+    destroy_buffer(ws_grad_tool_quat_);
+    destroy_buffer(ws_grad_q_);
+    ws_batch_capacity_ = 0;
+  }
+
+  static void safe_memcpy(void* dst, const void* src, std::size_t bytes) noexcept {
+    if (bytes > 0u) {
+      std::memcpy(dst, src, bytes);
+    }
+  }
+
+  bool ensure_scene_buffers(
+      std::size_t n_cub, std::size_t n_cap, std::size_t n_cyl,
+      std::size_t n_vox, std::size_t n_vox_floats, std::string& err) {
+    bool resized = false;
+    auto grow = [&](VkBufferHandle& h, std::size_t bytes) -> bool {
+      const std::size_t req = (bytes == 0u) ? 16u : bytes;
+      if (h.buffer != VK_NULL_HANDLE && h.size >= req) return true;
+      VkBufferHandle replacement{};
+      if (!create_storage_buffer(req, nullptr, replacement, err)) {
+        return false;
+      }
+      destroy_buffer(h);
+      h = replacement;
+      resized = true;
+      return true;
+    };
+    const bool ok =
+        grow(sc_cuboids_, n_cub * sizeof(CuboidObstacle)) &&
+        grow(sc_capsules_, n_cap * sizeof(CapsuleObstacle)) &&
+        grow(sc_cylinders_, n_cyl * sizeof(CylinderObstacle)) &&
+        grow(sc_voxel_grids_, n_vox * sizeof(VoxelGridHeader)) &&
+        grow(sc_voxel_data_, n_vox_floats * sizeof(float));
+    if (resized) {
+      cached_scene_id_ = 0u;
+      cached_scene_version_ = 0u;
+      if (ws_batch_capacity_ > 0) {
+        rebind_all_descriptors();
+      }
+    }
+    return ok;
+  }
+
+  bool sync_scene(const SceneRuntime& scene_rt, std::string& err) {
+    const SceneData& sc = scene_rt.data();
+    for (const auto& hdr : sc.voxel_grids) {
+      if (hdr.enabled == 0u) continue;
+      if (hdr.nx <= 0 || hdr.ny <= 0 || hdr.nz <= 0 || !(hdr.voxel_size > 0.0f)) {
+        err = "Invalid VoxelGridHeader dims or voxel_size";
+        return false;
+      }
+      const std::uint64_t count =
+          static_cast<std::uint64_t>(hdr.nx) * static_cast<std::uint64_t>(hdr.ny) * static_cast<std::uint64_t>(hdr.nz);
+      if (static_cast<std::uint64_t>(hdr.data_offset) + count > sc.voxel_esdf_data.size()) {
+        err = "VoxelGridHeader data_offset + volume exceeds voxel_esdf_data size";
+        return false;
+      }
+    }
+    if (cached_scene_id_ == scene_rt.id() && cached_scene_version_ == scene_rt.version()) {
+      return true;
+    }
+    if (!ensure_scene_buffers(
+            sc.cuboids.size(), sc.capsules.size(), sc.cylinders.size(),
+            sc.voxel_grids.size(), sc.voxel_esdf_data.size(), err)) {
+      return false;
+    }
+    if (!sc.cuboids.empty()) std::memcpy(sc_cuboids_.mapped, sc.cuboids.data(), sc.cuboids.size() * sizeof(CuboidObstacle));
+    if (!sc.capsules.empty()) std::memcpy(sc_capsules_.mapped, sc.capsules.data(), sc.capsules.size() * sizeof(CapsuleObstacle));
+    if (!sc.cylinders.empty()) std::memcpy(sc_cylinders_.mapped, sc.cylinders.data(), sc.cylinders.size() * sizeof(CylinderObstacle));
+    if (!sc.voxel_grids.empty()) std::memcpy(sc_voxel_grids_.mapped, sc.voxel_grids.data(), sc.voxel_grids.size() * sizeof(VoxelGridHeader));
+    if (!sc.voxel_esdf_data.empty()) std::memcpy(sc_voxel_data_.mapped, sc.voxel_esdf_data.data(), sc.voxel_esdf_data.size() * sizeof(float));
+
+    cached_scene_id_ = scene_rt.id();
+    cached_scene_version_ = scene_rt.version();
+    return true;
   }
 
   bool create_pipeline(
@@ -708,6 +1005,16 @@ class VulkanBackend final : public ComputeBackend {
       err = "vkCreateComputePipelines failed for " + spv_path;
       return false;
     }
+
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = desc_pool_;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &out.set_layout;
+    if (vkAllocateDescriptorSets(device_, &dsai, &out.dset) != VK_SUCCESS) {
+      err = "vkAllocateDescriptorSets failed";
+      return false;
+    }
     return true;
   }
 
@@ -719,96 +1026,40 @@ class VulkanBackend final : public ComputeBackend {
     p = ComputePipelineHandle{};
   }
 
-  bool dispatch_sync(
-      const ComputePipelineHandle& pipe,
-      const std::vector<VkBufferHandle*>& buffers,
-      const void* push_data,
-      std::uint32_t push_size,
-      std::uint32_t groups_x,
-      std::string& err) {
-    VkDescriptorSetAllocateInfo dsai{};
-    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-    dsai.descriptorPool = desc_pool_;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &pipe.set_layout;
-    VkDescriptorSet dset = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(device_, &dsai, &dset) != VK_SUCCESS) {
-      err = "vkAllocateDescriptorSets failed";
+  bool begin_cmd(std::string& err) {
+    if (vkResetCommandBuffer(cmd_, 0) != VK_SUCCESS) {
+      err = "vkResetCommandBuffer failed";
       return false;
     }
-
-    std::vector<VkDescriptorBufferInfo> infos(buffers.size());
-    std::vector<VkWriteDescriptorSet> writes(buffers.size());
-    for (std::size_t i = 0; i < buffers.size(); ++i) {
-      infos[i].buffer = buffers[i]->buffer;
-      infos[i].offset = 0;
-      infos[i].range = buffers[i]->size;
-      writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-      writes[i].dstSet = dset;
-      writes[i].dstBinding = static_cast<std::uint32_t>(i);
-      writes[i].descriptorCount = 1;
-      writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      writes[i].pBufferInfo = &infos[i];
-    }
-    vkUpdateDescriptorSets(device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-
-    VkCommandBufferAllocateInfo cbai{};
-    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cbai.commandPool = cmd_pool_;
-    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cbai.commandBufferCount = 1;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    if (vkAllocateCommandBuffers(device_, &cbai, &cmd) != VK_SUCCESS) {
-      vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
-      err = "vkAllocateCommandBuffers failed";
-      return false;
-    }
-
     VkCommandBufferBeginInfo cbbi{};
     cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    if (vkBeginCommandBuffer(cmd, &cbbi) != VK_SUCCESS) {
-      vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-      vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
+    if (vkBeginCommandBuffer(cmd_, &cbbi) != VK_SUCCESS) {
       err = "vkBeginCommandBuffer failed";
       return false;
     }
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.layout, 0, 1, &dset, 0, nullptr);
-    vkCmdPushConstants(cmd, pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size, push_data);
-    vkCmdDispatch(cmd, groups_x, 1, 1);
-    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-      vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-      vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
+    return true;
+  }
+
+  bool submit_and_wait(std::string& err) {
+    if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
       err = "vkEndCommandBuffer failed";
       return false;
     }
-
-    VkFenceCreateInfo fci{};
-    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    VkFence fence = VK_NULL_HANDLE;
-    if (vkCreateFence(device_, &fci, nullptr, &fence) != VK_SUCCESS) {
-      vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-      vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
-      err = "vkCreateFence failed";
+    if (vkResetFences(device_, 1, &fence_) != VK_SUCCESS) {
+      err = "vkResetFences failed";
       return false;
     }
-
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd;
-    VkResult sub_res = vkQueueSubmit(compute_queue_, 1, &si, fence);
-    if (sub_res == VK_SUCCESS) {
-      sub_res = vkWaitForFences(device_, 1, &fence, VK_TRUE, UINT64_MAX);
+    si.pCommandBuffers = &cmd_;
+    if (vkQueueSubmit(compute_queue_, 1, &si, fence_) != VK_SUCCESS) {
+      err = "vkQueueSubmit failed";
+      return false;
     }
-
-    vkDestroyFence(device_, fence, nullptr);
-    vkFreeCommandBuffers(device_, cmd_pool_, 1, &cmd);
-    vkFreeDescriptorSets(device_, desc_pool_, 1, &dset);
-
-    if (sub_res != VK_SUCCESS) {
-      err = "vkQueueSubmit or vkWaitForFences failed";
+    if (vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+      err = "vkWaitForFences failed";
       return false;
     }
     return true;
@@ -818,8 +1069,16 @@ class VulkanBackend final : public ComputeBackend {
     if (device_ != VK_NULL_HANDLE) {
       vkDeviceWaitIdle(device_);
       destroy_pipeline(kin_pipe_);
+      destroy_pipeline(kin_bwd_pipe_);
       destroy_pipeline(sc_pipe_);
       destroy_pipeline(scene_pipe_);
+      destroy_workspace_buffers();
+      destroy_buffer(sc_cuboids_);
+      destroy_buffer(sc_capsules_);
+      destroy_buffer(sc_cylinders_);
+      destroy_buffer(sc_voxel_grids_);
+      destroy_buffer(sc_voxel_data_);
+      destroy_buffer(ws_sphere_mask_);
       destroy_buffer(buf_fixed_transforms_);
       destroy_buffer(buf_joint_map_type_);
       destroy_buffer(buf_joint_map_);
@@ -832,6 +1091,10 @@ class VulkanBackend final : public ComputeBackend {
       destroy_buffer(buf_link_spheres_);
       destroy_buffer(buf_sc_pairs_);
       destroy_buffer(buf_sc_offsets_);
+      destroy_buffer(buf_jl_offsets_);
+      destroy_buffer(buf_jl_data_);
+      destroy_buffer(buf_influence_words_);
+      if (fence_ != VK_NULL_HANDLE) vkDestroyFence(device_, fence_, nullptr);
       if (desc_pool_ != VK_NULL_HANDLE) vkDestroyDescriptorPool(device_, desc_pool_, nullptr);
       if (cmd_pool_ != VK_NULL_HANDLE) vkDestroyCommandPool(device_, cmd_pool_, nullptr);
       vkDestroyDevice(device_, nullptr);
@@ -840,9 +1103,7 @@ class VulkanBackend final : public ComputeBackend {
     if (debug_messenger_ != VK_NULL_HANDLE && instance_ != VK_NULL_HANDLE) {
       auto destroy_fn = reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(
           vkGetInstanceProcAddr(instance_, "vkDestroyDebugUtilsMessengerEXT"));
-      if (destroy_fn != nullptr) {
-        destroy_fn(instance_, debug_messenger_, nullptr);
-      }
+      if (destroy_fn != nullptr) destroy_fn(instance_, debug_messenger_, nullptr);
       debug_messenger_ = VK_NULL_HANDLE;
     }
     if (instance_ != VK_NULL_HANDLE) {
@@ -862,12 +1123,16 @@ class VulkanBackend final : public ComputeBackend {
   VkDevice device_ = VK_NULL_HANDLE;
   VkQueue compute_queue_ = VK_NULL_HANDLE;
   VkCommandPool cmd_pool_ = VK_NULL_HANDLE;
+  VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+  VkFence fence_ = VK_NULL_HANDLE;
   VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 
   ComputePipelineHandle kin_pipe_{};
+  ComputePipelineHandle kin_bwd_pipe_{};
   ComputePipelineHandle sc_pipe_{};
   ComputePipelineHandle scene_pipe_{};
 
+  // Static robot artifact SSBOs
   VkBufferHandle buf_fixed_transforms_{};
   VkBufferHandle buf_joint_map_type_{};
   VkBufferHandle buf_joint_map_{};
@@ -880,6 +1145,34 @@ class VulkanBackend final : public ComputeBackend {
   VkBufferHandle buf_link_spheres_{};
   VkBufferHandle buf_sc_pairs_{};
   VkBufferHandle buf_sc_offsets_{};
+  VkBufferHandle buf_jl_offsets_{};
+  VkBufferHandle buf_jl_data_{};
+  VkBufferHandle buf_influence_words_{};
+
+  // Persistent pooled batch workspace SSBOs (zero per-call allocation in steady state)
+  std::int32_t ws_batch_capacity_ = 0;
+  VkBufferHandle ws_q_{};
+  VkBufferHandle ws_cumul_{};
+  VkBufferHandle ws_tool_pos_{};
+  VkBufferHandle ws_tool_quat_{};
+  VkBufferHandle ws_jac_{};
+  VkBufferHandle ws_spheres_{};
+  VkBufferHandle ws_sc_dist_{};
+  VkBufferHandle ws_scene_dist_{};
+  VkBufferHandle ws_grad_spheres_{};
+  VkBufferHandle ws_grad_tool_pos_{};
+  VkBufferHandle ws_grad_tool_quat_{};
+  VkBufferHandle ws_grad_q_{};
+  VkBufferHandle ws_sphere_mask_{};
+
+  // Persistent cached scene SSBOs (keyed by unique SceneRuntime::id() + version() to prevent ABA aliasing)
+  std::uint64_t cached_scene_id_ = 0u;
+  std::uint64_t cached_scene_version_ = 0u;
+  VkBufferHandle sc_cuboids_{};
+  VkBufferHandle sc_capsules_{};
+  VkBufferHandle sc_cylinders_{};
+  VkBufferHandle sc_voxel_grids_{};
+  VkBufferHandle sc_voxel_data_{};
 };
 
 }  // namespace
