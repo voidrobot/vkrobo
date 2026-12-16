@@ -1,0 +1,99 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Port of cpp_runtime/robot/kernels/lbfgs.py:29-115 (prepare_initial_state + prepare_search_actions).
+// One workgroup (128 lanes) per problem.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer SeedAction { float seed_action[]; };        // [B * D]
+layout(std430, binding = 1) readonly buffer SeedCost { float seed_cost[]; };            // [B]
+layout(std430, binding = 2) readonly buffer SeedGrad { float seed_grad[]; };            // [B * D]
+layout(std430, binding = 3) readonly buffer StepMax { float step_max[]; };              // [D]
+layout(std430, binding = 4) readonly buffer Scales { float scales[]; };                 // [K]
+
+layout(std430, binding = 5) writeonly buffer BestCost { float best_cost[]; };           // [B]
+layout(std430, binding = 6) writeonly buffer BestAction { float best_action[]; };       // [B * D]
+layout(std430, binding = 7) writeonly buffer ExpCost { float exp_cost[]; };             // [B]
+layout(std430, binding = 8) writeonly buffer ExpAction { float exp_action[]; };         // [B * D]
+layout(std430, binding = 9) writeonly buffer ExpGrad { float exp_grad[]; };             // [B * D]
+layout(std430, binding = 10) writeonly buffer X0 { float x_0[]; };                      // [B * D]
+layout(std430, binding = 11) writeonly buffer Grad0 { float grad_0[]; };                // [B * D]
+layout(std430, binding = 12) writeonly buffer StepDir { float step_dir[]; };            // [B * D]
+layout(std430, binding = 13) writeonly buffer Candidates { float candidates[]; };       // [B * K * D]
+// Packed int/uint state buffers: [B] each
+layout(std430, binding = 14) writeonly buffer IntState {
+  // Layout: [0..B-1]=best_iter, [B..2B-1]=cur_iter, [2B..3B-1]=converged,
+  // [3B..4B-1]=ls_index, [4B..5B-1]=ls_status, [5B..6B-1]=curv_valid,
+  // [6B..7B-1]=hist_head, [7B..8B-1]=hist_count
+  int int_state[];
+};
+layout(std430, binding = 15) writeonly buffer BetaBuf { float beta_buf[]; };            // [B]
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int opt_dim;
+  int n_linesearch;
+  float initial_step_scale;
+} pc;
+
+shared float s_max_scale[128];
+
+void main() {
+  int b = int(gl_WorkGroupID.x);
+  int lane = int(gl_LocalInvocationID.x);
+  if (b >= pc.batch_size) return;
+
+  int base = b * pc.opt_dim;
+  float local_scale = 1.0;
+  for (int j = lane; j < pc.opt_dim; j += 128) {
+    float raw_dir = -pc.initial_step_scale * seed_grad[base + j];
+    float smax = step_max[j];
+    if (smax > 0.0) {
+      local_scale = max(local_scale, abs(raw_dir) / smax);
+    }
+  }
+  s_max_scale[lane] = local_scale;
+  memoryBarrierShared();
+  barrier();
+
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (lane < stride) {
+      s_max_scale[lane] = max(s_max_scale[lane], s_max_scale[lane + stride]);
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  float dir_scale = s_max_scale[0];
+
+  for (int j = lane; j < pc.opt_dim; j += 128) {
+    float a = seed_action[base + j];
+    float g = seed_grad[base + j];
+    float d = -pc.initial_step_scale * g / dir_scale;
+    best_action[base + j] = a;
+    exp_action[base + j] = a;
+    exp_grad[base + j] = g;
+    x_0[base + j] = a;
+    grad_0[base + j] = g;
+    step_dir[base + j] = d;
+    for (int k = 0; k < pc.n_linesearch; ++k) {
+      candidates[(b * pc.n_linesearch + k) * pc.opt_dim + j] = a + scales[k] * d;
+    }
+  }
+
+  if (lane == 0) {
+    int B = pc.batch_size;
+    float c = seed_cost[b];
+    best_cost[b] = c;
+    exp_cost[b] = c;
+    beta_buf[b] = 1.0;
+    int_state[0 * B + b] = 1;  // best_iter
+    int_state[1 * B + b] = 1;  // cur_iter
+    int_state[2 * B + b] = 0;  // converged
+    int_state[3 * B + b] = -1; // ls_index
+    int_state[4 * B + b] = 0;  // ls_status
+    int_state[5 * B + b] = 0;  // curv_valid
+    int_state[6 * B + b] = 0;  // hist_head
+    int_state[7 * B + b] = 0;  // hist_count
+  }
+}

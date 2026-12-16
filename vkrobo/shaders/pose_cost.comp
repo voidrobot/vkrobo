@@ -1,0 +1,201 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Port of wp_pose_metric.py:37-88,187-239 & cpp_runtime/robot/kernels/ik.py:120-277
+// One workgroup (128 lanes) per problem; goalset candidates distributed across lanes.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ToolPositions { float tool_pos[]; };        // [P * T * 3]
+layout(std430, binding = 1) readonly buffer ToolQuats { float tool_quat[]; };           // [P * T * 4] wxyz
+layout(std430, binding = 2) readonly buffer ToolJacobians { float tool_jac[]; };        // [P * T * 6 * D]
+layout(std430, binding = 3) readonly buffer GoalPositions { float goal_pos[]; };        // [B * T * G * 3]
+layout(std430, binding = 4) readonly buffer GoalQuats { float goal_quat[]; };           // [B * T * G * 4] wxyz
+layout(std430, binding = 5) writeonly buffer OutCosts { float out_cost[]; };            // [P]
+layout(std430, binding = 6) writeonly buffer OutPosErr { float out_pos_err[]; };        // [P]
+layout(std430, binding = 7) writeonly buffer OutOriErr { float out_ori_err[]; };        // [P]
+layout(std430, binding = 8) writeonly buffer OutGoalIdx { int out_goal_idx[]; };        // [P * T]
+layout(std430, binding = 9) buffer OutGradQ { float out_grad_q[]; };                    // [P * D]
+
+layout(push_constant) uniform PushConstants {
+  int num_problems;
+  int num_tool_frames;
+  int num_dof;
+  int num_goalset;
+  int num_seeds;
+  int track_orientation;
+  float pos_weight;
+  float ori_weight;
+  float pos_tol;
+  float ori_tol;
+} pc;
+
+shared float s_best_cost[128];
+shared int s_best_idx[128];
+
+void eval_pose_metric(
+    vec3 cur_p, vec4 cur_q_wxyz, vec3 g_p, vec4 g_q_wxyz,
+    float w_p, float w_r, float tol_p, float tol_r,
+    out float c_p, out float c_r, out float d_p, out float d_r,
+    out vec3 grad_p, out vec3 grad_w) {
+  vec3 dp = cur_p - g_p;
+  float dp2 = max(dot(dp, dp), 0.0);
+  d_p = sqrt(dp2);
+  c_p = 0.5 * w_p * dp2;
+  grad_p = w_p * dp;
+  if (d_p <= tol_p) {
+    c_p = 0.0;
+    d_p = 0.0;
+    grad_p = vec3(0.0);
+  }
+
+  c_r = 0.0;
+  d_r = 0.0;
+  grad_w = vec3(0.0);
+  if (w_r != 0.0) {
+    float cw = cur_q_wxyz.x, cx = cur_q_wxyz.y, cy = cur_q_wxyz.z, cz = cur_q_wxyz.w;
+    float gw = g_q_wxyz.x, gx = g_q_wxyz.y, gy = g_q_wxyz.z, gz = g_q_wxyz.w;
+    float g_norm2 = gw * gw + gx * gx + gy * gy + gz * gz;
+    float inv_g2 = (g_norm2 > 0.0) ? (1.0 / g_norm2) : 0.0;
+    float igw = gw * inv_g2;
+    float igx = -gx * inv_g2;
+    float igy = -gy * inv_g2;
+    float igz = -gz * inv_g2;
+
+    float ex = cw * igx + cx * igw + cy * igz - cz * igy;
+    float ey = cw * igy - cx * igz + cy * igw + cz * igx;
+    float ez = cw * igz + cx * igy - cy * igx + cz * igw;
+    float ew = cw * igw - cx * igx - cy * igy - cz * igz;
+    float e_norm = sqrt(ex * ex + ey * ey + ez * ez + ew * ew);
+    if (e_norm > 0.0) {
+      float inv_e = 1.0 / e_norm;
+      ex *= inv_e; ey *= inv_e; ez *= inv_e; ew *= inv_e;
+    }
+    bool flip = (ew < 0.0);
+    if (ew == 0.0) {
+      if (ex != 0.0) {
+        flip = (ex < 0.0);
+      } else if (ey != 0.0) {
+        flip = (ey < 0.0);
+      } else if (ez != 0.0) {
+        flip = (ez < 0.0);
+      }
+    }
+    if (flip) {
+      ex = -ex; ey = -ey; ez = -ez; ew = -ew;
+    }
+    vec3 er = vec3(2.0 * ex, 2.0 * ey, 2.0 * ez);
+    float dr2 = max(dot(er, er), 0.0);
+    d_r = sqrt(dr2);
+    c_r = w_r * dr2;
+    vec3 ge = 2.0 * w_r * er;
+    grad_w = vec3(
+        ew * ge.x - ez * ge.y + ey * ge.z,
+        ez * ge.x + ew * ge.y - ex * ge.z,
+        -ey * ge.x + ex * ge.y + ew * ge.z);
+    if (d_r <= tol_r) {
+      c_r = 0.0;
+      d_r = 0.0;
+      grad_w = vec3(0.0);
+    }
+  }
+}
+
+void main() {
+  int p = int(gl_WorkGroupID.x);
+  int lane = int(gl_LocalInvocationID.x);
+  if (p >= pc.num_problems) return;
+
+  int batch_idx = p / pc.num_seeds;
+  float w_p = pc.pos_weight;
+  float w_r = (pc.track_orientation != 0) ? pc.ori_weight : 0.0;
+
+  for (int j = lane; j < pc.num_dof; j += 128) {
+    out_grad_q[p * pc.num_dof + j] = 0.0;
+  }
+  barrier();
+
+  float total_cost = 0.0;
+  float max_pe = 0.0;
+  float max_oe = 0.0;
+
+  for (int l = 0; l < pc.num_tool_frames; ++l) {
+    int pose_idx = p * pc.num_tool_frames + l;
+    vec3 cur_p = vec3(tool_pos[pose_idx * 3 + 0], tool_pos[pose_idx * 3 + 1], tool_pos[pose_idx * 3 + 2]);
+    vec4 cur_q = vec4(tool_quat[pose_idx * 4 + 0], tool_quat[pose_idx * 4 + 1],
+                      tool_quat[pose_idx * 4 + 2], tool_quat[pose_idx * 4 + 3]);
+    int gs_base = (batch_idx * pc.num_tool_frames + l) * pc.num_goalset;
+
+    float local_best_cost = 1.0e38;
+    int local_best_k = pc.num_goalset;
+    for (int k = lane; k < pc.num_goalset; k += 128) {
+      int g_idx = gs_base + k;
+      vec3 g_p = vec3(goal_pos[g_idx * 3 + 0], goal_pos[g_idx * 3 + 1], goal_pos[g_idx * 3 + 2]);
+      vec4 g_q = vec4(goal_quat[g_idx * 4 + 0], goal_quat[g_idx * 4 + 1],
+                      goal_quat[g_idx * 4 + 2], goal_quat[g_idx * 4 + 3]);
+      float cp, cr, dp, dr;
+      vec3 gp, gw;
+      eval_pose_metric(cur_p, cur_q, g_p, g_q, w_p, w_r, pc.pos_tol, pc.ori_tol, cp, cr, dp, dr, gp, gw);
+      float tot = cp + cr;
+      if (tot < local_best_cost || (tot == local_best_cost && k < local_best_k)) {
+        local_best_cost = tot;
+        local_best_k = k;
+      }
+    }
+    s_best_cost[lane] = local_best_cost;
+    s_best_idx[lane] = local_best_k;
+    memoryBarrierShared();
+    barrier();
+
+    for (int stride = 64; stride > 0; stride >>= 1) {
+      if (lane < stride) {
+        float oc = s_best_cost[lane + stride];
+        int ok = s_best_idx[lane + stride];
+        if (oc < s_best_cost[lane] || (oc == s_best_cost[lane] && ok < s_best_idx[lane])) {
+          s_best_cost[lane] = oc;
+          s_best_idx[lane] = ok;
+        }
+      }
+      memoryBarrierShared();
+      barrier();
+    }
+
+    int winner = s_best_idx[0];
+    float cp = 0.0, cr = 0.0, dp = 0.0, dr = 0.0;
+    vec3 gp = vec3(0.0), gw = vec3(0.0);
+    int reported_winner = 0;
+    if (winner < pc.num_goalset) {
+      reported_winner = winner;
+      int g_idx = gs_base + winner;
+      vec3 g_p = vec3(goal_pos[g_idx * 3 + 0], goal_pos[g_idx * 3 + 1], goal_pos[g_idx * 3 + 2]);
+      vec4 g_q = vec4(goal_quat[g_idx * 4 + 0], goal_quat[g_idx * 4 + 1],
+                      goal_quat[g_idx * 4 + 2], goal_quat[g_idx * 4 + 3]);
+      eval_pose_metric(cur_p, cur_q, g_p, g_q, w_p, w_r, pc.pos_tol, pc.ori_tol, cp, cr, dp, dr, gp, gw);
+    }
+
+    if (lane == 0) {
+      out_goal_idx[pose_idx] = reported_winner;
+      total_cost += cp + cr;
+      max_pe = max(max_pe, dp);
+      max_oe = max(max_oe, dr);
+    }
+
+    int jac_base = pose_idx * 6 * pc.num_dof;
+    for (int j = lane; j < pc.num_dof; j += 128) {
+      float lin = tool_jac[jac_base + 0 * pc.num_dof + j] * gp.x +
+                  tool_jac[jac_base + 1 * pc.num_dof + j] * gp.y +
+                  tool_jac[jac_base + 2 * pc.num_dof + j] * gp.z;
+      float ang = tool_jac[jac_base + 3 * pc.num_dof + j] * gw.x +
+                  tool_jac[jac_base + 4 * pc.num_dof + j] * gw.y +
+                  tool_jac[jac_base + 5 * pc.num_dof + j] * gw.z;
+      out_grad_q[p * pc.num_dof + j] += lin + ang;
+    }
+    barrier();
+  }
+
+  if (lane == 0) {
+    out_cost[p] = total_cost;
+    out_pos_err[p] = max_pe;
+    out_ori_err[p] = (pc.track_orientation != 0) ? max_oe : 0.0;
+  }
+}

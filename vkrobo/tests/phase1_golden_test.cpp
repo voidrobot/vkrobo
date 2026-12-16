@@ -32,6 +32,7 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
   float max_d = 0.0f;
   for (std::size_t i = 0; i < a.size(); ++i) {
     const float d = std::fabs(a[i] - b[i]);
+    if (!std::isfinite(d)) return 1.0e9f;
     if (d > max_d) max_d = d;
   }
   return max_d;
@@ -44,6 +45,7 @@ float max_quat_dot_err(const std::vector<float>& a, const std::vector<float>& b)
     const float dot = std::fabs(
         a[i + 0] * b[i + 0] + a[i + 1] * b[i + 1] + a[i + 2] * b[i + 2] + a[i + 3] * b[i + 3]);
     const float err = std::fabs(1.0f - dot);
+    if (!std::isfinite(err)) return 1.0e9f;
     if (err > max_err) max_err = err;
   }
   return max_err;

@@ -95,6 +95,11 @@ vkrobo_add_compute_shader(vkrobo_shader_kinematics vkrobo/shaders/kinematics_for
 vkrobo_add_compute_shader(vkrobo_shader_kinematics_bwd vkrobo/shaders/kinematics_backward.comp)
 vkrobo_add_compute_shader(vkrobo_shader_self_collision vkrobo/shaders/self_collision.comp)
 vkrobo_add_compute_shader(vkrobo_shader_scene_collision vkrobo/shaders/scene_collision.comp)
+vkrobo_add_compute_shader(vkrobo_shader_pose_cost vkrobo/shaders/pose_cost.comp)
+vkrobo_add_compute_shader(vkrobo_shader_bound_cost vkrobo/shaders/bound_cost.comp)
+vkrobo_add_compute_shader(vkrobo_shader_lbfgs_prepare vkrobo/shaders/lbfgs_prepare.comp)
+vkrobo_add_compute_shader(vkrobo_shader_line_search vkrobo/shaders/line_search.comp)
+vkrobo_add_compute_shader(vkrobo_shader_lbfgs_step vkrobo/shaders/lbfgs_step.comp)
 
 # ---------------------------------------------------------------------------
 # Core library target: libvkrobo
@@ -102,6 +107,7 @@ vkrobo_add_compute_shader(vkrobo_shader_scene_collision vkrobo/shaders/scene_col
 add_library(vkrobo SHARED
   vkrobo/src/artifact.cpp
   vkrobo/src/cpu_backend.cpp
+  vkrobo/src/inverse_kinematics.cpp
   vkrobo/src/version.cpp
   vkrobo/src/vulkan_backend.cpp
 )
@@ -137,6 +143,11 @@ if(VKROBO_COMPILE_SHADERS)
     vkrobo_shader_kinematics_bwd
     vkrobo_shader_self_collision
     vkrobo_shader_scene_collision
+    vkrobo_shader_pose_cost
+    vkrobo_shader_bound_cost
+    vkrobo_shader_lbfgs_prepare
+    vkrobo_shader_line_search
+    vkrobo_shader_lbfgs_step
   )
 endif()
 
@@ -155,6 +166,25 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
     NAME vkrobo_phase1_golden_test
     COMMAND vkrobo_phase1_golden_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase2_golden_test vkrobo/tests/phase2_golden_test.cpp)
+  target_link_libraries(vkrobo_phase2_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase2_golden_test
+    COMMAND vkrobo_phase2_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase2_ik_franka_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_legacy_unit_test vkrobo/tests/legacy_unit_test.cpp)
+  target_link_libraries(vkrobo_legacy_unit_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_legacy_unit_test
+    COMMAND vkrobo_legacy_unit_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
             "${VKROBO_SPIRV_DIR}"
   )
 endif()

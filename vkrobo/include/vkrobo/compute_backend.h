@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "vkrobo/artifact.h"
+#include "vkrobo/inverse_kinematics.h"
 #include "vkrobo/scene.h"
 
 namespace vkrobo {
@@ -115,6 +116,63 @@ class ComputeBackend {
       const std::vector<float>& grad_tool_quat_wxyz,
       const std::vector<std::uint32_t>& sphere_collision_mask,
       RolloutStepOutput& out,
+      std::string& error_out) = 0;
+
+  // --- Phase 2: Pose Cost, Bound Cost, Line Search, L-BFGS & Chained IK Loop ---
+
+  virtual bool compute_pose_cost(
+      const std::vector<float>& tool_positions,
+      const std::vector<float>& tool_quaternions_wxyz,
+      const std::vector<float>& tool_jacobians,
+      const std::vector<float>& goal_positions,
+      const std::vector<float>& goal_quaternions_wxyz,
+      std::int32_t num_problems,
+      const PoseCostParams& params,
+      PoseCostOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_bound_cost(
+      const std::vector<float>& q_batch,
+      std::int32_t batch_size,
+      const BoundCostParams& params,
+      BoundCostOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_line_search_step(
+      const std::vector<float>& search_cost,
+      const std::vector<float>& search_action,
+      const std::vector<float>& search_gradient,
+      const std::vector<float>& step_direction,
+      std::int32_t batch_size,
+      std::int32_t opt_dim,
+      const LineSearchParams& params,
+      LineSearchState& state,
+      std::string& error_out) = 0;
+
+  virtual bool compute_lbfgs_step(
+      const std::vector<float>& q,
+      const std::vector<float>& grad_q,
+      const std::vector<std::uint32_t>& curvature_update_allowed,
+      const std::vector<std::int32_t>& line_search_status,
+      const std::vector<float>& beta,
+      std::int32_t batch_size,
+      std::int32_t opt_dim,
+      const LbfgsParams& params,
+      LbfgsState& state,
+      std::string& error_out) = 0;
+
+  virtual bool solve_ik_lbfgs_loop(
+      const std::vector<float>& seed_q,
+      const std::vector<float>& goal_positions,
+      const std::vector<float>& goal_quaternions_wxyz,
+      std::int32_t batch_size,
+      std::int32_t num_seeds,
+      std::int32_t num_goalset,
+      bool track_orientation,
+      const SceneRuntime* scene,
+      const std::vector<std::uint32_t>& sphere_collision_mask,
+      const InverseKinematicsConfig& config,
+      IkLbfgsLoopOutput& out,
       std::string& error_out) = 0;
 };
 

@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Port of warp_bound_util.py:10-42,71-80, wp_cspace_position.py:343-352,
+// and optional rollout combine (cpp_runtime/robot/kernels/ik.py:365-390).
+// One thread per problem (batch item).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer QBatch { float q_batch[]; };            // [B * D]
+layout(std430, binding = 1) readonly buffer JointBounds { float bounds[]; };        // [2 * D] (lo, hi)
+layout(std430, binding = 2) readonly buffer RetractQ { float retract_q[]; };        // [D]
+layout(std430, binding = 3) readonly buffer DofWeights { float dof_w[]; };          // [D]
+// Optional combine inputs (read only when combine_rollout != 0):
+layout(std430, binding = 4) readonly buffer SelfCollCost { float sc_cost[]; };      // [B]
+layout(std430, binding = 5) readonly buffer SceneCollCost { float scene_cost[]; };  // [B]
+layout(std430, binding = 6) readonly buffer CollGradQ { float coll_grad_q[]; };     // [B * D]
+// Outputs (when combine_rollout != 0, adds into pose_cost / pose_grad_q in-place):
+layout(std430, binding = 7) buffer OutCost { float out_cost[]; };                   // [B]
+layout(std430, binding = 8) buffer OutGradQ { float out_grad_q[]; };                // [B * D]
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int num_dof;
+  int combine_rollout;
+  float bound_weight;
+  float activation_distance;
+  float cspace_target_weight;
+} pc;
+
+void main() {
+  int b = int(gl_GlobalInvocationID.x);
+  if (b >= pc.batch_size) return;
+
+  float c_sum = 0.0;
+  int base = b * pc.num_dof;
+  for (int j = 0; j < pc.num_dof; ++j) {
+    float q = q_batch[base + j];
+    float lo = bounds[j];
+    float hi = bounds[pc.num_dof + j];
+    float full_range = hi - lo;
+    float l_shrunk = lo + pc.activation_distance * full_range;
+    float u_shrunk = hi - pc.activation_distance * full_range;
+
+    float cj = 0.0;
+    float gj = 0.0;
+    if (q < l_shrunk) {
+      float delta = q - l_shrunk;
+      float wv = pc.bound_weight * delta;
+      cj += 0.5 * wv * delta;
+      gj += wv;
+    } else if (q > u_shrunk) {
+      float delta = q - u_shrunk;
+      float wv = pc.bound_weight * delta;
+      cj += 0.5 * wv * delta;
+      gj += wv;
+    }
+
+    if (pc.cspace_target_weight > 0.0) {
+      float wt = pc.cspace_target_weight * dof_w[j];
+      if (wt > 0.0) {
+        float e = q - retract_q[j];
+        cj += wt * e * e;
+        gj += 2.0 * wt * e;
+      }
+    }
+
+    c_sum += cj;
+    if (pc.combine_rollout != 0) {
+      out_grad_q[base + j] += gj + coll_grad_q[base + j];
+    } else {
+      out_grad_q[base + j] = gj;
+    }
+  }
+
+  if (pc.combine_rollout != 0) {
+    out_cost[b] += c_sum + sc_cost[b] + scene_cost[b];
+  } else {
+    out_cost[b] = c_sum;
+  }
+}

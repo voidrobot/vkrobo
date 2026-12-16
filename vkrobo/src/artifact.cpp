@@ -582,6 +582,10 @@ ObstacleHandle SceneRuntime::add_cuboid(
     const std::array<float, 3>& full_extents,
     std::uint32_t layer_mask) {
   if (data_.cuboids.size() >= cfg_.max_cuboids) return ObstacleHandle{};
+  if (!std::isfinite(full_extents[0]) || !std::isfinite(full_extents[1]) || !std::isfinite(full_extents[2]) ||
+      full_extents[0] <= 0.0f || full_extents[1] <= 0.0f || full_extents[2] <= 0.0f) {
+    return ObstacleHandle{};
+  }
   CuboidObstacle obs{};
   obs.inv_pose = make_inv_pose_wxyz(position, quat_wxyz);
   obs.full_x = full_extents[0];
@@ -610,6 +614,7 @@ ObstacleHandle SceneRuntime::add_capsule(
     float radius,
     std::uint32_t layer_mask) {
   if (data_.capsules.size() >= cfg_.max_capsules) return ObstacleHandle{};
+  if (!std::isfinite(radius) || radius <= 0.0f) return ObstacleHandle{};
   const std::uint32_t idx = static_cast<std::uint32_t>(data_.capsules.size());
   data_.capsules.push_back(make_capsule_obstacle(position, quat_wxyz, base, tip, radius, true, layer_mask));
   ++version_;
@@ -623,6 +628,9 @@ ObstacleHandle SceneRuntime::add_cylinder(
     float height,
     std::uint32_t layer_mask) {
   if (data_.cylinders.size() >= cfg_.max_cylinders) return ObstacleHandle{};
+  if (!std::isfinite(radius) || !std::isfinite(height) || radius <= 0.0f || height <= 0.0f) {
+    return ObstacleHandle{};
+  }
   CylinderObstacle obs{};
   obs.inv_pose = make_inv_pose_wxyz(position, quat_wxyz);
   obs.radius = radius;

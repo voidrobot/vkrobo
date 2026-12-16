@@ -1,0 +1,219 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Port of curobo/_src/curobolib/kernels/optimization/line_search/line_search_kernel.cuh:34-303
+// Adreno A623 compliant: local_size_x=128, shared tree reduction, no __ballot_sync, no uint8 SSBO.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BestCost { float best_cost[]; };                     // [B]
+layout(std430, binding = 1) buffer BestAction { float best_action[]; };                 // [B * D]
+layout(std430, binding = 2) buffer ExpCost { float exp_cost[]; };                       // [B]
+layout(std430, binding = 3) buffer ExpAction { float exp_action[]; };                   // [B * D]
+layout(std430, binding = 4) buffer ExpGrad { float exp_grad[]; };                       // [B * D]
+layout(std430, binding = 5) writeonly buffer SelCost { float sel_cost[]; };             // [B]
+layout(std430, binding = 6) writeonly buffer SelAction { float sel_action[]; };         // [B * D]
+layout(std430, binding = 7) writeonly buffer SelGrad { float sel_grad[]; };             // [B * D]
+layout(std430, binding = 8) readonly buffer SearchCost { float search_cost[]; };        // [B * K]
+layout(std430, binding = 9) readonly buffer SearchAction { float search_action[]; };    // [B * K * D]
+layout(std430, binding = 10) readonly buffer SearchGrad { float search_grad[]; };       // [B * K * D]
+layout(std430, binding = 11) readonly buffer StepDir { float step_dir[]; };             // [B * D]
+layout(std430, binding = 12) readonly buffer Scales { float scales[]; };                // [K]
+// Packed int state: [0..B-1]=best_iter, [B..2B-1]=cur_iter, [2B..3B-1]=converged,
+// [3B..4B-1]=ls_index, [4B..5B-1]=ls_status, [5B..6B-1]=curv_valid,
+// [6B..7B-1]=hist_head, [7B..8B-1]=hist_count
+layout(std430, binding = 13) buffer IntState { int int_state[]; };
+layout(std430, binding = 14) buffer BetaBuf { float beta_buf[]; };                      // [B]
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int opt_dim;
+  int n_linesearch;
+  int mode;                 // 0=Wolfe, 1=StrongWolfe, 2=ApproxWolfe
+  int backtracking;         // 0 or 1
+  int convergence_iter;
+  float c_1;
+  float c_2;
+  float cost_delta_thr;
+  float cost_rel_thr;
+} pc;
+
+shared float s_red[128];
+shared float s_dir_deriv[32];
+shared float s_base_deriv;
+shared uint s_armijo_flags[32];
+shared uint s_wolfe_flags[32];
+shared int s_sel_id;
+shared int s_exp_id;
+shared int s_update_best;
+
+float block_reduce_sum(float val, int lane) {
+  s_red[lane] = val;
+  memoryBarrierShared();
+  barrier();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (lane < stride) {
+      s_red[lane] += s_red[lane + stride];
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void main() {
+  int b = int(gl_WorkGroupID.x);
+  int lane = int(gl_LocalInvocationID.x);
+  if (b >= pc.batch_size) return;
+
+  int B = pc.batch_size;
+  int D = pc.opt_dim;
+  int K = pc.n_linesearch;
+  int b_off = b * D;
+  int s_off = b * K * D;
+
+  float local_base = 0.0;
+  for (int j = lane; j < D; j += 128) {
+    local_base += exp_grad[b_off + j] * step_dir[b_off + j];
+  }
+  float base_dot = block_reduce_sum(local_base, lane);
+  if (lane == 0) {
+    s_base_deriv = base_dot;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  for (int k = 0; k < K; ++k) {
+    float local_dot = 0.0;
+    int cand_off = s_off + k * D;
+    for (int j = lane; j < D; j += 128) {
+      local_dot += search_grad[cand_off + j] * step_dir[b_off + j];
+    }
+    float k_dot = block_reduce_sum(local_dot, lane);
+    if (lane == 0) {
+      s_dir_deriv[k] = k_dot;
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  if (lane < K) {
+    float alpha = scales[lane];
+    if (pc.backtracking != 0) alpha *= beta_buf[b];
+    float fk = search_cost[b * K + lane];
+    float f0 = exp_cost[b];
+    float g0d = s_base_deriv;
+    float gkd = s_dir_deriv[lane];
+
+    bool armijo = (fk <= f0 + pc.c_1 * alpha * g0d);
+    if (pc.backtracking != 0) {
+      armijo = armijo && !isnan(fk) && !isinf(fk) &&
+               !isnan(gkd) && !isinf(gkd) &&
+               !isnan(g0d) && !isinf(g0d) &&
+               (g0d < 0.0) && (fk < f0);
+    }
+    bool wolfe = false;
+    if (pc.mode == 1) {
+      wolfe = armijo && (abs(gkd) <= pc.c_2 * abs(g0d));
+    } else {
+      wolfe = armijo && (gkd >= pc.c_2 * g0d);
+    }
+    s_armijo_flags[lane] = armijo ? 1u : 0u;
+    s_wolfe_flags[lane] = wolfe ? 1u : 0u;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  if (lane == 0) {
+    int wolfe_id = -1;
+    int armijo_id = -1;
+    for (int k = 0; k < K; ++k) {
+      if (s_armijo_flags[k] != 0u) armijo_id = k;
+      if (s_wolfe_flags[k] != 0u) wolfe_id = k;
+    }
+
+    bool has_wolfe = (wolfe_id >= 0);
+    bool has_armijo = (armijo_id >= 0);
+    int selected_id = has_wolfe ? wolfe_id : -1;
+    int exploration_id = -1;
+    if (pc.mode == 1) {
+      exploration_id = selected_id;
+    } else if (has_wolfe) {
+      exploration_id = wolfe_id;
+    } else if (has_armijo) {
+      exploration_id = armijo_id;
+    } else if (pc.mode == 2 && pc.backtracking == 0) {
+      exploration_id = (K > 1) ? 1 : 0;
+    }
+    if (pc.backtracking != 0) {
+      selected_id = exploration_id;
+    }
+
+    int status = (pc.backtracking != 0 && exploration_id < 0) ? 5 :
+                 has_wolfe ? 1 :
+                 (has_armijo ? 2 : (exploration_id >= 0 ? 4 : 0));
+
+    int_state[5 * B + b] = (exploration_id >= 0) ? 1 : 0;
+    if (pc.backtracking != 0) {
+      beta_buf[b] = (exploration_id < 0) ? (beta_buf[b] * 0.1) : 1.0;
+    }
+    int_state[3 * B + b] = exploration_id;
+    int_state[4 * B + b] = status;
+
+    float f0 = exp_cost[b];
+    float exp_c = (exploration_id >= 0) ? search_cost[b * K + exploration_id] : f0;
+    float sel_c = (selected_id >= 0) ? search_cost[b * K + selected_id] : f0;
+    exp_cost[b] = exp_c;
+    sel_cost[b] = sel_c;
+
+    int cur_iter = int_state[1 * B + b] + 1;
+    int best_iter = int_state[0 * B + b];
+    float cur_best = best_cost[b];
+    float cost_delta = cur_best - sel_c;
+    float cost_rel = cost_delta / (cur_best + 1.0e-6);
+    bool upd_best = (cost_delta > pc.cost_delta_thr) && (cost_rel > pc.cost_rel_thr);
+    if (upd_best) {
+      best_iter = cur_iter;
+      best_cost[b] = sel_c;
+    }
+    int_state[1 * B + b] = cur_iter;
+    int_state[0 * B + b] = best_iter;
+    int_state[2 * B + b] = (best_iter + pc.convergence_iter < cur_iter) ? 1 : 0;
+
+    s_sel_id = selected_id;
+    s_exp_id = exploration_id;
+    s_update_best = upd_best ? 1 : 0;
+  }
+  memoryBarrierShared();
+  barrier();
+
+  int local_sel = s_sel_id;
+  int local_exp = s_exp_id;
+  bool upd_best = (s_update_best != 0);
+  for (int j = lane; j < D; j += 128) {
+    int out_off = b_off + j;
+    if (local_sel >= 0) {
+      int cand_off = s_off + local_sel * D + j;
+      float a = search_action[cand_off];
+      float g = search_grad[cand_off];
+      exp_action[out_off] = a;
+      exp_grad[out_off] = g;
+      sel_action[out_off] = a;
+      sel_grad[out_off] = g;
+      if (upd_best) best_action[out_off] = a;
+    } else {
+      float ba = exp_action[out_off];
+      float bg = exp_grad[out_off];
+      sel_action[out_off] = ba;
+      sel_grad[out_off] = bg;
+      if (upd_best) best_action[out_off] = ba;
+      if (local_exp >= 0) {
+        int exp_off = s_off + local_exp * D + j;
+        exp_action[out_off] = search_action[exp_off];
+        exp_grad[out_off] = search_grad[exp_off];
+      }
+    }
+  }
+}

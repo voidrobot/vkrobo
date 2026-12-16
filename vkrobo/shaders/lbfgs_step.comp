@@ -1,0 +1,263 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+#version 450
+
+// Port of curobo/_src/curobolib/kernels/optimization/lbfgs/lbfgs_step_kernel.cuh:135-639
+// and lbfgs_candidates.cuh:16-30.
+// Adreno A623 compliant: local_size_x=128, shared tree reduction (< 2 KiB << 32 KiB), global circular history.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer StepDir { float step_vec[]; };                // [B * D]
+layout(std430, binding = 1) buffer RhoBuf { float rho_buf[]; };                  // [M * B]
+layout(std430, binding = 2) buffer YBuf { float y_buf[]; };                      // [M * B * D]
+layout(std430, binding = 3) buffer SBuf { float s_buf[]; };                      // [M * B * D]
+layout(std430, binding = 4) readonly buffer QCur { float q_cur[]; };             // [B * D]
+layout(std430, binding = 5) readonly buffer GradCur { float grad_cur[]; };       // [B * D]
+layout(std430, binding = 6) buffer X0 { float x_0[]; };                          // [B * D]
+layout(std430, binding = 7) buffer Grad0 { float grad_0[]; };                    // [B * D]
+layout(std430, binding = 8) readonly buffer StepMax { float step_max[]; };       // [D]
+// Packed int state: [4B..5B-1]=ls_status, [5B..6B-1]=curv_valid,
+// [6B..7B-1]=hist_head, [7B..8B-1]=hist_count
+layout(std430, binding = 9) buffer IntState { int int_state[]; };
+layout(std430, binding = 10) readonly buffer Scales { float scales[]; };         // [K]
+layout(std430, binding = 11) readonly buffer BetaBuf { float beta_buf[]; };      // [B]
+layout(std430, binding = 12) writeonly buffer Candidates { float candidates[]; }; // [B * K * D]
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int history_m;
+  int opt_dim;
+  int n_linesearch;
+  int stable_mode;
+  int use_geometric_scaling;
+  int scale_step;
+  float epsilon;
+} pc;
+
+shared float s_red[128];
+shared float s_alpha[128];
+shared int s_pair_valid;
+
+float block_reduce_sum(float val, int lane) {
+  s_red[lane] = val;
+  memoryBarrierShared();
+  barrier();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (lane < stride) {
+      s_red[lane] += s_red[lane + stride];
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+float block_reduce_max(float val, int lane) {
+  s_red[lane] = val;
+  memoryBarrierShared();
+  barrier();
+  for (int stride = 64; stride > 0; stride >>= 1) {
+    if (lane < stride) {
+      s_red[lane] = max(s_red[lane], s_red[lane + stride]);
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+  float res = s_red[0];
+  barrier();
+  return res;
+}
+
+void write_candidates(int b, int lane) {
+  int D = pc.opt_dim;
+  int K = pc.n_linesearch;
+  float mult = beta_buf[b];
+  for (int j = lane; j < D; j += 128) {
+    float origin = q_cur[b * D + j];
+    float step = step_vec[b * D + j];
+    for (int k = 0; k < K; ++k) {
+      candidates[(b * K + k) * D + j] = origin + (mult * scales[k]) * step;
+    }
+  }
+}
+
+void main() {
+  int b = int(gl_WorkGroupID.x);
+  int lane = int(gl_LocalInvocationID.x);
+  if (b >= pc.batch_size) return;
+
+  int B = pc.batch_size;
+  int M = pc.history_m;
+  int D = pc.opt_dim;
+
+  // Backtrack early exit (lbfgs_step_kernel.cuh:162-166)
+  if (int_state[4 * B + b] == 5) {
+    write_candidates(b, lane);
+    return;
+  }
+
+  int head = int_state[6 * B + b];
+  int prev_count = int_state[7 * B + b];
+  int b_off = b * D;
+  int hist_base = (head * B + b) * D;
+
+  float local_ys = 0.0;
+  for (int j = lane; j < D; j += 128) {
+    float y = grad_cur[b_off + j] - grad_0[b_off + j];
+    float s = q_cur[b_off + j] - x_0[b_off + j];
+    local_ys += y * s;
+  }
+  float numerator = block_reduce_sum(local_ys, lane);
+
+  if (lane == 0) {
+    float rho = (numerator != 0.0) ? (1.0 / numerator) : uintBitsToFloat(0x7F800000u);
+    bool valid = (int_state[5 * B + b] != 0) &&
+                 (numerator > 0.0) && !isnan(numerator) && !isinf(numerator) &&
+                 (rho > 0.0) && !isnan(rho) && !isinf(rho);
+    s_pair_valid = valid ? 1 : 0;
+    if (valid) {
+      rho_buf[head * B + b] = rho;
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+
+  bool pair_valid = (s_pair_valid != 0);
+  for (int j = lane; j < D; j += 128) {
+    float g = grad_cur[b_off + j];
+    float p = q_cur[b_off + j];
+    if (pair_valid) {
+      y_buf[hist_base + j] = g - grad_0[b_off + j];
+      s_buf[hist_base + j] = p - x_0[b_off + j];
+    }
+    grad_0[b_off + j] = g;
+    x_0[b_off + j] = p;
+    step_vec[b_off + j] = g;
+  }
+  memoryBarrierBuffer();
+  barrier();
+
+  int active_count = pair_valid ? min(prev_count + 1, M) : prev_count;
+  int newest = pair_valid ? head : (head - 1);
+  if (newest < 0) newest += M;
+  int first_logical = M - active_count;
+  int oldest = newest - active_count + 1;
+  if (oldest < 0) oldest += M;
+
+  // Loop 1: newest -> oldest
+  for (int off = 0; off < active_count; ++off) {
+    int logical = M - 1 - off;
+    int phys = newest - off;
+    if (phys < 0) phys += M;
+    int p_base = (phys * B + b) * D;
+
+    float local_dot = 0.0;
+    for (int j = lane; j < D; j += 128) {
+      local_dot += step_vec[b_off + j] * s_buf[p_base + j];
+    }
+    float h_dot = block_reduce_sum(local_dot, lane);
+    float rho = rho_buf[phys * B + b];
+    float alpha = h_dot * rho;
+    if (lane == 0) {
+      s_alpha[logical] = alpha;
+    }
+    for (int j = lane; j < D; j += 128) {
+      step_vec[b_off + j] -= alpha * y_buf[p_base + j];
+    }
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+  }
+
+  // Initial Hessian scaling H0 = gamma * I
+  float ss = 0.0;
+  float yy = 0.0;
+  if (active_count > 0) {
+    int n_base = (newest * B + b) * D;
+    float local_ss = 0.0;
+    float local_yy = 0.0;
+    for (int j = lane; j < D; j += 128) {
+      float s = s_buf[n_base + j];
+      float y = y_buf[n_base + j];
+      if (pc.use_geometric_scaling != 0) local_ss += s * s;
+      local_yy += y * y;
+    }
+    if (pc.use_geometric_scaling != 0) {
+      ss = block_reduce_sum(local_ss, lane);
+    }
+    yy = block_reduce_sum(local_yy, lane);
+  }
+
+  float gamma = pc.epsilon;
+  if (active_count > 0) {
+    if (pc.use_geometric_scaling != 0) {
+      gamma = (yy > 0.0) ? sqrt(ss / yy) : uintBitsToFloat(0x7F800000u);
+    } else {
+      float n_rho = rho_buf[newest * B + b];
+      float denom = n_rho * yy;
+      gamma = (denom > 0.0) ? (1.0 / denom) : uintBitsToFloat(0x7F800000u);
+    }
+  }
+  if (pc.stable_mode != 0 && (gamma <= 0.0 || isinf(gamma) || isnan(gamma))) {
+    gamma = pc.epsilon;
+  }
+  gamma = max(gamma, 0.0);
+  for (int j = lane; j < D; j += 128) {
+    step_vec[b_off + j] *= gamma;
+  }
+  memoryBarrierBuffer();
+  barrier();
+
+  // Loop 2: oldest -> newest
+  int phys = oldest;
+  for (int off = 0; off < active_count; ++off) {
+    int logical = first_logical + off;
+    int p_base = (phys * B + b) * D;
+
+    float local_dot = 0.0;
+    for (int j = lane; j < D; j += 128) {
+      local_dot += step_vec[b_off + j] * y_buf[p_base + j];
+    }
+    float h_dot = block_reduce_sum(local_dot, lane);
+    float rho = rho_buf[phys * B + b];
+    float beta_val = h_dot * rho;
+    float coeff = s_alpha[logical] - beta_val;
+    for (int j = lane; j < D; j += 128) {
+      step_vec[b_off + j] += coeff * s_buf[p_base + j];
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    ++phys;
+    if (phys == M) phys = 0;
+  }
+
+  float dir_scale = 1.0;
+  if (pc.scale_step != 0) {
+    float local_scale = 0.0;
+    for (int j = lane; j < D; j += 128) {
+      float smax = step_max[j];
+      if (smax > 0.0) {
+        local_scale = max(local_scale, abs(step_vec[b_off + j]) / smax);
+      }
+    }
+    dir_scale = max(1.0, block_reduce_max(local_scale, lane));
+  }
+
+  for (int j = lane; j < D; j += 128) {
+    step_vec[b_off + j] = -step_vec[b_off + j] / dir_scale;
+  }
+  memoryBarrierBuffer();
+  barrier();
+
+  if (lane == 0 && pair_valid) {
+    int next_head = head + 1;
+    if (next_head == M) next_head = 0;
+    int_state[6 * B + b] = next_head;
+    int_state[7 * B + b] = active_count;
+  }
+
+  write_candidates(b, lane);
+}
