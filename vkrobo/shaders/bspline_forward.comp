@@ -1,0 +1,184 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+// Ported 1:1 from cuRobo v0.9.0 bspline_kernel.cuh / bspline_interpolation.cuh (Degree 3, MATRIX basis).
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer UKnotsBuf { float u_position[]; };
+layout(std430, set = 0, binding = 1) readonly buffer StartPosBuf { float start_position[]; };
+layout(std430, set = 0, binding = 2) readonly buffer StartVelBuf { float start_velocity[]; };
+layout(std430, set = 0, binding = 3) readonly buffer StartAccBuf { float start_acceleration[]; };
+layout(std430, set = 0, binding = 4) readonly buffer StartJerkBuf { float start_jerk[]; };
+layout(std430, set = 0, binding = 5) readonly buffer GoalPosBuf { float goal_position[]; };
+layout(std430, set = 0, binding = 6) readonly buffer GoalVelBuf { float goal_velocity[]; };
+layout(std430, set = 0, binding = 7) readonly buffer GoalAccBuf { float goal_acceleration[]; };
+layout(std430, set = 0, binding = 8) readonly buffer GoalJerkBuf { float goal_jerk[]; };
+layout(std430, set = 0, binding = 9) readonly buffer StartIdxBuf { int start_idx[]; };
+layout(std430, set = 0, binding = 10) readonly buffer GoalIdxBuf { int goal_idx[]; };
+layout(std430, set = 0, binding = 11) readonly buffer TrajDtBuf { float traj_dt[]; };
+layout(std430, set = 0, binding = 12) readonly buffer ImplicitGoalBuf { uint use_implicit_goal[]; };
+
+layout(std430, set = 0, binding = 13) writeonly buffer OutPosBuf { float out_pos[]; };
+layout(std430, set = 0, binding = 14) writeonly buffer OutVelBuf { float out_vel[]; };
+layout(std430, set = 0, binding = 15) writeonly buffer OutAccBuf { float out_acc[]; };
+layout(std430, set = 0, binding = 16) writeonly buffer OutJerkBuf { float out_jerk[]; };
+layout(std430, set = 0, binding = 17) writeonly buffer OutDtBuf { float out_dt[]; };
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int padded_horizon;
+  int dof;
+  int n_knots;
+} pc;
+
+void compute_fixed_knots_deg3(
+    float pos, float vel, float acc, float jerk,
+    float dt, float dt2, float dt3,
+    out float fk[4]) {
+  const float c_pos[4] = float[4](1.0, 1.0, 1.0, 1.0);
+  const float c_vel[4] = float[4](-1.0, 0.0, 1.0, 2.0);
+  const float c_acc[4] = float[4](1.0 / 3.0, -1.0 / 6.0, 1.0 / 3.0, 11.0 / 6.0);
+  const float c_jerk[4] = float[4](0.0, 0.0, 0.0, 1.0);
+  for (int i = 0; i < 4; ++i) {
+    fk[i] = c_pos[i] * pos + c_vel[i] * vel * dt + c_acc[i] * acc * dt2 + c_jerk[i] * jerk * dt3;
+  }
+}
+
+void main() {
+  const int tid = int(gl_GlobalInvocationID.x);
+  const int total = pc.batch_size * pc.padded_horizon * pc.dof;
+  if (tid >= total) {
+    return;
+  }
+  const int d_idx = tid % pc.dof;
+  const int h_idx = (tid / pc.dof) % pc.padded_horizon;
+  const int b_idx = tid / (pc.dof * pc.padded_horizon);
+
+  const int b_offset = start_idx[b_idx];
+  const int goal_offset = goal_idx[b_idx];
+  const float interpolated_dt = traj_dt[goal_offset];
+  const bool use_implicit = (use_implicit_goal[goal_offset] != 0u);
+
+  const int horizon = pc.padded_horizon - 1;
+  const int padded_n_knots = pc.n_knots + 4;
+  const int interpolation_steps = (padded_n_knots > 0) ? (horizon / padded_n_knots) : 0;
+  if (interpolation_steps <= 0) {
+    const int out_idx = b_idx * pc.padded_horizon * pc.dof + h_idx * pc.dof + d_idx;
+    out_pos[out_idx] = 0.0;
+    out_vel[out_idx] = 0.0;
+    out_acc[out_idx] = 0.0;
+    out_jerk[out_idx] = 0.0;
+    if (h_idx == 0 && d_idx == 0) out_dt[b_idx] = interpolated_dt;
+    return;
+  }
+  const float knot_dt = max(interpolated_dt, 1.0e-6) * float(interpolation_steps);
+  const float knot_dt2 = knot_dt * knot_dt;
+  const float knot_dt3 = knot_dt2 * knot_dt;
+
+  int knot_idx = (interpolation_steps > 0) ? (h_idx / interpolation_steps) : 0;
+  int h_idx_local = h_idx;
+  if (knot_idx >= padded_n_knots) {
+    knot_idx = padded_n_knots - 1;
+    h_idx_local = -1;
+  }
+
+  float knots[4] = float[4](0.0, 0.0, 0.0, 0.0);
+  const int b_addrs_action = b_idx * pc.n_knots * pc.dof;
+  const int start_knot_idx = knot_idx - 4;
+  for (int i = 0; i < 4; ++i) {
+    const int src = start_knot_idx + i;
+    if (src >= 0 && src < pc.n_knots) {
+      knots[i] = u_position[b_addrs_action + src * pc.dof + d_idx];
+    }
+  }
+
+  const bool req_start = (knot_idx < 4);
+  const bool req_goal = use_implicit ? (knot_idx > pc.n_knots - 1) : (knot_idx > pc.n_knots);
+
+  float c_pos = 0.0, c_vel = 0.0, c_acc = 0.0, c_jerk = 0.0;
+  if (req_start || req_goal) {
+    const int c_off = req_start ? b_offset : goal_offset;
+    const int c_idx = c_off * pc.dof + d_idx;
+    c_pos = req_start ? start_position[c_idx] : goal_position[c_idx];
+    c_vel = req_start ? start_velocity[c_idx] : goal_velocity[c_idx];
+    c_acc = req_start ? start_acceleration[c_idx] : goal_acceleration[c_idx];
+    c_jerk = req_start ? start_jerk[c_idx] : goal_jerk[c_idx];
+  }
+
+  float t_mod = (interpolation_steps > 0)
+      ? (float(h_idx) / float(interpolation_steps)) - float(h_idx / interpolation_steps)
+      : 0.0;
+  if (h_idx_local < 0) {
+    t_mod = 1.0;
+  }
+
+  // FP32 precision offset trick (bspline_interpolation.cuh:269-281)
+  float position_offset = 0.0;
+  if (req_start || (req_goal && use_implicit)) {
+    position_offset = c_pos;
+    c_pos = 0.0;
+    for (int i = 0; i < 4; ++i) {
+      knots[i] -= position_offset;
+    }
+  }
+
+  if (req_start || req_goal) {
+    float fk[4];
+    compute_fixed_knots_deg3(c_pos, c_vel, c_acc, c_jerk, knot_dt, knot_dt2, knot_dt3, fk);
+    if (req_start) {
+      const int loop_size = 4 - knot_idx;
+      for (int i = 0; i < loop_size; ++i) {
+        knots[i] = fk[knot_idx + i];
+      }
+    } else if (use_implicit) {
+      const int loop_size = knot_idx - pc.n_knots + 1;
+      const int start_tgt = 4 - loop_size;
+      for (int i = 0; i < loop_size; ++i) {
+        knots[start_tgt + i] = fk[i];
+      }
+    } else {
+      const int loop_size = knot_idx - pc.n_knots;
+      const int src_idx = 4 - loop_size - 1;
+      const float src_val = knots[src_idx];
+      for (int i = 0; i < loop_size; ++i) {
+        knots[4 - i - 1] = src_val;
+      }
+    }
+  }
+
+  // Cubic B-Spline MATRIX basis evaluation (bspline_basis_matrix.cuh:22-81)
+  const float t = t_mod;
+  const float t2 = t * t;
+  const float t3 = t2 * t;
+  const float inv6 = 1.0 / 6.0;
+
+  const float b0 = (-t3 + 3.0 * t2 - 3.0 * t + 1.0) * inv6;
+  const float b1 = (3.0 * t3 - 6.0 * t2 + 4.0) * inv6;
+  const float b2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * inv6;
+  const float b3 = t3 * inv6;
+
+  const float v0 = (-3.0 * t2 + 6.0 * t - 3.0) * inv6;
+  const float v1 = (9.0 * t2 - 12.0 * t) * inv6;
+  const float v2 = (-9.0 * t2 + 6.0 * t + 3.0) * inv6;
+  const float v3 = (3.0 * t2) * inv6;
+
+  const float a0 = 1.0 - t;
+  const float a1 = 3.0 * t - 2.0;
+  const float a2 = -3.0 * t + 1.0;
+  const float a3 = t;
+
+  const float pos = position_offset + (knots[0] * b0 + knots[1] * b1 + knots[2] * b2 + knots[3] * b3);
+  const float vel = (knots[0] * v0 + knots[1] * v1 + knots[2] * v2 + knots[3] * v3) / knot_dt;
+  const float acc = (knots[0] * a0 + knots[1] * a1 + knots[2] * a2 + knots[3] * a3) / knot_dt2;
+  const float jerk = (-knots[0] + 3.0 * knots[1] - 3.0 * knots[2] + knots[3]) / knot_dt3;
+
+  const int out_idx = b_idx * pc.padded_horizon * pc.dof + h_idx * pc.dof + d_idx;
+  out_pos[out_idx] = pos;
+  out_vel[out_idx] = vel;
+  out_acc[out_idx] = acc;
+  out_jerk[out_idx] = jerk;
+  if (h_idx == 0 && d_idx == 0) {
+    out_dt[b_idx] = interpolated_dt;
+  }
+}

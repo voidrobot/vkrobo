@@ -10,6 +10,7 @@
 #include "vkrobo/artifact.h"
 #include "vkrobo/inverse_kinematics.h"
 #include "vkrobo/scene.h"
+#include "vkrobo/trajectory_types.h"
 
 namespace vkrobo {
 
@@ -173,6 +174,104 @@ class ComputeBackend {
       const std::vector<std::uint32_t>& sphere_collision_mask,
       const InverseKinematicsConfig& config,
       IkLbfgsLoopOutput& out,
+      std::string& error_out) = 0;
+
+  // --- Phase 3-A: B-Spline, C-Space State Cost, RNEA Dynamics, Cost Reduction ---
+
+  virtual bool compute_bspline_forward(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineForwardParams& params,
+      BSplineForwardOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_bspline_backward(
+      const std::vector<float>& grad_pos,
+      const std::vector<float>& grad_vel,
+      const std::vector<float>& grad_acc,
+      const std::vector<float>& grad_jerk,
+      const std::vector<float>& coll_joint_grad,
+      const std::vector<float>& effort_grad_pos,
+      const std::vector<float>& effort_grad_vel,
+      const std::vector<float>& effort_grad_acc,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::int32_t>& dt_idx,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineBackwardParams& params,
+      BSplineBackwardOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_bspline_time_scaled_dt(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const std::vector<float>& max_velocity,
+      const std::vector<float>& max_acceleration,
+      const std::vector<float>& max_jerk,
+      const BSplineTimeScaledDtParams& params,
+      std::vector<float>& out_dt_per_step,
+      std::string& error_out) = 0;
+
+  virtual bool compute_cspace_state_cost(
+      const std::vector<float>& pos,
+      const std::vector<float>& vel,
+      const std::vector<float>& acc,
+      const std::vector<float>& jerk,
+      const std::vector<float>& effort,
+      const std::vector<float>& state_dt,
+      const std::vector<float>& target_joint_pos,
+      const std::vector<std::int32_t>& target_idx,
+      const CspaceStateCostParams& params,
+      CspaceStateCostOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_rnea_forward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& qdd,
+      std::int32_t batch_size,
+      bool save_for_backward,
+      std::vector<float>* forward_cache_out,
+      RneaOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool update_dynamics_inertial(
+      const std::vector<float>& link_masses_com,
+      const std::vector<float>& link_inertias,
+      std::string& error_out) = 0;
+
+  virtual bool compute_trajopt_cost_reduce(
+      const std::vector<float>& cspace_cost,
+      const std::vector<float>& world_coll_cost,
+      const std::vector<float>& self_coll_cost,
+      const std::vector<float>& pose_pos_cost,
+      const std::vector<float>& pose_rot_cost,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      std::int32_t num_tool_frames,
+      bool use_pose,
+      std::vector<float>& out_total_cost,
       std::string& error_out) = 0;
 };
 

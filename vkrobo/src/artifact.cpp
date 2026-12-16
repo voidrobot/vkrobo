@@ -763,4 +763,130 @@ void SceneRuntime::clear() {
   ++version_;
 }
 
+bool load_robot_dynamics_extension(
+    const std::string& dynamics_dir,
+    RobotArtifact& artifact,
+    std::string& error_out) {
+  if (artifact.num_dof <= 0 || artifact.num_links <= 0) {
+    error_out = "load_robot_dynamics_extension: artifact must be loaded first";
+    return false;
+  }
+  auto read_exact_f32 = [&](const std::string& fname, std::size_t expected_count,
+                            std::vector<float>& dst) -> bool {
+    const std::string full = dynamics_dir + "/" + fname;
+    std::ifstream ifs(full, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      error_out = "Failed to open dynamics tensor: " + full;
+      return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    const std::streamsize expected_bytes = static_cast<std::streamsize>(expected_count * sizeof(float));
+    if (sz != expected_bytes) {
+      error_out = "Byte size mismatch for " + full + ": expected " +
+                  std::to_string(expected_bytes) + ", got " + std::to_string(sz);
+      return false;
+    }
+    ifs.seekg(0, std::ios::beg);
+    dst.resize(expected_count);
+    if (!ifs.read(reinterpret_cast<char*>(dst.data()), expected_bytes)) {
+      error_out = "Failed to read dynamics tensor: " + full;
+      return false;
+    }
+    for (float v : dst) {
+      if (!std::isfinite(v)) {
+        error_out = "Non-finite value in dynamics tensor: " + full;
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const std::size_t dof2 = static_cast<std::size_t>(artifact.num_dof) * 2u;
+  const std::size_t links = static_cast<std::size_t>(artifact.num_links);
+  if (!read_exact_f32("joint_acceleration_bounds.bin", dof2, artifact.joint_acceleration_bounds)) return false;
+  if (!read_exact_f32("joint_jerk_bounds.bin", dof2, artifact.joint_jerk_bounds)) return false;
+  if (!read_exact_f32("joint_effort_bounds.bin", dof2, artifact.joint_effort_bounds)) return false;
+  if (!read_exact_f32("link_masses_com.bin", links * 4u, artifact.link_masses_com)) return false;
+
+  // link_inertias can be [num_links, 8] (padded) or [num_links, 6]
+  {
+    const std::string full = dynamics_dir + "/link_inertias.bin";
+    std::ifstream ifs(full, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      error_out = "Failed to open dynamics tensor: " + full;
+      return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    if (sz == static_cast<std::streamsize>(links * 8u * sizeof(float))) {
+      artifact.link_inertias.resize(links * 8u);
+      if (!ifs.read(reinterpret_cast<char*>(artifact.link_inertias.data()), sz)) {
+        error_out = "Failed to read link_inertias.bin";
+        return false;
+      }
+    } else if (sz == static_cast<std::streamsize>(links * 6u * sizeof(float))) {
+      std::vector<float> raw6(links * 6u);
+      if (!ifs.read(reinterpret_cast<char*>(raw6.data()), sz)) {
+        error_out = "Failed to read link_inertias.bin";
+        return false;
+      }
+      artifact.link_inertias.assign(links * 8u, 0.0f);
+      for (std::size_t k = 0; k < links; ++k) {
+        for (std::size_t j = 0; j < 6u; ++j) {
+          artifact.link_inertias[k * 8u + j] = raw6[k * 6u + j];
+        }
+      }
+    } else {
+      error_out = "Unexpected byte size for link_inertias.bin: " + std::to_string(sz);
+      return false;
+    }
+    for (float v : artifact.link_inertias) {
+      if (!std::isfinite(v)) {
+        error_out = "Non-finite value in link_inertias.bin";
+        return false;
+      }
+    }
+  }
+
+  // gravity can be 3 floats [gx, gy, gz] or 6 floats [0,0,0, -gx,-gy,-gz]
+  {
+    const std::string full = dynamics_dir + "/gravity.bin";
+    std::ifstream ifs(full, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+      error_out = "Failed to open dynamics tensor: " + full;
+      return false;
+    }
+    const std::streamsize sz = ifs.tellg();
+    ifs.seekg(0, std::ios::beg);
+    if (sz == static_cast<std::streamsize>(6u * sizeof(float))) {
+      artifact.gravity.resize(6u);
+      if (!ifs.read(reinterpret_cast<char*>(artifact.gravity.data()), sz)) {
+        error_out = "Failed to read gravity.bin";
+        return false;
+      }
+    } else if (sz == static_cast<std::streamsize>(3u * sizeof(float))) {
+      float g3[3] = {0.0f, 0.0f, 0.0f};
+      if (!ifs.read(reinterpret_cast<char*>(g3), sz)) {
+        error_out = "Failed to read gravity.bin";
+        return false;
+      }
+      // Featherstone RNEA root acceleration a_0 = -g (cuRobo DynamicsCfg stores gravity=[0,0,-9.81],
+      // and passes spatial_gravity = [0, 0, 0, -gx, -gy, -gz] to rnea_forward_kernel).
+      artifact.gravity = {0.0f, 0.0f, 0.0f, -g3[0], -g3[1], -g3[2]};
+    } else {
+      error_out = "Unexpected byte size for gravity.bin: " + std::to_string(sz);
+      return false;
+    }
+    for (float v : artifact.gravity) {
+      if (!std::isfinite(v)) {
+        error_out = "Non-finite value in gravity.bin";
+        return false;
+      }
+    }
+  }
+
+  artifact.has_dynamics = true;
+  return true;
+}
+
 }  // namespace vkrobo

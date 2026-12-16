@@ -1,0 +1,258 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+// Ported 1:1 from cuRobo v0.9.0 rnea_forward_kernel.cuh (TPB=1 serial per-batch Featherstone RNEA).
+// Adreno A623 compliant: 0 shared mem, 0 float atomics, 0 8-bit SSBOs, supports up to 32 links.
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf { float q_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QdBuf { float qd_in[]; };
+layout(std430, set = 0, binding = 2) readonly buffer QddBuf { float qdd_in[]; };
+layout(std430, set = 0, binding = 3) readonly buffer FixedTransformsBuf { float fixed_transforms[]; };
+layout(std430, set = 0, binding = 4) readonly buffer LinkMassComBuf { vec4 link_masses_com[]; };
+layout(std430, set = 0, binding = 5) readonly buffer LinkInertiasBuf { vec4 link_inertias[]; }; // 2 vec4 per link
+layout(std430, set = 0, binding = 6) readonly buffer JointMapTypeBuf { int joint_map_type[]; };
+layout(std430, set = 0, binding = 7) readonly buffer JointMapBuf { int joint_map[]; };
+layout(std430, set = 0, binding = 8) readonly buffer LinkMapBuf { int link_map[]; };
+layout(std430, set = 0, binding = 9) readonly buffer JointOffsetMapBuf { vec2 joint_offset_map[]; };
+layout(std430, set = 0, binding = 10) readonly buffer GravityBuf { float gravity_in[]; }; // 6 floats
+layout(std430, set = 0, binding = 11) writeonly buffer OutTauBuf { float tau_out[]; };
+layout(std430, set = 0, binding = 12) writeonly buffer ForwardCacheBuf { float forward_cache[]; };
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int num_links;
+  int num_dof;
+  uint save_for_backward;
+} pc;
+
+const int MAX_LINKS = 32;
+
+int get_s_index(int j_type) {
+  if (j_type >= 3) {
+    return j_type - 3; // revolute: 0,1,2
+  }
+  return 3 + j_type;   // prismatic: 3,4,5
+}
+
+void compute_local_Rp(int k, int j_type, float angle, out mat3 R_out, out vec3 p_out) {
+  const int base = k * 12;
+  const vec3 r0 = vec3(fixed_transforms[base + 0], fixed_transforms[base + 1], fixed_transforms[base + 2]);
+  const vec3 r1 = vec3(fixed_transforms[base + 4], fixed_transforms[base + 5], fixed_transforms[base + 6]);
+  const vec3 r2 = vec3(fixed_transforms[base + 8], fixed_transforms[base + 9], fixed_transforms[base + 10]);
+  p_out = vec3(fixed_transforms[base + 3], fixed_transforms[base + 7], fixed_transforms[base + 11]);
+
+  // GLSL mat3 is column-major; store row-major R_fixed as transpose or columns explicitly.
+  // Here R_mat[col][row] represents R_fixed(row, col).
+  mat3 Rf = mat3(
+      vec3(r0.x, r1.x, r2.x),
+      vec3(r0.y, r1.y, r2.y),
+      vec3(r0.z, r1.z, r2.z));
+
+  if (j_type < 0) {
+    R_out = Rf;
+    return;
+  }
+
+  if (j_type >= 3) {
+    const float s = sin(angle);
+    const float c = cos(angle);
+    const int axis = j_type - 3;
+    mat3 Rj;
+    if (axis == 0) {
+      Rj = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, c, s), vec3(0.0, -s, c));
+    } else if (axis == 1) {
+      Rj = mat3(vec3(c, 0.0, -s), vec3(0.0, 1.0, 0.0), vec3(s, 0.0, c));
+    } else {
+      Rj = mat3(vec3(c, s, 0.0), vec3(-s, c, 0.0), vec3(0.0, 0.0, 1.0));
+    }
+    R_out = Rf * Rj;
+  } else {
+    R_out = Rf;
+    if (j_type == 0) {
+      p_out += Rf[0] * angle;
+    } else if (j_type == 1) {
+      p_out += Rf[1] * angle;
+    } else {
+      p_out += Rf[2] * angle;
+    }
+  }
+}
+
+void spatial_Xv(mat3 R, vec3 p, vec3 w_in, vec3 v_in, out vec3 w_out, out vec3 v_out) {
+  const vec3 u = v_in + cross(w_in, p);
+  const mat3 Rt = transpose(R);
+  w_out = Rt * w_in;
+  v_out = Rt * u;
+}
+
+void spatial_XTf(mat3 R, vec3 p, vec3 n_in, vec3 f_in, out vec3 n_out, out vec3 f_out) {
+  const vec3 Rf = R * f_in;
+  n_out = R * n_in + cross(p, Rf);
+  f_out = Rf;
+}
+
+void spatial_Ia(int k, vec3 w, vec3 vl, out vec3 n_out, out vec3 f_out) {
+  const vec4 mc = link_masses_com[k];
+  const vec3 c = mc.xyz;
+  const float m = mc.w;
+  const vec4 in0 = link_inertias[k * 2 + 0]; // ixx, iyy, izz, ixy
+  const vec4 in1 = link_inertias[k * 2 + 1]; // ixz, iyz, pad, pad
+
+  const vec3 h = vl + cross(w, c);
+  f_out = m * h;
+  const vec3 Iw = vec3(
+      in0.x * w.x + in0.w * w.y + in1.x * w.z,
+      in0.w * w.x + in0.y * w.y + in1.y * w.z,
+      in1.x * w.x + in1.y * w.y + in0.z * w.z);
+  n_out = Iw + m * cross(c, h);
+}
+
+void force_cross(vec3 w, vec3 vl, vec3 fn, vec3 fl, out vec3 out_n, out vec3 out_f) {
+  out_n = cross(w, fn) + cross(vl, fl);
+  out_f = cross(w, fl);
+}
+
+void main() {
+  const int b = int(gl_GlobalInvocationID.x);
+  if (b >= pc.batch_size || pc.num_links > MAX_LINKS) {
+    return;
+  }
+
+  const int q_base = b * pc.num_dof;
+  for (int j = 0; j < pc.num_dof; ++j) {
+    tau_out[q_base + j] = 0.0;
+  }
+
+  vec3 sv_w[MAX_LINKS];
+  vec3 sv_v[MAX_LINKS];
+  vec3 sf_w[MAX_LINKS];
+  vec3 sf_v[MAX_LINKS];
+  mat3 sR[MAX_LINKS];
+  vec3 sp[MAX_LINKS];
+
+  const vec3 g_w = vec3(gravity_in[0], gravity_in[1], gravity_in[2]);
+  const vec3 g_v = vec3(gravity_in[3], gravity_in[4], gravity_in[5]);
+
+  // Loop 1: root -> leaf
+  for (int k = 0; k < pc.num_links; ++k) {
+    const int j_type = joint_map_type[k];
+    const int j_idx = joint_map[k];
+    const int parent = link_map[k];
+    const bool is_root = (parent < 0) || (parent == k) || (parent >= pc.num_links);
+
+    float q_eff = 0.0, qd_eff = 0.0, qdd_eff = 0.0;
+    if (j_type >= 0 && j_idx >= 0) {
+      const vec2 j_off = joint_offset_map[k];
+      q_eff = j_off.x * q_in[q_base + j_idx] + j_off.y;
+      qd_eff = j_off.x * qd_in[q_base + j_idx];
+      qdd_eff = j_off.x * qdd_in[q_base + j_idx];
+    }
+
+    mat3 R;
+    vec3 p;
+    compute_local_Rp(k, j_type, q_eff, R, p);
+    sR[k] = R;
+    sp[k] = p;
+
+    vec3 vw = vec3(0.0), vv = vec3(0.0);
+    vec3 aw = vec3(0.0), av = vec3(0.0);
+    if (is_root) {
+      spatial_Xv(R, p, g_w, g_v, aw, av);
+    } else {
+      spatial_Xv(R, p, sv_w[parent], sv_v[parent], vw, vv);
+      spatial_Xv(R, p, sf_w[parent], sf_v[parent], aw, av);
+    }
+
+    if (j_type >= 0 && j_idx >= 0) {
+      const int s_idx = get_s_index(j_type);
+      if (s_idx == 0) { vw.x += qd_eff; aw.x += qdd_eff; }
+      else if (s_idx == 1) { vw.y += qd_eff; aw.y += qdd_eff; }
+      else if (s_idx == 2) { vw.z += qd_eff; aw.z += qdd_eff; }
+      else if (s_idx == 3) { vv.x += qd_eff; av.x += qdd_eff; }
+      else if (s_idx == 4) { vv.y += qd_eff; av.y += qdd_eff; }
+      else if (s_idx == 5) { vv.z += qd_eff; av.z += qdd_eff; }
+
+      // Coriolis: v x_m (S * qd_eff)
+      vec3 sj_w = vec3(0.0), sj_v = vec3(0.0);
+      if (s_idx == 0) sj_w.x = qd_eff;
+      else if (s_idx == 1) sj_w.y = qd_eff;
+      else if (s_idx == 2) sj_w.z = qd_eff;
+      else if (s_idx == 3) sj_v.x = qd_eff;
+      else if (s_idx == 4) sj_v.y = qd_eff;
+      else if (s_idx == 5) sj_v.z = qd_eff;
+      aw += cross(vw, sj_w);
+      av += cross(vw, sj_v) + cross(vv, sj_w);
+    }
+
+    sv_w[k] = vw;
+    sv_v[k] = vv;
+    sf_w[k] = aw;
+    sf_v[k] = av;
+  }
+
+  // Loop 2: cache save (optional) and f = I*a + v x* (I*v)
+  for (int k = 0; k < pc.num_links; ++k) {
+    if (pc.save_for_backward != 0u) {
+      const int cbase = (b * pc.num_links + k) * 20;
+      forward_cache[cbase + 0] = sv_w[k].x;
+      forward_cache[cbase + 1] = sv_w[k].y;
+      forward_cache[cbase + 2] = sv_w[k].z;
+      forward_cache[cbase + 3] = sv_v[k].x;
+      forward_cache[cbase + 4] = sv_v[k].y;
+      forward_cache[cbase + 5] = sv_v[k].z;
+      forward_cache[cbase + 6] = sf_w[k].x;
+      forward_cache[cbase + 7] = sf_w[k].y;
+      forward_cache[cbase + 8] = sf_w[k].z;
+      forward_cache[cbase + 9] = sf_v[k].x;
+      forward_cache[cbase + 10] = sf_v[k].y;
+      forward_cache[cbase + 11] = sf_v[k].z;
+    }
+
+    vec3 Ia_n, Ia_f, Iv_n, Iv_f, vx_n, vx_f;
+    spatial_Ia(k, sf_w[k], sf_v[k], Ia_n, Ia_f);
+    spatial_Ia(k, sv_w[k], sv_v[k], Iv_n, Iv_f);
+    force_cross(sv_w[k], sv_v[k], Iv_n, Iv_f, vx_n, vx_f);
+    sf_w[k] = Ia_n + vx_n;
+    sf_v[k] = Ia_f + vx_f;
+  }
+
+  // Loop 3: leaf -> root force propagation & torque extraction
+  for (int k = pc.num_links - 1; k >= 0; --k) {
+    if (pc.save_for_backward != 0u) {
+      const int cbase = (b * pc.num_links + k) * 20 + 12;
+      forward_cache[cbase + 0] = sf_w[k].x;
+      forward_cache[cbase + 1] = sf_w[k].y;
+      forward_cache[cbase + 2] = sf_w[k].z;
+      forward_cache[cbase + 3] = sf_v[k].x;
+      forward_cache[cbase + 4] = sf_v[k].y;
+      forward_cache[cbase + 5] = sf_v[k].z;
+      forward_cache[cbase + 6] = 0.0;
+      forward_cache[cbase + 7] = 0.0;
+    }
+
+    const int j_type = joint_map_type[k];
+    const int j_idx = joint_map[k];
+    if (j_type >= 0 && j_idx >= 0) {
+      const int s_idx = get_s_index(j_type);
+      float f_s = 0.0;
+      if (s_idx == 0) f_s = sf_w[k].x;
+      else if (s_idx == 1) f_s = sf_w[k].y;
+      else if (s_idx == 2) f_s = sf_w[k].z;
+      else if (s_idx == 3) f_s = sf_v[k].x;
+      else if (s_idx == 4) f_s = sf_v[k].y;
+      else if (s_idx == 5) f_s = sf_v[k].z;
+      const float mult = joint_offset_map[k].x;
+      tau_out[q_base + j_idx] += mult * f_s;
+    }
+
+    const int parent = link_map[k];
+    if (parent >= 0 && parent != k && parent < pc.num_links) {
+      vec3 pf_n, pf_f;
+      spatial_XTf(sR[k], sp[k], sf_w[k], sf_v[k], pf_n, pf_f);
+      sf_w[parent] += pf_n;
+      sf_v[parent] += pf_f;
+    }
+  }
+}

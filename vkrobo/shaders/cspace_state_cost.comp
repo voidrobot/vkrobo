@@ -1,0 +1,188 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+// Ported 1:1 from cuRobo v0.9.0 forward_cspace_state_warp (wp_cspace_state.py:20-297).
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PosBuf { float pos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer VelBuf { float vel[]; };
+layout(std430, set = 0, binding = 2) readonly buffer AccBuf { float acc[]; };
+layout(std430, set = 0, binding = 3) readonly buffer JerkBuf { float jerk[]; };
+layout(std430, set = 0, binding = 4) readonly buffer EffortBuf { float effort[]; };
+layout(std430, set = 0, binding = 5) readonly buffer StateDtBuf { float state_dt[]; };
+layout(std430, set = 0, binding = 6) readonly buffer TargetQBuf { float target_joint_position[]; };
+layout(std430, set = 0, binding = 7) readonly buffer TargetIdxBuf { int idxs_target_joint_position[]; };
+layout(std430, set = 0, binding = 8) readonly buffer PosBoundsBuf { float p_b[]; };
+layout(std430, set = 0, binding = 9) readonly buffer VelBoundsBuf { float v_b[]; };
+layout(std430, set = 0, binding = 10) readonly buffer AccBoundsBuf { float a_b[]; };
+layout(std430, set = 0, binding = 11) readonly buffer JerkBoundsBuf { float j_b[]; };
+layout(std430, set = 0, binding = 12) readonly buffer EffortBoundsBuf { float effort_b[]; };
+layout(std430, set = 0, binding = 13) readonly buffer DofWeightBuf { float cspace_target_dof_weight[]; };
+
+layout(std430, set = 0, binding = 14) writeonly buffer OutCostBuf { float out_cost[]; };
+layout(std430, set = 0, binding = 15) writeonly buffer OutGradPBuf { float out_grad_p[]; };
+layout(std430, set = 0, binding = 16) writeonly buffer OutGradVBuf { float out_grad_v[]; };
+layout(std430, set = 0, binding = 17) writeonly buffer OutGradABuf { float out_grad_a[]; };
+layout(std430, set = 0, binding = 18) writeonly buffer OutGradJBuf { float out_grad_j[]; };
+layout(std430, set = 0, binding = 19) writeonly buffer OutGradTauBuf { float out_grad_tau[]; };
+
+layout(std430, set = 0, binding = 20) readonly buffer ParamsBuf {
+  vec4 bound_weights_0123;
+  vec4 bound_w4_reg_012;
+  vec4 reg_34_act_01;
+  vec4 act_234_target_w;
+  vec4 non_term_flags; // x=non_term_factor, y=compute_effort, z=write_state_grad, w=write_effort_grad
+  ivec4 dims_flags;    // x=batch, y=horizon, z=dof, w=(retime_w | (retime_reg << 1))
+} params;
+
+void shrink_bounds(float lower, float upper, float act, out float new_lower, out float new_upper) {
+  const float full_range = upper - lower;
+  new_lower = lower + act * full_range;
+  new_upper = upper - act * full_range;
+}
+
+void aggregate_bound_cost(
+    float val, float lower, float upper, float w,
+    inout float cost_total, inout float grad_val) {
+  if (w <= 0.0) {
+    return;
+  }
+  float delta = 0.0;
+  if (val < lower) {
+    delta = val - lower;
+  } else if (val > upper) {
+    delta = val - upper;
+  }
+  if (delta != 0.0) {
+    cost_total += 0.5 * w * delta * delta;
+    grad_val += w * delta;
+  }
+}
+
+void main() {
+  const int tid = int(gl_GlobalInvocationID.x);
+  const int B = params.dims_flags.x;
+  const int H = params.dims_flags.y;
+  const int D = params.dims_flags.z;
+  if (tid >= B * H * D) {
+    return;
+  }
+
+  const int b_id = tid / (H * D);
+  const int h_id = (tid - b_id * H * D) / D;
+  const int d_id = tid % D;
+  const int addr = tid;
+
+  const bool compute_effort = (params.non_term_flags.y > 0.5);
+  const bool write_state_grad = (params.non_term_flags.z > 0.5);
+  const bool write_effort_grad = (params.non_term_flags.w > 0.5);
+  const bool retime_weights = ((params.dims_flags.w & 1) != 0);
+  const bool retime_reg = ((params.dims_flags.w & 2) != 0);
+
+  const float dt = state_dt[b_id];
+  const float dt_sq = dt * dt;
+  const float dt_cu = dt_sq * dt;
+
+  float wb0 = params.bound_weights_0123.x;
+  float wb1 = params.bound_weights_0123.y;
+  float wb2 = params.bound_weights_0123.z;
+  float wb3 = params.bound_weights_0123.w;
+  float wb4 = params.bound_w4_reg_012.x;
+
+  float wr0 = params.bound_w4_reg_012.y;
+  float wr1 = params.bound_w4_reg_012.z;
+  float wr2 = params.bound_w4_reg_012.w;
+  float wr3 = params.reg_34_act_01.x;
+  float wr4 = params.reg_34_act_01.y;
+
+  if (retime_weights) {
+    wb1 *= dt;
+    wb2 *= dt_sq;
+    wb3 *= dt_cu;
+  }
+  if (retime_reg) {
+    wr0 *= dt;
+    wr1 *= dt_sq;
+    wr2 *= dt_cu;
+    wr4 *= dt;
+  }
+
+  const float cur_p = pos[addr];
+  const float cur_v = vel[addr];
+  const float cur_a = acc[addr];
+  const float cur_j = jerk[addr];
+
+  float cost_total = 0.0;
+  float gp = 0.0, gv = 0.0, ga = 0.0, gj = 0.0, gtau = 0.0;
+
+  float lo, hi;
+  shrink_bounds(p_b[d_id], p_b[D + d_id], params.reg_34_act_01.z, lo, hi);
+  aggregate_bound_cost(cur_p, lo, hi, wb0, cost_total, gp);
+
+  shrink_bounds(v_b[d_id], v_b[D + d_id], params.reg_34_act_01.w, lo, hi);
+  aggregate_bound_cost(cur_v, lo, hi, wb1, cost_total, gv);
+
+  shrink_bounds(a_b[d_id], a_b[D + d_id], params.act_234_target_w.x, lo, hi);
+  aggregate_bound_cost(cur_a, lo, hi, wb2, cost_total, ga);
+
+  shrink_bounds(j_b[d_id], j_b[D + d_id], params.act_234_target_w.y, lo, hi);
+  aggregate_bound_cost(cur_j, lo, hi, wb3, cost_total, gj);
+
+  float cur_eff = 0.0;
+  if (compute_effort) {
+    cur_eff = effort[addr];
+    if (wb4 > 0.0) {
+      shrink_bounds(effort_b[d_id], effort_b[D + d_id], params.act_234_target_w.z, lo, hi);
+      aggregate_bound_cost(cur_eff, lo, hi, wb4, cost_total, gtau);
+    }
+  }
+
+  float target_w = params.act_234_target_w.w;
+  if (target_w > 0.0 && h_id < H - 1) {
+    target_w *= params.non_term_flags.x;
+  }
+  if (target_w > 0.0) {
+    target_w *= cspace_target_dof_weight[d_id];
+    if (target_w > 0.0) {
+      const int tidx = idxs_target_joint_position[b_id] * D + d_id;
+      const float err = cur_p - target_joint_position[tidx];
+      cost_total += target_w * err * err;
+      gp += 2.0 * target_w * err;
+    }
+  }
+
+  if (wr0 > 0.0) {
+    cost_total += 0.5 * wr0 * cur_v * cur_v;
+    gv += wr0 * cur_v;
+  }
+  if (wr1 > 0.0) {
+    cost_total += 0.5 * wr1 * cur_a * cur_a;
+    ga += wr1 * cur_a;
+  }
+  if (wr2 > 0.0) {
+    cost_total += 0.5 * wr2 * cur_j * cur_j;
+    gj += wr2 * cur_j;
+  }
+  if (compute_effort && wr3 > 0.0) {
+    cost_total += 0.5 * wr3 * cur_eff * cur_eff;
+    gtau += wr3 * cur_eff;
+  }
+  if (compute_effort && wr4 > 0.0) {
+    const float energy = cur_eff * cur_v * dt;
+    cost_total += wr4 * energy * energy;
+    gtau += 2.0 * wr4 * energy * cur_v * dt;
+    gv += 2.0 * wr4 * energy * cur_eff * dt;
+  }
+
+  out_cost[addr] = cost_total;
+  if (write_state_grad) {
+    out_grad_p[addr] = gp;
+    out_grad_v[addr] = gv;
+    out_grad_a[addr] = ga;
+    out_grad_j[addr] = gj;
+  }
+  if (write_effort_grad) {
+    out_grad_tau[addr] = gtau;
+  }
+}

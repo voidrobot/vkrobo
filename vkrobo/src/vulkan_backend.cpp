@@ -148,6 +148,64 @@ struct LbfgsStepPushConstants {
 };
 static_assert(sizeof(LbfgsStepPushConstants) == 32u);
 
+struct BSplineFwdPushConstants {
+  std::int32_t batch_size;
+  std::int32_t padded_horizon;
+  std::int32_t dof;
+  std::int32_t n_knots;
+};
+static_assert(sizeof(BSplineFwdPushConstants) == 16u);
+
+struct BSplineBwdPushConstants {
+  std::int32_t batch_size;
+  std::int32_t horizon;
+  std::int32_t dof;
+  std::int32_t n_knots;
+  std::uint32_t use_coll_grad;
+  std::uint32_t use_effort;
+};
+static_assert(sizeof(BSplineBwdPushConstants) == 24u);
+
+struct BSplineDtPushConstants {
+  std::int32_t batch_size;
+  std::int32_t padded_horizon;
+  std::int32_t dof;
+  std::int32_t n_knots;
+  float epsilon;
+  float minimum_dt;
+  float maximum_dt;
+};
+static_assert(sizeof(BSplineDtPushConstants) == 28u);
+
+struct CspaceParamsGpu {
+  float bound_weights_0123[4];
+  float bound_w4_reg_012[4];
+  float reg_34_act_01[4];
+  float act_234_target_w[4];
+  float non_term_flags[4];
+  std::int32_t dims_flags[4];
+};
+static_assert(sizeof(CspaceParamsGpu) == 96u);
+
+struct RneaFwdPushConstants {
+  std::int32_t batch_size;
+  std::int32_t num_links;
+  std::int32_t num_dof;
+  std::uint32_t save_for_backward;
+};
+static_assert(sizeof(RneaFwdPushConstants) == 16u);
+
+struct CostReducePushConstants {
+  std::int32_t batch_size;
+  std::int32_t horizon;
+  std::int32_t dof;
+  std::int32_t num_tool_frames;
+  std::uint32_t use_world_coll;
+  std::uint32_t use_self_coll;
+  std::uint32_t use_pose;
+};
+static_assert(sizeof(CostReducePushConstants) == 28u);
+
 VKAPI_ATTR VkBool32 VKAPI_CALL debug_callback(
     VkDebugUtilsMessageSeverityFlagBitsEXT severity,
     VkDebugUtilsMessageTypeFlagsEXT,
@@ -262,6 +320,14 @@ class VulkanBackend final : public ComputeBackend {
     if (!create_pipeline(spirv_dir + "/lbfgs_prepare.comp.spv", 16u, sizeof(LbfgsPreparePushConstants), lbfgs_prep_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/line_search.comp.spv", 15u, sizeof(LineSearchPushConstants), ls_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/lbfgs_step.comp.spv", 13u, sizeof(LbfgsStepPushConstants), lbfgs_step_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/bspline_forward.comp.spv", 18u, sizeof(BSplineFwdPushConstants), bspline_fwd_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/bspline_backward.comp.spv", 12u, sizeof(BSplineBwdPushConstants), bspline_bwd_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/bspline_time_scaled_dt.comp.spv", 17u, sizeof(BSplineDtPushConstants), bspline_dt_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/cspace_state_cost.comp.spv", 21u, 0u, cspace_cost_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/rnea_forward.comp.spv", 13u, sizeof(RneaFwdPushConstants), rnea_fwd_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/trajopt_cost_reduce.comp.spv", 6u, sizeof(CostReducePushConstants), cost_reduce_pipe_, err)) return false;
+    if (!create_storage_buffer(16u, nullptr, p3_dummy_, err)) return false;
+    if (!upload_dynamics_buffers(err)) return false;
     // Pre-allocate minimum scene & workspace buffers so steady-state dispatches do zero allocations.
     if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, err)) return false;
     if (!ensure_batch_workspace(1, err)) return false;
@@ -1108,7 +1174,664 @@ class VulkanBackend final : public ComputeBackend {
     return true;
   }
 
+  bool compute_bspline_forward(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineForwardParams& params,
+      BSplineForwardOutput& out,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    if (params.degree != 3 || B <= 0 || K <= 0 || H <= 1 || D <= 0) {
+      err = "Vulkan compute_bspline_forward: invalid dimensions or unsupported degree";
+      return false;
+    }
+    const std::size_t expected_u = static_cast<std::size_t>(B) * K * D;
+    if (u_knots.size() != expected_u || start_idx.size() != static_cast<std::size_t>(B) ||
+        goal_idx.size() != static_cast<std::size_t>(B) ||
+        start_pos.size() < static_cast<std::size_t>(D) ||
+        goal_pos.size() < static_cast<std::size_t>(D) ||
+        traj_dt.empty() || use_implicit_goal.empty()) {
+      err = "Vulkan compute_bspline_forward: input buffer size mismatch";
+      return false;
+    }
+    if ((!start_vel.empty() && start_vel.size() != start_pos.size()) ||
+        (!start_acc.empty() && start_acc.size() != start_pos.size()) ||
+        (!start_jerk.empty() && start_jerk.size() != start_pos.size()) ||
+        (!goal_vel.empty() && goal_vel.size() != goal_pos.size()) ||
+        (!goal_acc.empty() && goal_acc.size() != goal_pos.size()) ||
+        (!goal_jerk.empty() && goal_jerk.size() != goal_pos.size())) {
+      err = "Vulkan compute_bspline_forward: boundary derivative size mismatch";
+      return false;
+    }
+    for (std::int32_t b = 0; b < B; ++b) {
+      if (start_idx[b] < 0 || static_cast<std::size_t>((start_idx[b] + 1) * D) > start_pos.size() ||
+          goal_idx[b] < 0 || static_cast<std::size_t>((goal_idx[b] + 1) * D) > goal_pos.size() ||
+          static_cast<std::size_t>(goal_idx[b]) >= traj_dt.size() ||
+          static_cast<std::size_t>(goal_idx[b]) >= use_implicit_goal.size()) {
+        err = "Vulkan compute_bspline_forward: start_idx/goal_idx out of bounds";
+        return false;
+      }
+    }
+    const std::size_t zero_state_sz = start_pos.size();
+    std::vector<float> zero_s;
+    const auto& sv = start_vel.empty() ? (zero_s.assign(zero_state_sz, 0.0f), zero_s) : start_vel;
+    const auto& sa = start_acc.empty() ? (zero_s.assign(zero_state_sz, 0.0f), zero_s) : start_acc;
+    const auto& sj = start_jerk.empty() ? (zero_s.assign(zero_state_sz, 0.0f), zero_s) : start_jerk;
+    std::vector<float> zero_g;
+    const auto& gv = goal_vel.empty() ? (zero_g.assign(goal_pos.size(), 0.0f), zero_g) : goal_vel;
+    const auto& ga = goal_acc.empty() ? (zero_g.assign(goal_pos.size(), 0.0f), zero_g) : goal_acc;
+    const auto& gj = goal_jerk.empty() ? (zero_g.assign(goal_pos.size(), 0.0f), zero_g) : goal_jerk;
+
+    const std::size_t out_sz = static_cast<std::size_t>(B) * H * D;
+    if (!upload_p3_vec(0, u_knots, err) ||
+        !upload_p3_vec(1, start_pos, err) ||
+        !upload_p3_vec(2, sv, err) ||
+        !upload_p3_vec(3, sa, err) ||
+        !upload_p3_vec(4, sj, err) ||
+        !upload_p3_vec(5, goal_pos, err) ||
+        !upload_p3_vec(6, gv, err) ||
+        !upload_p3_vec(7, ga, err) ||
+        !upload_p3_vec(8, gj, err) ||
+        !upload_p3_vec(9, start_idx, err) ||
+        !upload_p3_vec(10, goal_idx, err) ||
+        !upload_p3_vec(11, traj_dt, err) ||
+        !upload_p3_vec(12, use_implicit_goal, err) ||
+        !ensure_p3_buf(13, out_sz * sizeof(float), err) ||
+        !ensure_p3_buf(14, out_sz * sizeof(float), err) ||
+        !ensure_p3_buf(15, out_sz * sizeof(float), err) ||
+        !ensure_p3_buf(16, out_sz * sizeof(float), err) ||
+        !ensure_p3_buf(17, static_cast<std::size_t>(B) * sizeof(float), err)) {
+      return false;
+    }
+
+    update_dset(bspline_fwd_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3], &p3_buf_[4],
+        &p3_buf_[5], &p3_buf_[6], &p3_buf_[7], &p3_buf_[8], &p3_buf_[9],
+        &p3_buf_[10], &p3_buf_[11], &p3_buf_[12], &p3_buf_[13], &p3_buf_[14],
+        &p3_buf_[15], &p3_buf_[16], &p3_buf_[17],
+    });
+
+    const BSplineFwdPushConstants pc{B, H, D, K};
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(out_sz) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_fwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_fwd_pipe_.layout, 0, 1, &bspline_fwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, bspline_fwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.position.resize(out_sz);
+    out.velocity.resize(out_sz);
+    out.acceleration.resize(out_sz);
+    out.jerk.resize(out_sz);
+    out.out_dt.resize(static_cast<std::size_t>(B));
+    safe_memcpy(out.position.data(), p3_buf_[13].mapped, out_sz * sizeof(float));
+    safe_memcpy(out.velocity.data(), p3_buf_[14].mapped, out_sz * sizeof(float));
+    safe_memcpy(out.acceleration.data(), p3_buf_[15].mapped, out_sz * sizeof(float));
+    safe_memcpy(out.jerk.data(), p3_buf_[16].mapped, out_sz * sizeof(float));
+    safe_memcpy(out.out_dt.data(), p3_buf_[17].mapped, static_cast<std::size_t>(B) * sizeof(float));
+    return true;
+  }
+
+  bool compute_bspline_backward(
+      const std::vector<float>& grad_pos,
+      const std::vector<float>& grad_vel,
+      const std::vector<float>& grad_acc,
+      const std::vector<float>& grad_jerk,
+      const std::vector<float>& coll_joint_grad,
+      const std::vector<float>& effort_grad_pos,
+      const std::vector<float>& effort_grad_vel,
+      const std::vector<float>& effort_grad_acc,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::int32_t>& dt_idx,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineBackwardParams& params,
+      BSplineBackwardOutput& out,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    const std::size_t state_sz = static_cast<std::size_t>(B) * H * D;
+    if (params.degree != 3 || B <= 0 || K <= 0 || H <= 1 || D <= 0 ||
+        grad_pos.size() != state_sz || grad_vel.size() != state_sz ||
+        grad_acc.size() != state_sz || grad_jerk.size() != state_sz ||
+        dt_idx.size() != static_cast<std::size_t>(B) ||
+        traj_dt.empty() || use_implicit_goal.empty()) {
+      err = "Vulkan compute_bspline_backward: invalid dimensions";
+      return false;
+    }
+    for (std::int32_t b = 0; b < B; ++b) {
+      if (dt_idx[b] < 0 || static_cast<std::size_t>(dt_idx[b]) >= traj_dt.size() ||
+          static_cast<std::size_t>(dt_idx[b]) >= use_implicit_goal.size()) {
+        err = "Vulkan compute_bspline_backward: dt_idx out of bounds";
+        return false;
+      }
+    }
+    const bool use_coll = !coll_joint_grad.empty();
+    if (use_coll && coll_joint_grad.size() != state_sz) {
+      err = "Vulkan compute_bspline_backward: coll_joint_grad size mismatch";
+      return false;
+    }
+    if (params.use_effort &&
+        (effort_grad_pos.size() != state_sz || effort_grad_vel.size() != state_sz ||
+         effort_grad_acc.size() != state_sz)) {
+      err = "Vulkan compute_bspline_backward: effort grad size mismatch";
+      return false;
+    }
+
+    const std::size_t out_sz = static_cast<std::size_t>(B) * K * D;
+    if (!upload_p3_vec(0, grad_pos, err) ||
+        !upload_p3_vec(1, grad_vel, err) ||
+        !upload_p3_vec(2, grad_acc, err) ||
+        !upload_p3_vec(3, grad_jerk, err) ||
+        !upload_p3_vec(8, traj_dt, err) ||
+        !upload_p3_vec(9, dt_idx, err) ||
+        !upload_p3_vec(10, use_implicit_goal, err) ||
+        !ensure_p3_buf(11, out_sz * sizeof(float), err)) {
+      return false;
+    }
+    if (use_coll && !upload_p3_vec(4, coll_joint_grad, err)) return false;
+    if (params.use_effort) {
+      if (!upload_p3_vec(5, effort_grad_pos, err) ||
+          !upload_p3_vec(6, effort_grad_vel, err) ||
+          !upload_p3_vec(7, effort_grad_acc, err)) {
+        return false;
+      }
+    }
+
+    update_dset(bspline_bwd_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3],
+        use_coll ? &p3_buf_[4] : &p3_dummy_,
+        params.use_effort ? &p3_buf_[5] : &p3_dummy_,
+        params.use_effort ? &p3_buf_[6] : &p3_dummy_,
+        params.use_effort ? &p3_buf_[7] : &p3_dummy_,
+        &p3_buf_[8], &p3_buf_[9], &p3_buf_[10], &p3_buf_[11],
+    });
+
+    const BSplineBwdPushConstants pc{
+        B, H - 1, D, K, use_coll ? 1u : 0u, params.use_effort ? 1u : 0u};
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(out_sz) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_bwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_bwd_pipe_.layout, 0, 1, &bspline_bwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, bspline_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.grad_knots.resize(out_sz);
+    safe_memcpy(out.grad_knots.data(), p3_buf_[11].mapped, out_sz * sizeof(float));
+    return true;
+  }
+
+  bool compute_bspline_time_scaled_dt(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const std::vector<float>& max_velocity,
+      const std::vector<float>& max_acceleration,
+      const std::vector<float>& max_jerk,
+      const BSplineTimeScaledDtParams& params,
+      std::vector<float>& out_dt_per_step,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    if (params.degree != 3 || B <= 0 || K <= 0 || H <= 1 || D <= 0 ||
+        u_knots.size() != static_cast<std::size_t>(B) * K * D ||
+        start_idx.size() != static_cast<std::size_t>(B) ||
+        goal_idx.size() != static_cast<std::size_t>(B) ||
+        start_pos.size() < static_cast<std::size_t>(D) ||
+        goal_pos.size() < static_cast<std::size_t>(D) ||
+        traj_dt.empty() || use_implicit_goal.empty() ||
+        max_velocity.size() != static_cast<std::size_t>(D) ||
+        max_acceleration.size() != static_cast<std::size_t>(D) ||
+        max_jerk.size() != static_cast<std::size_t>(D)) {
+      err = "Vulkan compute_bspline_time_scaled_dt: invalid dimensions";
+      return false;
+    }
+    if ((!start_vel.empty() && start_vel.size() != start_pos.size()) ||
+        (!start_acc.empty() && start_acc.size() != start_pos.size()) ||
+        (!start_jerk.empty() && start_jerk.size() != start_pos.size()) ||
+        (!goal_vel.empty() && goal_vel.size() != goal_pos.size()) ||
+        (!goal_acc.empty() && goal_acc.size() != goal_pos.size()) ||
+        (!goal_jerk.empty() && goal_jerk.size() != goal_pos.size())) {
+      err = "Vulkan compute_bspline_time_scaled_dt: boundary derivative size mismatch";
+      return false;
+    }
+    for (std::int32_t b = 0; b < B; ++b) {
+      if (start_idx[b] < 0 || static_cast<std::size_t>((start_idx[b] + 1) * D) > start_pos.size() ||
+          goal_idx[b] < 0 || static_cast<std::size_t>((goal_idx[b] + 1) * D) > goal_pos.size() ||
+          static_cast<std::size_t>(goal_idx[b]) >= traj_dt.size() ||
+          static_cast<std::size_t>(goal_idx[b]) >= use_implicit_goal.size()) {
+        err = "Vulkan compute_bspline_time_scaled_dt: start_idx/goal_idx out of bounds";
+        return false;
+      }
+    }
+    std::vector<float> zero_s(start_pos.size(), 0.0f);
+    std::vector<float> zero_g(goal_pos.size(), 0.0f);
+    const std::size_t out_sz = static_cast<std::size_t>(B) * H;
+    if (!upload_p3_vec(0, u_knots, err) ||
+        !upload_p3_vec(1, start_pos, err) ||
+        !upload_p3_vec(2, start_vel.empty() ? zero_s : start_vel, err) ||
+        !upload_p3_vec(3, start_acc.empty() ? zero_s : start_acc, err) ||
+        !upload_p3_vec(4, start_jerk.empty() ? zero_s : start_jerk, err) ||
+        !upload_p3_vec(5, goal_pos, err) ||
+        !upload_p3_vec(6, goal_vel.empty() ? zero_g : goal_vel, err) ||
+        !upload_p3_vec(7, goal_acc.empty() ? zero_g : goal_acc, err) ||
+        !upload_p3_vec(8, goal_jerk.empty() ? zero_g : goal_jerk, err) ||
+        !upload_p3_vec(9, start_idx, err) ||
+        !upload_p3_vec(10, goal_idx, err) ||
+        !upload_p3_vec(11, traj_dt, err) ||
+        !upload_p3_vec(12, use_implicit_goal, err) ||
+        !upload_p3_vec(13, max_velocity, err) ||
+        !upload_p3_vec(14, max_acceleration, err) ||
+        !upload_p3_vec(15, max_jerk, err) ||
+        !ensure_p3_buf(16, out_sz * sizeof(float), err)) {
+      return false;
+    }
+
+    update_dset(bspline_dt_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3], &p3_buf_[4],
+        &p3_buf_[5], &p3_buf_[6], &p3_buf_[7], &p3_buf_[8], &p3_buf_[9],
+        &p3_buf_[10], &p3_buf_[11], &p3_buf_[12], &p3_buf_[13], &p3_buf_[14],
+        &p3_buf_[15], &p3_buf_[16],
+    });
+
+    const BSplineDtPushConstants pc{B, H, D, K, params.epsilon, params.minimum_dt, params.maximum_dt};
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(out_sz) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_dt_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_dt_pipe_.layout, 0, 1, &bspline_dt_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, bspline_dt_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out_dt_per_step.resize(out_sz);
+    safe_memcpy(out_dt_per_step.data(), p3_buf_[16].mapped, out_sz * sizeof(float));
+    return true;
+  }
+
+  bool compute_cspace_state_cost(
+      const std::vector<float>& pos,
+      const std::vector<float>& vel,
+      const std::vector<float>& acc,
+      const std::vector<float>& jerk,
+      const std::vector<float>& effort,
+      const std::vector<float>& state_dt,
+      const std::vector<float>& target_joint_pos,
+      const std::vector<std::int32_t>& target_idx,
+      const CspaceStateCostParams& params,
+      CspaceStateCostOutput& out,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t H = params.horizon;
+    const std::int32_t D = artifact_.num_dof;
+    const std::size_t total = static_cast<std::size_t>(B) * H * D;
+    if (B <= 0 || H <= 0 || D <= 0 || pos.size() != total || vel.size() != total ||
+        acc.size() != total || jerk.size() != total || state_dt.size() != static_cast<std::size_t>(B)) {
+      err = "Vulkan compute_cspace_state_cost: invalid dimensions";
+      return false;
+    }
+    if (!artifact_.has_dynamics) {
+      err = "Vulkan compute_cspace_state_cost: artifact missing dynamics/bounds extension";
+      return false;
+    }
+    if (params.compute_effort && effort.size() != total) {
+      err = "Vulkan compute_cspace_state_cost: effort buffer size mismatch";
+      return false;
+    }
+    if (!params.cspace_target_dof_weight.empty() &&
+        params.cspace_target_dof_weight.size() != static_cast<std::size_t>(D)) {
+      err = "Vulkan compute_cspace_state_cost: cspace_target_dof_weight size mismatch";
+      return false;
+    }
+    if (!target_idx.empty() && target_idx.size() != static_cast<std::size_t>(B)) {
+      err = "Vulkan compute_cspace_state_cost: target_idx size mismatch";
+      return false;
+    }
+    if (!target_joint_pos.empty() && target_joint_pos.size() < static_cast<std::size_t>(D)) {
+      err = "Vulkan compute_cspace_state_cost: target_joint_pos size too small";
+      return false;
+    }
+    if (!target_joint_pos.empty() && !target_idx.empty()) {
+      for (std::int32_t b = 0; b < B; ++b) {
+        if (target_idx[b] < 0 || static_cast<std::size_t>((target_idx[b] + 1) * D) > target_joint_pos.size()) {
+          err = "Vulkan compute_cspace_state_cost: target_idx out of bounds";
+          return false;
+        }
+      }
+    }
+
+    std::vector<float> dof_w = params.cspace_target_dof_weight;
+    if (dof_w.empty()) dof_w.assign(static_cast<std::size_t>(D), 1.0f);
+    std::vector<float> dummy_target(static_cast<std::size_t>(D), 0.0f);
+    std::vector<std::int32_t> dummy_tidx(static_cast<std::size_t>(B), 0);
+
+    CspaceParamsGpu gpu_p{};
+    gpu_p.bound_weights_0123[0] = params.bound_weights[0];
+    gpu_p.bound_weights_0123[1] = params.bound_weights[1];
+    gpu_p.bound_weights_0123[2] = params.bound_weights[2];
+    gpu_p.bound_weights_0123[3] = params.bound_weights[3];
+    gpu_p.bound_w4_reg_012[0] = params.bound_weights[4];
+    gpu_p.bound_w4_reg_012[1] = params.reg_weights[0];
+    gpu_p.bound_w4_reg_012[2] = params.reg_weights[1];
+    gpu_p.bound_w4_reg_012[3] = params.reg_weights[2];
+    gpu_p.reg_34_act_01[0] = params.reg_weights[3];
+    gpu_p.reg_34_act_01[1] = params.reg_weights[4];
+    gpu_p.reg_34_act_01[2] = params.activation_distance[0];
+    gpu_p.reg_34_act_01[3] = params.activation_distance[1];
+    gpu_p.act_234_target_w[0] = params.activation_distance[2];
+    gpu_p.act_234_target_w[1] = params.activation_distance[3];
+    gpu_p.act_234_target_w[2] = params.activation_distance[4];
+    gpu_p.act_234_target_w[3] = params.cspace_target_weight;
+    gpu_p.non_term_flags[0] = params.cspace_non_terminal_weight_factor;
+    gpu_p.non_term_flags[1] = params.compute_effort ? 1.0f : 0.0f;
+    gpu_p.non_term_flags[2] = params.write_state_grad ? 1.0f : 0.0f;
+    gpu_p.non_term_flags[3] = params.write_effort_grad ? 1.0f : 0.0f;
+    gpu_p.dims_flags[0] = B;
+    gpu_p.dims_flags[1] = H;
+    gpu_p.dims_flags[2] = D;
+    gpu_p.dims_flags[3] = (params.retime_weights ? 1 : 0) | (params.retime_regularization_weights ? 2 : 0);
+
+    if (!upload_p3_vec(0, pos, err) ||
+        !upload_p3_vec(1, vel, err) ||
+        !upload_p3_vec(2, acc, err) ||
+        !upload_p3_vec(3, jerk, err) ||
+        !upload_p3_vec(5, state_dt, err) ||
+        !upload_p3_vec(6, target_joint_pos.empty() ? dummy_target : target_joint_pos, err) ||
+        !upload_p3_vec(7, target_idx.empty() ? dummy_tidx : target_idx, err) ||
+        !upload_p3_vec(13, dof_w, err) ||
+        !ensure_p3_buf(14, total * sizeof(float), err) ||
+        !ensure_p3_buf(15, params.write_state_grad ? total * sizeof(float) : 16u, err) ||
+        !ensure_p3_buf(16, params.write_state_grad ? total * sizeof(float) : 16u, err) ||
+        !ensure_p3_buf(17, params.write_state_grad ? total * sizeof(float) : 16u, err) ||
+        !ensure_p3_buf(18, params.write_state_grad ? total * sizeof(float) : 16u, err) ||
+        !ensure_p3_buf(19, params.write_effort_grad ? total * sizeof(float) : 16u, err) ||
+        !ensure_p3_buf(20, sizeof(CspaceParamsGpu), err)) {
+      return false;
+    }
+    if (params.compute_effort && !upload_p3_vec(4, effort, err)) return false;
+    std::memcpy(p3_buf_[20].mapped, &gpu_p, sizeof(CspaceParamsGpu));
+
+    update_dset(cspace_cost_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3],
+        params.compute_effort ? &p3_buf_[4] : &p3_dummy_,
+        &p3_buf_[5], &p3_buf_[6], &p3_buf_[7],
+        &buf_joint_bounds_, &p3_vel_bounds_, &p3_acc_bounds_, &p3_jerk_bounds_, &p3_effort_bounds_,
+        &p3_buf_[13], &p3_buf_[14], &p3_buf_[15], &p3_buf_[16], &p3_buf_[17], &p3_buf_[18], &p3_buf_[19],
+        &p3_buf_[20],
+    });
+
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(total) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cspace_cost_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cspace_cost_pipe_.layout, 0, 1, &cspace_cost_pipe_.dset, 0, nullptr);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.cost.resize(total);
+    safe_memcpy(out.cost.data(), p3_buf_[14].mapped, total * sizeof(float));
+    if (params.write_state_grad) {
+      out.grad_pos.resize(total);
+      out.grad_vel.resize(total);
+      out.grad_acc.resize(total);
+      out.grad_jerk.resize(total);
+      safe_memcpy(out.grad_pos.data(), p3_buf_[15].mapped, total * sizeof(float));
+      safe_memcpy(out.grad_vel.data(), p3_buf_[16].mapped, total * sizeof(float));
+      safe_memcpy(out.grad_acc.data(), p3_buf_[17].mapped, total * sizeof(float));
+      safe_memcpy(out.grad_jerk.data(), p3_buf_[18].mapped, total * sizeof(float));
+    }
+    if (params.write_effort_grad) {
+      out.grad_tau.resize(total);
+      safe_memcpy(out.grad_tau.data(), p3_buf_[19].mapped, total * sizeof(float));
+    }
+    return true;
+  }
+
+  bool compute_rnea_forward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& qdd,
+      std::int32_t batch_size,
+      bool save_for_backward,
+      std::vector<float>* forward_cache_out,
+      RneaOutput& out,
+      std::string& err) override {
+    if (!artifact_.has_dynamics) {
+      err = "Vulkan compute_rnea_forward: artifact has no dynamics tensors loaded";
+      return false;
+    }
+    const std::int32_t D = artifact_.num_dof;
+    const std::int32_t L = artifact_.num_links;
+    if (batch_size <= 0 || L > 32 ||
+        q.size() != static_cast<std::size_t>(batch_size) * D ||
+        qd.size() != static_cast<std::size_t>(batch_size) * D ||
+        qdd.size() != static_cast<std::size_t>(batch_size) * D) {
+      err = "Vulkan compute_rnea_forward: invalid dimensions";
+      return false;
+    }
+    const std::size_t out_sz = static_cast<std::size_t>(batch_size) * D;
+    const std::size_t cache_sz = save_for_backward ? static_cast<std::size_t>(batch_size) * L * 20u : 4u;
+    if (!upload_p3_vec(0, q, err) ||
+        !upload_p3_vec(1, qd, err) ||
+        !upload_p3_vec(2, qdd, err) ||
+        !ensure_p3_buf(11, out_sz * sizeof(float), err) ||
+        !ensure_p3_buf(12, cache_sz * sizeof(float), err)) {
+      return false;
+    }
+
+    update_dset(rnea_fwd_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2],
+        &buf_fixed_transforms_, &p3_link_masses_com_, &p3_link_inertias_,
+        &buf_joint_map_type_, &buf_joint_map_, &buf_link_map_, &buf_joint_offset_map_,
+        &p3_gravity_, &p3_buf_[11], &p3_buf_[12],
+    });
+
+    const RneaFwdPushConstants pc{batch_size, L, D, save_for_backward ? 1u : 0u};
+    const std::uint32_t groups_x =
+        (static_cast<std::uint32_t>(batch_size) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+        TargetLimits::kPreferredWorkGroupSizeX;
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rnea_fwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rnea_fwd_pipe_.layout, 0, 1, &rnea_fwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, rnea_fwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.tau.resize(out_sz);
+    safe_memcpy(out.tau.data(), p3_buf_[11].mapped, out_sz * sizeof(float));
+    if (save_for_backward && forward_cache_out != nullptr) {
+      forward_cache_out->resize(cache_sz);
+      safe_memcpy(forward_cache_out->data(), p3_buf_[12].mapped, cache_sz * sizeof(float));
+    }
+    return true;
+  }
+
+  bool update_dynamics_inertial(
+      const std::vector<float>& link_masses_com,
+      const std::vector<float>& link_inertias,
+      std::string& err) override {
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    if (link_masses_com.size() != L * 4u || link_inertias.size() != L * 8u) {
+      err = "Vulkan update_dynamics_inertial: size mismatch";
+      return false;
+    }
+    artifact_.link_masses_com = link_masses_com;
+    artifact_.link_inertias = link_inertias;
+    artifact_.has_dynamics = true;
+    if (p3_link_masses_com_.mapped == nullptr || p3_link_inertias_.mapped == nullptr) {
+      return upload_dynamics_buffers(err);
+    }
+    std::memcpy(p3_link_masses_com_.mapped, link_masses_com.data(), link_masses_com.size() * sizeof(float));
+    std::memcpy(p3_link_inertias_.mapped, link_inertias.data(), link_inertias.size() * sizeof(float));
+    return true;
+  }
+
+  bool compute_trajopt_cost_reduce(
+      const std::vector<float>& cspace_cost,
+      const std::vector<float>& world_coll_cost,
+      const std::vector<float>& self_coll_cost,
+      const std::vector<float>& pose_pos_cost,
+      const std::vector<float>& pose_rot_cost,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      std::int32_t num_tool_frames,
+      bool use_pose,
+      std::vector<float>& out_total_cost,
+      std::string& err) override {
+    const std::int32_t D = artifact_.num_dof;
+    if (batch_size <= 0 || horizon <= 0 ||
+        cspace_cost.size() != static_cast<std::size_t>(batch_size) * horizon * D) {
+      err = "Vulkan compute_trajopt_cost_reduce: invalid dimensions";
+      return false;
+    }
+    const bool use_world = !world_coll_cost.empty();
+    const bool use_self = !self_coll_cost.empty();
+    if (use_world && world_coll_cost.size() != static_cast<std::size_t>(batch_size) * horizon) {
+      err = "Vulkan compute_trajopt_cost_reduce: world_coll_cost size mismatch";
+      return false;
+    }
+    if (use_self && self_coll_cost.size() != static_cast<std::size_t>(batch_size) * horizon) {
+      err = "Vulkan compute_trajopt_cost_reduce: self_coll_cost size mismatch";
+      return false;
+    }
+    if (use_pose &&
+        (num_tool_frames <= 0 ||
+         pose_pos_cost.size() != static_cast<std::size_t>(batch_size) * horizon * num_tool_frames ||
+         pose_rot_cost.size() != static_cast<std::size_t>(batch_size) * horizon * num_tool_frames)) {
+      err = "Vulkan compute_trajopt_cost_reduce: pose cost size mismatch";
+      return false;
+    }
+    if (!upload_p3_vec(0, cspace_cost, err) ||
+        !ensure_p3_buf(5, static_cast<std::size_t>(batch_size) * sizeof(float), err)) {
+      return false;
+    }
+    if (use_world && !upload_p3_vec(1, world_coll_cost, err)) return false;
+    if (use_self && !upload_p3_vec(2, self_coll_cost, err)) return false;
+    if (use_pose) {
+      if (!upload_p3_vec(3, pose_pos_cost, err) || !upload_p3_vec(4, pose_rot_cost, err)) return false;
+    }
+
+    update_dset(cost_reduce_pipe_.dset, {
+        &p3_buf_[0],
+        use_world ? &p3_buf_[1] : &p3_dummy_,
+        use_self ? &p3_buf_[2] : &p3_dummy_,
+        use_pose ? &p3_buf_[3] : &p3_dummy_,
+        use_pose ? &p3_buf_[4] : &p3_dummy_,
+        &p3_buf_[5],
+    });
+
+    const CostReducePushConstants pc{
+        batch_size, horizon, D, num_tool_frames,
+        use_world ? 1u : 0u, use_self ? 1u : 0u, use_pose ? 1u : 0u};
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cost_reduce_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cost_reduce_pipe_.layout, 0, 1, &cost_reduce_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, cost_reduce_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out_total_cost.resize(static_cast<std::size_t>(batch_size));
+    safe_memcpy(out_total_cost.data(), p3_buf_[5].mapped, static_cast<std::size_t>(batch_size) * sizeof(float));
+    return true;
+  }
+
  private:
+  bool ensure_p3_buf(std::size_t slot, std::size_t bytes, std::string& err) {
+    const std::size_t req = std::max<std::size_t>(bytes, 16u);
+    if (p3_buf_[slot].buffer != VK_NULL_HANDLE && p3_buf_[slot].size >= req) {
+      return true;
+    }
+    destroy_buffer(p3_buf_[slot]);
+    return create_storage_buffer(req, nullptr, p3_buf_[slot], err);
+  }
+
+  template <typename T>
+  bool upload_p3_vec(std::size_t slot, const std::vector<T>& v, std::string& err) {
+    const std::size_t bytes = v.size() * sizeof(T);
+    if (!ensure_p3_buf(slot, bytes, err)) return false;
+    if (bytes > 0) std::memcpy(p3_buf_[slot].mapped, v.data(), bytes);
+    return true;
+  }
+
+  bool upload_dynamics_buffers(std::string& err) {
+    const std::size_t dof2 = static_cast<std::size_t>(std::max(artifact_.num_dof, 1)) * 2u;
+    const std::size_t links = static_cast<std::size_t>(std::max(artifact_.num_links, 1));
+    std::vector<float> z_dof2(dof2, 0.0f);
+    std::vector<float> z_mc(links * 4u, 0.0f);
+    std::vector<float> z_in(links * 8u, 0.0f);
+    std::vector<float> z_g(6u, 0.0f);
+
+    const auto& vb = (artifact_.joint_velocity_bounds.size() == dof2) ? artifact_.joint_velocity_bounds : z_dof2;
+    const auto& ab = (artifact_.joint_acceleration_bounds.size() == dof2) ? artifact_.joint_acceleration_bounds : z_dof2;
+    const auto& jb = (artifact_.joint_jerk_bounds.size() == dof2) ? artifact_.joint_jerk_bounds : z_dof2;
+    const auto& eb = (artifact_.joint_effort_bounds.size() == dof2) ? artifact_.joint_effort_bounds : z_dof2;
+    const auto& mc = (artifact_.link_masses_com.size() == links * 4u) ? artifact_.link_masses_com : z_mc;
+    const auto& in = (artifact_.link_inertias.size() == links * 8u) ? artifact_.link_inertias : z_in;
+    const auto& gr = (artifact_.gravity.size() == 6u) ? artifact_.gravity : z_g;
+
+    destroy_buffer(p3_vel_bounds_);
+    destroy_buffer(p3_acc_bounds_);
+    destroy_buffer(p3_jerk_bounds_);
+    destroy_buffer(p3_effort_bounds_);
+    destroy_buffer(p3_link_masses_com_);
+    destroy_buffer(p3_link_inertias_);
+    destroy_buffer(p3_gravity_);
+    return create_storage_buffer(vb.size() * sizeof(float), vb.data(), p3_vel_bounds_, err) &&
+           create_storage_buffer(ab.size() * sizeof(float), ab.data(), p3_acc_bounds_, err) &&
+           create_storage_buffer(jb.size() * sizeof(float), jb.data(), p3_jerk_bounds_, err) &&
+           create_storage_buffer(eb.size() * sizeof(float), eb.data(), p3_effort_bounds_, err) &&
+           create_storage_buffer(mc.size() * sizeof(float), mc.data(), p3_link_masses_com_, err) &&
+           create_storage_buffer(in.size() * sizeof(float), in.data(), p3_link_inertias_, err) &&
+           create_storage_buffer(gr.size() * sizeof(float), gr.data(), p3_gravity_, err);
+  }
+
+  void destroy_phase3a_buffers() {
+    destroy_buffer(p3_dummy_);
+    destroy_buffer(p3_vel_bounds_);
+    destroy_buffer(p3_acc_bounds_);
+    destroy_buffer(p3_jerk_bounds_);
+    destroy_buffer(p3_effort_bounds_);
+    destroy_buffer(p3_link_masses_com_);
+    destroy_buffer(p3_link_inertias_);
+    destroy_buffer(p3_gravity_);
+    for (auto& b : p3_buf_) destroy_buffer(b);
+  }
+
   bool create_instance(bool enable_validation, std::string& err) {
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -1722,8 +2445,8 @@ class VulkanBackend final : public ComputeBackend {
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &out.set_layout;
-    plci.pushConstantRangeCount = 1;
-    plci.pPushConstantRanges = &pcr;
+    plci.pushConstantRangeCount = (push_constant_size > 0u) ? 1u : 0u;
+    plci.pPushConstantRanges = (push_constant_size > 0u) ? &pcr : nullptr;
     if (vkCreatePipelineLayout(device_, &plci, nullptr, &out.layout) != VK_SUCCESS) {
       vkDestroyShaderModule(device_, shader_mod, nullptr);
       err = "vkCreatePipelineLayout failed";
@@ -1815,6 +2538,13 @@ class VulkanBackend final : public ComputeBackend {
       destroy_pipeline(lbfgs_prep_pipe_);
       destroy_pipeline(ls_pipe_);
       destroy_pipeline(lbfgs_step_pipe_);
+      destroy_pipeline(bspline_fwd_pipe_);
+      destroy_pipeline(bspline_bwd_pipe_);
+      destroy_pipeline(bspline_dt_pipe_);
+      destroy_pipeline(cspace_cost_pipe_);
+      destroy_pipeline(rnea_fwd_pipe_);
+      destroy_pipeline(cost_reduce_pipe_);
+      destroy_phase3a_buffers();
       destroy_ik_workspace();
       destroy_workspace_buffers();
       destroy_buffer(buf_joint_bounds_);
@@ -1881,6 +2611,23 @@ class VulkanBackend final : public ComputeBackend {
   ComputePipelineHandle lbfgs_prep_pipe_{};
   ComputePipelineHandle ls_pipe_{};
   ComputePipelineHandle lbfgs_step_pipe_{};
+  ComputePipelineHandle bspline_fwd_pipe_{};
+  ComputePipelineHandle bspline_bwd_pipe_{};
+  ComputePipelineHandle bspline_dt_pipe_{};
+  ComputePipelineHandle cspace_cost_pipe_{};
+  ComputePipelineHandle rnea_fwd_pipe_{};
+  ComputePipelineHandle cost_reduce_pipe_{};
+
+  // Phase 3-A reusable SSBOs
+  VkBufferHandle p3_dummy_{};
+  VkBufferHandle p3_vel_bounds_{};
+  VkBufferHandle p3_acc_bounds_{};
+  VkBufferHandle p3_jerk_bounds_{};
+  VkBufferHandle p3_effort_bounds_{};
+  VkBufferHandle p3_link_masses_com_{};
+  VkBufferHandle p3_link_inertias_{};
+  VkBufferHandle p3_gravity_{};
+  VkBufferHandle p3_buf_[22]{};
 
   // Static robot artifact SSBOs
   VkBufferHandle buf_fixed_transforms_{};

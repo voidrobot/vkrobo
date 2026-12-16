@@ -54,6 +54,15 @@ struct RobotArtifact {
   std::vector<float> joint_position_bounds;            // [2 * num_dof] (lower, upper)
   std::vector<float> joint_velocity_bounds;            // [2 * num_dof] (lower, upper)
   std::vector<float> default_joint_position;           // [num_dof]
+
+  // Optional Phase 3-A TrajOpt & RNEA dynamics tensors (backward compatible with v1 artifacts)
+  std::vector<float> joint_acceleration_bounds;        // [2 * num_dof] (lower, upper)
+  std::vector<float> joint_jerk_bounds;                // [2 * num_dof] (lower, upper)
+  std::vector<float> joint_effort_bounds;              // [2 * num_dof] (lower, upper)
+  std::vector<float> link_masses_com;                  // [num_links * 4] (cx, cy, cz, mass)
+  std::vector<float> link_inertias;                    // [num_links * 8] (ixx, iyy, izz, ixy, ixz, iyz, pad, pad)
+  std::vector<float> gravity;                          // [6] or [3] (linear accel in [3..5] or [0..2])
+  bool has_dynamics = false;
 };
 
 // Loads a vkrobo_artifact_v1 directory (robot_data_manifest.json + raw .bin tensors)
@@ -61,6 +70,13 @@ struct RobotArtifact {
 bool load_robot_artifact(
     const std::string& artifact_dir,
     RobotArtifact& out,
+    std::string& error_out);
+
+// Loads optional Phase 3-A TrajOpt limits and RNEA inertial tensors from a directory
+// containing raw .bin files (e.g., phase3a_trajopt_franka_v090 or extended artifact).
+bool load_robot_dynamics_extension(
+    const std::string& dynamics_dir,
+    RobotArtifact& artifact,
     std::string& error_out);
 
 }  // namespace vkrobo

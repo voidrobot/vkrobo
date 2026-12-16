@@ -1818,6 +1818,795 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  bool compute_bspline_forward(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineForwardParams& params,
+      BSplineForwardOutput& out,
+      std::string& error_out) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    if (params.degree != 3 || B <= 0 || K <= 0 || H <= 1 || D <= 0) {
+      error_out = "compute_bspline_forward: invalid dimensions or unsupported degree (expected 3)";
+      return false;
+    }
+    const std::size_t expected_u = static_cast<std::size_t>(B) * K * D;
+    if (u_knots.size() != expected_u || start_idx.size() != static_cast<std::size_t>(B) ||
+        goal_idx.size() != static_cast<std::size_t>(B)) {
+      error_out = "compute_bspline_forward: input buffer size mismatch";
+      return false;
+    }
+    const std::size_t out_sz = static_cast<std::size_t>(B) * H * D;
+    out.position.assign(out_sz, 0.0f);
+    out.velocity.assign(out_sz, 0.0f);
+    out.acceleration.assign(out_sz, 0.0f);
+    out.jerk.assign(out_sz, 0.0f);
+    out.out_dt.assign(static_cast<std::size_t>(B), 0.0f);
+
+    const std::int32_t horizon = H - 1;
+    const std::int32_t padded_n_knots = K + 4;
+    const std::int32_t interp_steps = horizon / padded_n_knots;
+    constexpr float c_pos[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    constexpr float c_vel[4] = {-1.0f, 0.0f, 1.0f, 2.0f};
+    constexpr float c_acc[4] = {1.0f / 3.0f, -1.0f / 6.0f, 1.0f / 3.0f, 11.0f / 6.0f};
+    constexpr float c_jerk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    constexpr float inv6 = 1.0f / 6.0f;
+
+    for (std::int32_t b = 0; b < B; ++b) {
+      const std::int32_t b_off = start_idx[b];
+      const std::int32_t g_off = goal_idx[b];
+      if (b_off < 0 || g_off < 0 ||
+          static_cast<std::size_t>(g_off) >= traj_dt.size() ||
+          static_cast<std::size_t>(g_off) >= use_implicit_goal.size() ||
+          static_cast<std::size_t>((b_off + 1) * D) > start_pos.size() ||
+          static_cast<std::size_t>((g_off + 1) * D) > goal_pos.size()) {
+        error_out = "compute_bspline_forward: index out of bounds";
+        return false;
+      }
+      const float interpolated_dt = traj_dt[g_off];
+      const bool use_implicit = (use_implicit_goal[g_off] != 0u);
+      const float knot_dt = std::max(interpolated_dt, 1.0e-6f) * static_cast<float>(interp_steps);
+      const float knot_dt2 = knot_dt * knot_dt;
+      const float knot_dt3 = knot_dt2 * knot_dt;
+      out.out_dt[b] = interpolated_dt;
+
+      for (std::int32_t h = 0; h < H; ++h) {
+        std::int32_t knot_idx = (interp_steps > 0) ? (h / interp_steps) : 0;
+        std::int32_t h_local = h;
+        if (knot_idx >= padded_n_knots) {
+          knot_idx = padded_n_knots - 1;
+          h_local = -1;
+        }
+        float t = (interp_steps > 0)
+            ? (static_cast<float>(h) / static_cast<float>(interp_steps)) - static_cast<float>(h / interp_steps)
+            : 0.0f;
+        if (h_local < 0) t = 1.0f;
+
+        const float t2 = t * t;
+        const float t3 = t2 * t;
+        const float b0 = (-t3 + 3.0f * t2 - 3.0f * t + 1.0f) * inv6;
+        const float b1 = (3.0f * t3 - 6.0f * t2 + 4.0f) * inv6;
+        const float b2 = (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * inv6;
+        const float b3 = t3 * inv6;
+        const float v0 = (-3.0f * t2 + 6.0f * t - 3.0f) * inv6;
+        const float v1 = (9.0f * t2 - 12.0f * t) * inv6;
+        const float v2 = (-9.0f * t2 + 6.0f * t + 3.0f) * inv6;
+        const float v3 = (3.0f * t2) * inv6;
+        const float a0 = 1.0f - t;
+        const float a1 = 3.0f * t - 2.0f;
+        const float a2 = -3.0f * t + 1.0f;
+        const float a3 = t;
+
+        const bool req_start = (knot_idx < 4);
+        const bool req_goal = use_implicit ? (knot_idx > K - 1) : (knot_idx > K);
+        const std::int32_t start_knot_idx = knot_idx - 4;
+
+        for (std::int32_t d = 0; d < D; ++d) {
+          float knots[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+          for (std::int32_t i = 0; i < 4; ++i) {
+            const std::int32_t src = start_knot_idx + i;
+            if (src >= 0 && src < K) {
+              knots[i] = u_knots[(b * K + src) * D + d];
+            }
+          }
+          float cp = 0.0f, cv = 0.0f, ca = 0.0f, cj = 0.0f;
+          if (req_start || req_goal) {
+            const std::int32_t ci = (req_start ? b_off : g_off) * D + d;
+            if (req_start) {
+              cp = start_pos[ci];
+              cv = start_vel.empty() ? 0.0f : start_vel[ci];
+              ca = start_acc.empty() ? 0.0f : start_acc[ci];
+              cj = start_jerk.empty() ? 0.0f : start_jerk[ci];
+            } else {
+              cp = goal_pos[ci];
+              cv = goal_vel.empty() ? 0.0f : goal_vel[ci];
+              ca = goal_acc.empty() ? 0.0f : goal_acc[ci];
+              cj = goal_jerk.empty() ? 0.0f : goal_jerk[ci];
+            }
+          }
+          float pos_offset = 0.0f;
+          if (req_start || (req_goal && use_implicit)) {
+            pos_offset = cp;
+            cp = 0.0f;
+            for (int i = 0; i < 4; ++i) knots[i] -= pos_offset;
+          }
+          if (req_start || req_goal) {
+            float fk[4];
+            for (int i = 0; i < 4; ++i) {
+              fk[i] = c_pos[i] * cp + c_vel[i] * cv * knot_dt + c_acc[i] * ca * knot_dt2 + c_jerk[i] * cj * knot_dt3;
+            }
+            if (req_start) {
+              const int loop_sz = 4 - knot_idx;
+              for (int i = 0; i < loop_sz; ++i) knots[i] = fk[knot_idx + i];
+            } else if (use_implicit) {
+              const int loop_sz = knot_idx - K + 1;
+              const int start_tgt = 4 - loop_sz;
+              for (int i = 0; i < loop_sz; ++i) knots[start_tgt + i] = fk[i];
+            } else {
+              const int loop_sz = knot_idx - K;
+              const float src_val = knots[4 - loop_sz - 1];
+              for (int i = 0; i < loop_sz; ++i) knots[4 - i - 1] = src_val;
+            }
+          }
+          const std::size_t out_i = (static_cast<std::size_t>(b) * H + h) * D + d;
+          out.position[out_i] = pos_offset + (knots[0] * b0 + knots[1] * b1 + knots[2] * b2 + knots[3] * b3);
+          out.velocity[out_i] = (knots[0] * v0 + knots[1] * v1 + knots[2] * v2 + knots[3] * v3) / knot_dt;
+          out.acceleration[out_i] = (knots[0] * a0 + knots[1] * a1 + knots[2] * a2 + knots[3] * a3) / knot_dt2;
+          out.jerk[out_i] = (-knots[0] + 3.0f * knots[1] - 3.0f * knots[2] + knots[3]) / knot_dt3;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_bspline_backward(
+      const std::vector<float>& grad_pos,
+      const std::vector<float>& grad_vel,
+      const std::vector<float>& grad_acc,
+      const std::vector<float>& grad_jerk,
+      const std::vector<float>& coll_joint_grad,
+      const std::vector<float>& effort_grad_pos,
+      const std::vector<float>& effort_grad_vel,
+      const std::vector<float>& effort_grad_acc,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::int32_t>& dt_idx,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const BSplineBackwardParams& params,
+      BSplineBackwardOutput& out,
+      std::string& error_out) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    if (params.degree != 3 || B <= 0 || K <= 0 || H <= 1 || D <= 0) {
+      error_out = "compute_bspline_backward: invalid dimensions";
+      return false;
+    }
+    const std::size_t state_sz = static_cast<std::size_t>(B) * H * D;
+    if (grad_pos.size() != state_sz || grad_vel.size() != state_sz ||
+        grad_acc.size() != state_sz || grad_jerk.size() != state_sz ||
+        dt_idx.size() != static_cast<std::size_t>(B)) {
+      error_out = "compute_bspline_backward: input buffer size mismatch";
+      return false;
+    }
+    const bool use_coll = !coll_joint_grad.empty();
+    if (use_coll && coll_joint_grad.size() != state_sz) {
+      error_out = "compute_bspline_backward: coll_joint_grad size mismatch";
+      return false;
+    }
+    if (params.use_effort &&
+        (effort_grad_pos.size() != state_sz || effort_grad_vel.size() != state_sz ||
+         effort_grad_acc.size() != state_sz)) {
+      error_out = "compute_bspline_backward: effort grad size mismatch";
+      return false;
+    }
+
+    out.grad_knots.assign(static_cast<std::size_t>(B) * K * D, 0.0f);
+    const std::int32_t horizon = H - 1;
+    const std::int32_t padded_n_knots = K + 4;
+    const std::int32_t interp_steps = horizon / padded_n_knots;
+    const std::int32_t extended_horizon = padded_n_knots * interp_steps;
+    constexpr float inv6 = 1.0f / 6.0f;
+
+    for (std::int32_t b = 0; b < B; ++b) {
+      const std::int32_t dt_off = dt_idx[b];
+      if (dt_off < 0 || static_cast<std::size_t>(dt_off) >= traj_dt.size() ||
+          static_cast<std::size_t>(dt_off) >= use_implicit_goal.size()) {
+        error_out = "compute_bspline_backward: dt_idx out of bounds";
+        return false;
+      }
+      const bool use_goal = (use_implicit_goal[dt_off] != 0u);
+      const float knot_dt = std::max(traj_dt[dt_off], 1.0e-6f) * static_cast<float>(interp_steps);
+      const float knot_dt2 = knot_dt * knot_dt;
+      const float knot_dt3 = knot_dt2 * knot_dt;
+
+      for (std::int32_t k = 0; k < K; ++k) {
+        const bool implicit_boundary = use_goal && (k >= K - 1);
+        const bool replicate_last = (!use_goal) && (k == K - 1);
+        for (std::int32_t d = 0; d < D; ++d) {
+          const std::size_t addr_offset = static_cast<std::size_t>(b) * H * D + d;
+          float total = 0.0f;
+          for (std::int32_t interp_idx = 0; interp_idx < interp_steps; ++interp_idx) {
+            float gp[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float gv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float ga[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float gj[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const std::int32_t h_offset = (k + 1) * interp_steps + interp_idx;
+            for (int i = 0; i < 4; ++i) {
+              const std::int32_t oh = h_offset + i * interp_steps;
+              if (oh < extended_horizon && !implicit_boundary) {
+                const std::size_t addr = addr_offset + static_cast<std::size_t>(oh) * D;
+                float pv = grad_pos[addr];
+                float vv = grad_vel[addr];
+                float av = grad_acc[addr];
+                float jv = grad_jerk[addr];
+                if (use_coll) pv += coll_joint_grad[addr];
+                if (params.use_effort) {
+                  pv += effort_grad_pos[addr];
+                  vv += effort_grad_vel[addr];
+                  av += effort_grad_acc[addr];
+                }
+                gp[i] = pv;
+                gv[i] = vv;
+                ga[i] = av;
+                gj[i] = jv;
+              }
+            }
+            if (replicate_last) {
+              for (int i = 1; i < 4; ++i) {
+                for (int x = 0; x < i; ++x) {
+                  gp[x] += gp[i];
+                  gv[x] += gv[i];
+                  ga[x] += ga[i];
+                  gj[x] += gj[i];
+                }
+              }
+              if (interp_idx == 0) {
+                const std::size_t taddr = addr_offset + static_cast<std::size_t>(horizon) * D;
+                float tp = grad_pos[taddr];
+                if (use_coll) tp += coll_joint_grad[taddr];
+                if (params.use_effort) tp += effort_grad_pos[taddr];
+                for (int x = 0; x < 4; ++x) gp[x] += tp;
+              }
+            }
+            const std::int32_t h_ref = (k + 3) * interp_steps + interp_idx;
+            const float t = (interp_steps > 0)
+                ? (static_cast<float>(h_ref) / static_cast<float>(interp_steps)) - static_cast<float>(h_ref / interp_steps)
+                : 0.0f;
+            const float t2 = t * t;
+            const float t3 = t2 * t;
+            const float b_arr[4] = {
+                (-t3 + 3.0f * t2 - 3.0f * t + 1.0f) * inv6,
+                (3.0f * t3 - 6.0f * t2 + 4.0f) * inv6,
+                (-3.0f * t3 + 3.0f * t2 + 3.0f * t + 1.0f) * inv6,
+                t3 * inv6};
+            const float v_arr[4] = {
+                (-3.0f * t2 + 6.0f * t - 3.0f) * inv6,
+                (9.0f * t2 - 12.0f * t) * inv6,
+                (-9.0f * t2 + 6.0f * t + 3.0f) * inv6,
+                (3.0f * t2) * inv6};
+            const float a_arr[4] = {1.0f - t, 3.0f * t - 2.0f, -3.0f * t + 1.0f, t};
+            const float j_arr[4] = {-1.0f, 3.0f, -3.0f, 1.0f};
+            float sp = 0.0f, sv = 0.0f, sa = 0.0f, sj = 0.0f;
+            for (int i = 0; i < 4; ++i) {
+              const int bi = 3 - i;
+              sp += gp[i] * b_arr[bi];
+              sv += gv[i] * v_arr[bi];
+              sa += ga[i] * a_arr[bi];
+              sj += gj[i] * j_arr[bi];
+            }
+            total += sp + (sv / knot_dt) + (sa / knot_dt2) + (sj / knot_dt3);
+          }
+          out.grad_knots[(static_cast<std::size_t>(b) * K + k) * D + d] = total;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_bspline_time_scaled_dt(
+      const std::vector<float>& u_knots,
+      const std::vector<float>& start_pos,
+      const std::vector<float>& start_vel,
+      const std::vector<float>& start_acc,
+      const std::vector<float>& start_jerk,
+      const std::vector<float>& goal_pos,
+      const std::vector<float>& goal_vel,
+      const std::vector<float>& goal_acc,
+      const std::vector<float>& goal_jerk,
+      const std::vector<std::int32_t>& start_idx,
+      const std::vector<std::int32_t>& goal_idx,
+      const std::vector<float>& traj_dt,
+      const std::vector<std::uint32_t>& use_implicit_goal,
+      const std::vector<float>& max_velocity,
+      const std::vector<float>& max_acceleration,
+      const std::vector<float>& max_jerk,
+      const BSplineTimeScaledDtParams& params,
+      std::vector<float>& out_dt_per_step,
+      std::string& error_out) override {
+    const std::int32_t D = artifact_.num_dof;
+    if (max_velocity.size() != static_cast<std::size_t>(D) ||
+        max_acceleration.size() != static_cast<std::size_t>(D) ||
+        max_jerk.size() != static_cast<std::size_t>(D)) {
+      error_out = "compute_bspline_time_scaled_dt: max derivative limit size mismatch";
+      return false;
+    }
+    BSplineForwardParams fwd_p;
+    fwd_p.batch_size = params.batch_size;
+    fwd_p.num_knots = params.num_knots;
+    fwd_p.degree = params.degree;
+    fwd_p.interpolation_steps = params.interpolation_steps;
+    fwd_p.padded_horizon = params.padded_horizon;
+    BSplineForwardOutput fwd;
+    if (!compute_bspline_forward(
+            u_knots, start_pos, start_vel, start_acc, start_jerk,
+            goal_pos, goal_vel, goal_acc, goal_jerk,
+            start_idx, goal_idx, traj_dt, use_implicit_goal, fwd_p, fwd, error_out)) {
+      return false;
+    }
+    const std::int32_t B = params.batch_size;
+    const std::int32_t H = params.padded_horizon;
+    out_dt_per_step.assign(static_cast<std::size_t>(B) * H, 0.0f);
+    for (std::int32_t b = 0; b < B; ++b) {
+      const float dt_b = traj_dt[goal_idx[b]];
+      for (std::int32_t h = 0; h < H; ++h) {
+        float scale = 0.0f;
+        for (std::int32_t d = 0; d < D; ++d) {
+          const std::size_t idx = (static_cast<std::size_t>(b) * H + h) * D + d;
+          const float vs = std::fabs(fwd.velocity[idx]) / max_velocity[d];
+          const float as = std::sqrt(std::fabs(fwd.acceleration[idx]) / max_acceleration[d]);
+          const float jr = std::fabs(fwd.jerk[idx]) / max_jerk[d];
+          const float js = (jr > 0.0f) ? std::cbrt(jr) : 0.0f;
+          scale = std::max(scale, std::max(vs, std::max(as, js)));
+        }
+        float req = dt_b * scale * (1.0f + params.epsilon);
+        if (params.minimum_dt >= 0.0f) req = std::max(req, params.minimum_dt);
+        if (params.maximum_dt >= 0.0f) req = std::min(req, params.maximum_dt);
+        out_dt_per_step[static_cast<std::size_t>(b) * H + h] = req;
+      }
+    }
+    return true;
+  }
+
+  bool compute_cspace_state_cost(
+      const std::vector<float>& pos,
+      const std::vector<float>& vel,
+      const std::vector<float>& acc,
+      const std::vector<float>& jerk,
+      const std::vector<float>& effort,
+      const std::vector<float>& state_dt,
+      const std::vector<float>& target_joint_pos,
+      const std::vector<std::int32_t>& target_idx,
+      const CspaceStateCostParams& params,
+      CspaceStateCostOutput& out,
+      std::string& error_out) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t H = params.horizon;
+    const std::int32_t D = artifact_.num_dof;
+    const std::size_t total = static_cast<std::size_t>(B) * H * D;
+    if (B <= 0 || H <= 0 || D <= 0 || pos.size() != total || vel.size() != total ||
+        acc.size() != total || jerk.size() != total ||
+        state_dt.size() != static_cast<std::size_t>(B)) {
+      error_out = "compute_cspace_state_cost: input size mismatch";
+      return false;
+    }
+    if (artifact_.joint_position_bounds.size() != static_cast<std::size_t>(2 * D) ||
+        artifact_.joint_velocity_bounds.size() != static_cast<std::size_t>(2 * D) ||
+        artifact_.joint_acceleration_bounds.size() != static_cast<std::size_t>(2 * D) ||
+        artifact_.joint_jerk_bounds.size() != static_cast<std::size_t>(2 * D)) {
+      error_out = "compute_cspace_state_cost: artifact missing joint bounds";
+      return false;
+    }
+    if (params.compute_effort &&
+        (effort.size() != total || artifact_.joint_effort_bounds.size() != static_cast<std::size_t>(2 * D))) {
+      error_out = "compute_cspace_state_cost: effort buffer or effort bounds missing";
+      return false;
+    }
+
+    out.cost.assign(total, 0.0f);
+    if (params.write_state_grad) {
+      out.grad_pos.assign(total, 0.0f);
+      out.grad_vel.assign(total, 0.0f);
+      out.grad_acc.assign(total, 0.0f);
+      out.grad_jerk.assign(total, 0.0f);
+    }
+    if (params.write_effort_grad) {
+      out.grad_tau.assign(total, 0.0f);
+    }
+
+    auto shrink = [](float lo, float hi, float act, float& nlo, float& nhi) {
+      const float r = hi - lo;
+      nlo = lo + act * r;
+      nhi = hi - act * r;
+    };
+    auto agg_bound = [](float val, float lo, float hi, float w, float& c, float& g) {
+      if (w <= 0.0f) return;
+      float delta = 0.0f;
+      if (val < lo) delta = val - lo;
+      else if (val > hi) delta = val - hi;
+      if (delta != 0.0f) {
+        c += 0.5f * w * delta * delta;
+        g += w * delta;
+      }
+    };
+
+    for (std::int32_t b = 0; b < B; ++b) {
+      const float dt = state_dt[b];
+      const float dt2 = dt * dt;
+      const float dt3 = dt2 * dt;
+      float wb[5] = {params.bound_weights[0], params.bound_weights[1], params.bound_weights[2],
+                     params.bound_weights[3], params.bound_weights[4]};
+      float wr[5] = {params.reg_weights[0], params.reg_weights[1], params.reg_weights[2],
+                     params.reg_weights[3], params.reg_weights[4]};
+      if (params.retime_weights) {
+        wb[1] *= dt;
+        wb[2] *= dt2;
+        wb[3] *= dt3;
+      }
+      if (params.retime_regularization_weights) {
+        wr[0] *= dt;
+        wr[1] *= dt2;
+        wr[2] *= dt3;
+        wr[4] *= dt;
+      }
+
+      for (std::int32_t h = 0; h < H; ++h) {
+        float base_tw = params.cspace_target_weight;
+        if (base_tw > 0.0f && h < H - 1) {
+          base_tw *= params.cspace_non_terminal_weight_factor;
+        }
+        for (std::int32_t d = 0; d < D; ++d) {
+          const std::size_t idx = (static_cast<std::size_t>(b) * H + h) * D + d;
+          const float cp = pos[idx], cv = vel[idx], ca = acc[idx], cj = jerk[idx];
+          float c = 0.0f, gp = 0.0f, gv = 0.0f, ga = 0.0f, gj = 0.0f, gtau = 0.0f;
+          float lo = 0.0f, hi = 0.0f;
+
+          shrink(artifact_.joint_position_bounds[d], artifact_.joint_position_bounds[D + d], params.activation_distance[0], lo, hi);
+          agg_bound(cp, lo, hi, wb[0], c, gp);
+          shrink(artifact_.joint_velocity_bounds[d], artifact_.joint_velocity_bounds[D + d], params.activation_distance[1], lo, hi);
+          agg_bound(cv, lo, hi, wb[1], c, gv);
+          shrink(artifact_.joint_acceleration_bounds[d], artifact_.joint_acceleration_bounds[D + d], params.activation_distance[2], lo, hi);
+          agg_bound(ca, lo, hi, wb[2], c, ga);
+          shrink(artifact_.joint_jerk_bounds[d], artifact_.joint_jerk_bounds[D + d], params.activation_distance[3], lo, hi);
+          agg_bound(cj, lo, hi, wb[3], c, gj);
+
+          float ceff = 0.0f;
+          if (params.compute_effort) {
+            ceff = effort[idx];
+            if (wb[4] > 0.0f) {
+              shrink(artifact_.joint_effort_bounds[d], artifact_.joint_effort_bounds[D + d], params.activation_distance[4], lo, hi);
+              agg_bound(ceff, lo, hi, wb[4], c, gtau);
+            }
+          }
+          if (base_tw > 0.0f) {
+            const float dw = (d < static_cast<std::int32_t>(params.cspace_target_dof_weight.size()))
+                ? params.cspace_target_dof_weight[d] : 1.0f;
+            const float tw = base_tw * dw;
+            if (tw > 0.0f && !target_joint_pos.empty() && b < static_cast<std::int32_t>(target_idx.size())) {
+              const std::int32_t tidx = target_idx[b] * D + d;
+              const float err = cp - target_joint_pos[tidx];
+              c += tw * err * err;
+              gp += 2.0f * tw * err;
+            }
+          }
+          if (wr[0] > 0.0f) { c += 0.5f * wr[0] * cv * cv; gv += wr[0] * cv; }
+          if (wr[1] > 0.0f) { c += 0.5f * wr[1] * ca * ca; ga += wr[1] * ca; }
+          if (wr[2] > 0.0f) { c += 0.5f * wr[2] * cj * cj; gj += wr[2] * cj; }
+          if (params.compute_effort && wr[3] > 0.0f) { c += 0.5f * wr[3] * ceff * ceff; gtau += wr[3] * ceff; }
+          if (params.compute_effort && wr[4] > 0.0f) {
+            const float e = ceff * cv * dt;
+            c += wr[4] * e * e;
+            gtau += 2.0f * wr[4] * e * cv * dt;
+            gv += 2.0f * wr[4] * e * ceff * dt;
+          }
+
+          out.cost[idx] = c;
+          if (params.write_state_grad) {
+            out.grad_pos[idx] = gp;
+            out.grad_vel[idx] = gv;
+            out.grad_acc[idx] = ga;
+            out.grad_jerk[idx] = gj;
+          }
+          if (params.write_effort_grad) {
+            out.grad_tau[idx] = gtau;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_rnea_forward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& qdd,
+      std::int32_t batch_size,
+      bool save_for_backward,
+      std::vector<float>* forward_cache_out,
+      RneaOutput& out,
+      std::string& error_out) override {
+    if (!artifact_.has_dynamics) {
+      error_out = "compute_rnea_forward: artifact has no dynamics tensors loaded";
+      return false;
+    }
+    const std::int32_t D = artifact_.num_dof;
+    const std::int32_t L = artifact_.num_links;
+    if (batch_size <= 0 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        qd.size() != static_cast<std::size_t>(batch_size) * D ||
+        qdd.size() != static_cast<std::size_t>(batch_size) * D) {
+      error_out = "compute_rnea_forward: input size mismatch";
+      return false;
+    }
+    out.tau.assign(static_cast<std::size_t>(batch_size) * D, 0.0f);
+    if (save_for_backward && forward_cache_out != nullptr) {
+      forward_cache_out->resize(static_cast<std::size_t>(batch_size) * L * 20u);
+    }
+
+    auto cross3 = [](const float a[3], const float b[3], float r[3]) {
+      r[0] = a[1] * b[2] - a[2] * b[1];
+      r[1] = a[2] * b[0] - a[0] * b[2];
+      r[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    auto spatial_Xv = [&](const float R[9], const float p[3], const float v[6], float o[6]) {
+      float wxp[3];
+      cross3(v, p, wxp);
+      const float u[3] = {v[3] + wxp[0], v[4] + wxp[1], v[5] + wxp[2]};
+      o[0] = R[0] * v[0] + R[3] * v[1] + R[6] * v[2];
+      o[1] = R[1] * v[0] + R[4] * v[1] + R[7] * v[2];
+      o[2] = R[2] * v[0] + R[5] * v[1] + R[8] * v[2];
+      o[3] = R[0] * u[0] + R[3] * u[1] + R[6] * u[2];
+      o[4] = R[1] * u[0] + R[4] * u[1] + R[7] * u[2];
+      o[5] = R[2] * u[0] + R[5] * u[1] + R[8] * u[2];
+    };
+    auto spatial_XTf = [&](const float R[9], const float p[3], const float f[6], float o[6]) {
+      const float Rfl[3] = {
+          R[0] * f[3] + R[1] * f[4] + R[2] * f[5],
+          R[3] * f[3] + R[4] * f[4] + R[5] * f[5],
+          R[6] * f[3] + R[7] * f[4] + R[8] * f[5]};
+      const float Rn[3] = {
+          R[0] * f[0] + R[1] * f[1] + R[2] * f[2],
+          R[3] * f[0] + R[4] * f[1] + R[5] * f[2],
+          R[6] * f[0] + R[7] * f[1] + R[8] * f[2]};
+      float pxRfl[3];
+      cross3(p, Rfl, pxRfl);
+      o[0] = Rn[0] + pxRfl[0];
+      o[1] = Rn[1] + pxRfl[1];
+      o[2] = Rn[2] + pxRfl[2];
+      o[3] = Rfl[0];
+      o[4] = Rfl[1];
+      o[5] = Rfl[2];
+    };
+    auto spatial_Ia = [&](std::int32_t k, const float u[6], float res[6]) {
+      const float* mc = &artifact_.link_masses_com[k * 4];
+      const float* in = &artifact_.link_inertias[k * 8];
+      const float c[3] = {mc[0], mc[1], mc[2]};
+      const float m = mc[3];
+      float wxc[3];
+      cross3(u, c, wxc);
+      const float h[3] = {u[3] + wxc[0], u[4] + wxc[1], u[5] + wxc[2]};
+      res[3] = m * h[0];
+      res[4] = m * h[1];
+      res[5] = m * h[2];
+      const float Iw[3] = {
+          in[0] * u[0] + in[3] * u[1] + in[4] * u[2],
+          in[3] * u[0] + in[1] * u[1] + in[5] * u[2],
+          in[4] * u[0] + in[5] * u[1] + in[2] * u[2]};
+      float cxh[3];
+      cross3(c, h, cxh);
+      res[0] = Iw[0] + m * cxh[0];
+      res[1] = Iw[1] + m * cxh[1];
+      res[2] = Iw[2] + m * cxh[2];
+    };
+
+    const float grav[6] = {
+        artifact_.gravity[0], artifact_.gravity[1], artifact_.gravity[2],
+        artifact_.gravity[3], artifact_.gravity[4], artifact_.gravity[5]};
+
+    std::vector<float> sv(static_cast<std::size_t>(L) * 6u, 0.0f);
+    std::vector<float> sf(static_cast<std::size_t>(L) * 6u, 0.0f);
+    std::vector<float> sR(static_cast<std::size_t>(L) * 9u, 0.0f);
+    std::vector<float> sp(static_cast<std::size_t>(L) * 3u, 0.0f);
+
+    for (std::int32_t b = 0; b < batch_size; ++b) {
+      const std::size_t qb = static_cast<std::size_t>(b) * D;
+      for (std::int32_t k = 0; k < L; ++k) {
+        const std::int32_t jt = artifact_.joint_map_type[k];
+        const std::int32_t ji = artifact_.joint_map[k];
+        const std::int32_t parent = artifact_.link_map[k];
+        const bool is_root = (parent < 0) || (parent == k);
+        float q_eff = 0.0f, qd_eff = 0.0f, qdd_eff = 0.0f;
+        if (jt >= 0 && ji >= 0) {
+          const float scale = artifact_.joint_offset_map[k * 2];
+          const float bias = artifact_.joint_offset_map[k * 2 + 1];
+          q_eff = scale * q[qb + ji] + bias;
+          qd_eff = scale * qd[qb + ji];
+          qdd_eff = scale * qdd[qb + ji];
+        }
+        const float* ft = &artifact_.fixed_transforms[k * 12];
+        float* R = &sR[k * 9];
+        float* p = &sp[k * 3];
+        p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
+        if (jt < 0) {
+          R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
+          R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
+          R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
+        } else if (jt >= 3) {
+          const float s = std::sin(q_eff);
+          const float c = std::cos(q_eff);
+          const int axis = jt - 3;
+          if (axis == 0) {
+            R[0] = ft[0]; R[1] = c * ft[1] + s * ft[2]; R[2] = -s * ft[1] + c * ft[2];
+            R[3] = ft[4]; R[4] = c * ft[5] + s * ft[6]; R[5] = -s * ft[5] + c * ft[6];
+            R[6] = ft[8]; R[7] = c * ft[9] + s * ft[10]; R[8] = -s * ft[9] + c * ft[10];
+          } else if (axis == 1) {
+            R[0] = c * ft[0] - s * ft[2]; R[1] = ft[1]; R[2] = s * ft[0] + c * ft[2];
+            R[3] = c * ft[4] - s * ft[6]; R[4] = ft[5]; R[5] = s * ft[4] + c * ft[6];
+            R[6] = c * ft[8] - s * ft[10]; R[7] = ft[9]; R[8] = s * ft[8] + c * ft[10];
+          } else {
+            R[0] = c * ft[0] + s * ft[1]; R[1] = -s * ft[0] + c * ft[1]; R[2] = ft[2];
+            R[3] = c * ft[4] + s * ft[5]; R[4] = -s * ft[4] + c * ft[5]; R[5] = ft[6];
+            R[6] = c * ft[8] + s * ft[9]; R[7] = -s * ft[8] + c * ft[9]; R[8] = ft[10];
+          }
+        } else {
+          R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
+          R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
+          R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
+          p[0] += ft[jt] * q_eff;
+          p[1] += ft[4 + jt] * q_eff;
+          p[2] += ft[8 + jt] * q_eff;
+        }
+
+        float* vk = &sv[k * 6];
+        float* ak = &sf[k * 6];
+        if (is_root) {
+          for (int i = 0; i < 6; ++i) vk[i] = 0.0f;
+          spatial_Xv(R, p, grav, ak);
+        } else {
+          spatial_Xv(R, p, &sv[parent * 6], vk);
+          spatial_Xv(R, p, &sf[parent * 6], ak);
+        }
+        if (jt >= 0 && ji >= 0) {
+          const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
+          vk[s_idx] += qd_eff;
+          ak[s_idx] += qdd_eff;
+          float sj[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+          sj[s_idx] = qd_eff;
+          float c1[3], c2[3], c3[3];
+          cross3(vk, sj, c1);
+          cross3(vk, sj + 3, c2);
+          cross3(vk + 3, sj, c3);
+          ak[0] += c1[0]; ak[1] += c1[1]; ak[2] += c1[2];
+          ak[3] += c2[0] + c3[0]; ak[4] += c2[1] + c3[1]; ak[5] += c2[2] + c3[2];
+        }
+      }
+
+      for (std::int32_t k = 0; k < L; ++k) {
+        if (save_for_backward && forward_cache_out != nullptr) {
+          const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u;
+          for (int i = 0; i < 6; ++i) {
+            (*forward_cache_out)[cb + i] = sv[k * 6 + i];
+            (*forward_cache_out)[cb + 6 + i] = sf[k * 6 + i];
+          }
+        }
+        float Ia[6], Iv[6], wxfn[3], vxfl[3], wxfl[3];
+        spatial_Ia(k, &sf[k * 6], Ia);
+        spatial_Ia(k, &sv[k * 6], Iv);
+        cross3(&sv[k * 6], Iv, wxfn);
+        cross3(&sv[k * 6 + 3], Iv + 3, vxfl);
+        cross3(&sv[k * 6], Iv + 3, wxfl);
+        sf[k * 6 + 0] = Ia[0] + wxfn[0] + vxfl[0];
+        sf[k * 6 + 1] = Ia[1] + wxfn[1] + vxfl[1];
+        sf[k * 6 + 2] = Ia[2] + wxfn[2] + vxfl[2];
+        sf[k * 6 + 3] = Ia[3] + wxfl[0];
+        sf[k * 6 + 4] = Ia[4] + wxfl[1];
+        sf[k * 6 + 5] = Ia[5] + wxfl[2];
+      }
+
+      for (std::int32_t k = L - 1; k >= 0; --k) {
+        if (save_for_backward && forward_cache_out != nullptr) {
+          const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u + 12u;
+          for (int i = 0; i < 6; ++i) (*forward_cache_out)[cb + i] = sf[k * 6 + i];
+        }
+        const std::int32_t jt = artifact_.joint_map_type[k];
+        const std::int32_t ji = artifact_.joint_map[k];
+        if (jt >= 0 && ji >= 0) {
+          const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
+          out.tau[qb + ji] += artifact_.joint_offset_map[k * 2] * sf[k * 6 + s_idx];
+        }
+        const std::int32_t parent = artifact_.link_map[k];
+        if (parent >= 0 && parent != k) {
+          float pf[6];
+          spatial_XTf(&sR[k * 9], &sp[k * 3], &sf[k * 6], pf);
+          for (int i = 0; i < 6; ++i) sf[parent * 6 + i] += pf[i];
+        }
+      }
+    }
+    return true;
+  }
+
+  bool update_dynamics_inertial(
+      const std::vector<float>& link_masses_com,
+      const std::vector<float>& link_inertias,
+      std::string& error_out) override {
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    if (link_masses_com.size() != L * 4u || link_inertias.size() != L * 8u) {
+      error_out = "update_dynamics_inertial: size mismatch";
+      return false;
+    }
+    artifact_.link_masses_com = link_masses_com;
+    artifact_.link_inertias = link_inertias;
+    artifact_.has_dynamics = true;
+    return true;
+  }
+
+  bool compute_trajopt_cost_reduce(
+      const std::vector<float>& cspace_cost,
+      const std::vector<float>& world_coll_cost,
+      const std::vector<float>& self_coll_cost,
+      const std::vector<float>& pose_pos_cost,
+      const std::vector<float>& pose_rot_cost,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      std::int32_t num_tool_frames,
+      bool use_pose,
+      std::vector<float>& out_total_cost,
+      std::string& error_out) override {
+    const std::int32_t D = artifact_.num_dof;
+    if (batch_size <= 0 || horizon <= 0 ||
+        cspace_cost.size() != static_cast<std::size_t>(batch_size) * horizon * D) {
+      error_out = "compute_trajopt_cost_reduce: invalid dimensions";
+      return false;
+    }
+    const bool use_world = !world_coll_cost.empty();
+    const bool use_self = !self_coll_cost.empty();
+    if (use_world && world_coll_cost.size() != static_cast<std::size_t>(batch_size) * horizon) {
+      error_out = "compute_trajopt_cost_reduce: world_coll_cost size mismatch";
+      return false;
+    }
+    if (use_self && self_coll_cost.size() != static_cast<std::size_t>(batch_size) * horizon) {
+      error_out = "compute_trajopt_cost_reduce: self_coll_cost size mismatch";
+      return false;
+    }
+    if (use_pose &&
+        (pose_pos_cost.size() != static_cast<std::size_t>(batch_size) * horizon * num_tool_frames ||
+         pose_rot_cost.size() != static_cast<std::size_t>(batch_size) * horizon * num_tool_frames)) {
+      error_out = "compute_trajopt_cost_reduce: pose cost size mismatch";
+      return false;
+    }
+    out_total_cost.assign(static_cast<std::size_t>(batch_size), 0.0f);
+    for (std::int32_t b = 0; b < batch_size; ++b) {
+      float sum = 0.0f;
+      for (std::int32_t h = 0; h < horizon; ++h) {
+        const std::size_t bh = static_cast<std::size_t>(b) * horizon + h;
+        const std::size_t cb = bh * D;
+        for (std::int32_t d = 0; d < D; ++d) sum += cspace_cost[cb + d];
+        if (use_world) sum += world_coll_cost[bh];
+        if (use_self) sum += self_coll_cost[bh];
+        if (use_pose) {
+          const std::size_t pb = bh * num_tool_frames;
+          for (std::int32_t l = 0; l < num_tool_frames; ++l) {
+            sum += pose_pos_cost[pb + l] + pose_rot_cost[pb + l];
+          }
+        }
+      }
+      out_total_cost[b] = sum;
+    }
+    return true;
+  }
+
  private:
   RobotArtifact artifact_;
 };

@@ -1,0 +1,150 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+// Ported 1:1 from cuRobo v0.9.0 bspline_kernel.cuh (bspline_backward_impl) + trajectory_gradient.cuh.
+// Adreno A623 compliant: per-(b, k, d) thread loops over interpolation_steps (no warp-32 shuffle).
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer GradPosBuf { float grad_pos[]; };
+layout(std430, set = 0, binding = 1) readonly buffer GradVelBuf { float grad_vel[]; };
+layout(std430, set = 0, binding = 2) readonly buffer GradAccBuf { float grad_acc[]; };
+layout(std430, set = 0, binding = 3) readonly buffer GradJerkBuf { float grad_jerk[]; };
+layout(std430, set = 0, binding = 4) readonly buffer CollGradBuf { float coll_joint_grad[]; };
+layout(std430, set = 0, binding = 5) readonly buffer EffGradPosBuf { float effort_grad_pos[]; };
+layout(std430, set = 0, binding = 6) readonly buffer EffGradVelBuf { float effort_grad_vel[]; };
+layout(std430, set = 0, binding = 7) readonly buffer EffGradAccBuf { float effort_grad_acc[]; };
+layout(std430, set = 0, binding = 8) readonly buffer TrajDtBuf { float traj_dt[]; };
+layout(std430, set = 0, binding = 9) readonly buffer DtIdxBuf { int dt_idx[]; };
+layout(std430, set = 0, binding = 10) readonly buffer ImplicitGoalBuf { uint use_implicit_goal[]; };
+layout(std430, set = 0, binding = 11) writeonly buffer OutGradKnotsBuf { float out_grad_knots[]; };
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int horizon;          // padded_horizon - 1
+  int dof;
+  int n_knots;
+  uint use_coll_grad;
+  uint use_effort;
+} pc;
+
+void main() {
+  const int tid = int(gl_GlobalInvocationID.x);
+  const int total = pc.batch_size * pc.n_knots * pc.dof;
+  if (tid >= total) {
+    return;
+  }
+
+  const int d_idx = tid % pc.dof;
+  const int knot_idx = (tid / pc.dof) % pc.n_knots;
+  const int b_idx = tid / (pc.dof * pc.n_knots);
+
+  const int padded_n_knots = pc.n_knots + 4;
+  const int interpolation_steps = (padded_n_knots > 0) ? (pc.horizon / padded_n_knots) : 0;
+  if (interpolation_steps <= 0) {
+    out_grad_knots[b_idx * pc.n_knots * pc.dof + knot_idx * pc.dof + d_idx] = 0.0;
+    return;
+  }
+  const int padded_horizon = pc.horizon + 1;
+  const int extended_horizon = padded_n_knots * interpolation_steps;
+
+  const int dt_off = dt_idx[b_idx];
+  const bool use_goal = (use_implicit_goal[dt_off] != 0u);
+  const float knot_dt = max(traj_dt[dt_off], 1.0e-6) * float(interpolation_steps);
+  const float knot_dt2 = knot_dt * knot_dt;
+  const float knot_dt3 = knot_dt2 * knot_dt;
+
+  const bool implicit_goal_boundary = use_goal && (knot_idx >= pc.n_knots - 1);
+  const bool replicate_at_last_knot = (!use_goal) && (knot_idx == pc.n_knots - 1);
+  const int addr_offset = b_idx * padded_horizon * pc.dof + d_idx;
+
+  float total_grad = 0.0;
+  const float inv6 = 1.0 / 6.0;
+
+  for (int interp_idx = 0; interp_idx < interpolation_steps; ++interp_idx) {
+    float gp[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float gv[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float ga[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float gj[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    const int h_offset = (knot_idx + 1) * interpolation_steps + interp_idx;
+    for (int i = 0; i < 4; ++i) {
+      const int offset_h_idx = h_offset + i * interpolation_steps;
+      if (offset_h_idx < extended_horizon && !implicit_goal_boundary) {
+        const int addr = addr_offset + offset_h_idx * pc.dof;
+        float p_val = grad_pos[addr];
+        float v_val = grad_vel[addr];
+        float a_val = grad_acc[addr];
+        float j_val = grad_jerk[addr];
+        if (pc.use_coll_grad != 0u) {
+          p_val += coll_joint_grad[addr];
+        }
+        if (pc.use_effort != 0u) {
+          p_val += effort_grad_pos[addr];
+          v_val += effort_grad_vel[addr];
+          a_val += effort_grad_acc[addr];
+        }
+        gp[i] = p_val;
+        gv[i] = v_val;
+        ga[i] = a_val;
+        gj[i] = j_val;
+      }
+    }
+
+    if (replicate_at_last_knot) {
+      for (int i = 1; i < 4; ++i) {
+        for (int x = 0; x < i; ++x) {
+          gp[x] += gp[i];
+          gv[x] += gv[i];
+          ga[x] += ga[i];
+          gj[x] += gj[i];
+        }
+      }
+      if (interp_idx == 0) {
+        const int term_addr = addr_offset + pc.horizon * pc.dof;
+        float term_p = grad_pos[term_addr];
+        if (pc.use_coll_grad != 0u) {
+          term_p += coll_joint_grad[term_addr];
+        }
+        if (pc.use_effort != 0u) {
+          term_p += effort_grad_pos[term_addr];
+        }
+        for (int x = 0; x < 4; ++x) {
+          gp[x] += term_p;
+        }
+      }
+    }
+
+    const int h_idx_ref = (knot_idx + 3) * interpolation_steps + interp_idx;
+    const float t = (interpolation_steps > 0)
+        ? (float(h_idx_ref) / float(interpolation_steps)) - float(h_idx_ref / interpolation_steps)
+        : 0.0;
+    const float t2 = t * t;
+    const float t3 = t2 * t;
+
+    const float b[4] = float[4](
+        (-t3 + 3.0 * t2 - 3.0 * t + 1.0) * inv6,
+        (3.0 * t3 - 6.0 * t2 + 4.0) * inv6,
+        (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * inv6,
+        t3 * inv6);
+    const float vb[4] = float[4](
+        (-3.0 * t2 + 6.0 * t - 3.0) * inv6,
+        (9.0 * t2 - 12.0 * t) * inv6,
+        (-9.0 * t2 + 6.0 * t + 3.0) * inv6,
+        (3.0 * t2) * inv6);
+    const float ab[4] = float[4](1.0 - t, 3.0 * t - 2.0, -3.0 * t + 1.0, t);
+    const float jb[4] = float[4](-1.0, 3.0, -3.0, 1.0);
+
+    float sum_p = 0.0, sum_v = 0.0, sum_a = 0.0, sum_j = 0.0;
+    for (int i = 0; i < 4; ++i) {
+      const int bi = 3 - i;
+      sum_p += gp[i] * b[bi];
+      sum_v += gv[i] * vb[bi];
+      sum_a += ga[i] * ab[bi];
+      sum_j += gj[i] * jb[bi];
+    }
+    total_grad += sum_p + (sum_v / knot_dt) + (sum_a / knot_dt2) + (sum_j / knot_dt3);
+  }
+
+  out_grad_knots[b_idx * pc.n_knots * pc.dof + knot_idx * pc.dof + d_idx] = total_grad;
+}
