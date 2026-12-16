@@ -10,8 +10,11 @@ Runs inside the nvcr.io/nvidia/isaac-sim:6.2.0 container:
 from __future__ import annotations
 
 import argparse
+import json
 import math
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 DEFAULT_URDF = Path("/workspace/vkrobo/curobo/content/assets/robot/franka_description/franka_panda.urdf")
@@ -23,6 +26,70 @@ STATIC_OBSTACLES = [
 ]
 DYNAMIC_OBSTACLE_BASE = (0.45, -0.25, 0.55)
 DYNAMIC_OBSTACLE_SIZE = (0.14, 0.14, 0.14)
+
+
+def write_checkerboard_png(path: Path, size: int = 256) -> None:
+    """Write a subtle low-contrast gray 2x2 checkerboard PNG with zero external deps."""
+    half = size // 2
+    c0 = bytes((78, 82, 88))   # muted slate gray
+    c1 = bytes((94, 99, 106))  # slightly lighter slate gray
+    rows = bytearray()
+    for y in range(size):
+        rows.append(0)  # PNG filter type 0 (None)
+        y_half = y < half
+        for x in range(size):
+            rows.extend(c0 if (x < half) == y_half else c1)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+    path.write_bytes(png)
+
+
+def create_checker_ground_plane(stage, texture_path: Path) -> None:
+    """Create a 10m x 10m offline ground plane mesh with subtle checkerboard PBR material."""
+    from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade, Vt
+
+    write_checkerboard_png(texture_path)
+
+    mesh = UsdGeom.Mesh.Define(stage, "/World/GroundPlane")
+    half = 5.0
+    mesh.CreatePointsAttr([(-half, -half, 0.0), (half, -half, 0.0), (half, half, 0.0), (-half, half, 0.0)])
+    mesh.CreateFaceVertexCountsAttr([4])
+    mesh.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    mesh.CreateNormalsAttr([(0.0, 0.0, 1.0)] * 4)
+    mesh.SetNormalsInterpolation(UsdGeom.Tokens.vertex)
+    mesh.CreateExtentAttr([(-half, -half, 0.0), (half, half, 0.0)])
+
+    primvars = UsdGeom.PrimvarsAPI(mesh)
+    st = primvars.CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, UsdGeom.Tokens.vertex)
+    tiles = 10.0  # 10x10 repeats of 2x2 tiles -> 0.5m per square
+    st.Set(Vt.Vec2fArray([(0.0, 0.0), (tiles, 0.0), (tiles, tiles), (0.0, tiles)]))
+
+    UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
+
+    mat = UsdShade.Material.Define(stage, "/World/Looks/CheckerGroundMat")
+    pbr = UsdShade.Shader.Define(stage, "/World/Looks/CheckerGroundMat/PreviewSurface")
+    pbr.CreateIdAttr("UsdPreviewSurface")
+    pbr.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.85)
+    pbr.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.0)
+
+    st_reader = UsdShade.Shader.Define(stage, "/World/Looks/CheckerGroundMat/STReader")
+    st_reader.CreateIdAttr("UsdPrimvarReader_float2")
+    st_reader.CreateInput("varname", Sdf.ValueTypeNames.Token).Set("st")
+
+    tex = UsdShade.Shader.Define(stage, "/World/Looks/CheckerGroundMat/CheckerTex")
+    tex.CreateIdAttr("UsdUVTexture")
+    tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(texture_path))
+    tex.CreateInput("wrapS", Sdf.ValueTypeNames.Token).Set("repeat")
+    tex.CreateInput("wrapT", Sdf.ValueTypeNames.Token).Set("repeat")
+    tex.CreateInput("st", Sdf.ValueTypeNames.Float2).ConnectToSource(st_reader.ConnectableAPI(), "result")
+
+    pbr.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(tex.ConnectableAPI(), "rgb")
+    mat.CreateSurfaceOutput().ConnectToSource(pbr.ConnectableAPI(), "surface")
+    UsdShade.MaterialBindingAPI(mesh).Bind(mat)
 
 
 def parse_args() -> argparse.Namespace:
@@ -39,6 +106,12 @@ def parse_args() -> argparse.Namespace:
         "--disable-ros2",
         action="store_true",
         help="Skip ROS 2 bridge graph creation (useful for offline physics-only smoke tests)",
+    )
+    parser.add_argument(
+        "--replay-golden",
+        type=Path,
+        default=None,
+        help="Path to golden fixture dir (e.g., /workspace/vkrobo/tests/golden/franka_v090) to cycle IK poses",
     )
     return parser.parse_args()
 
@@ -97,11 +170,13 @@ def main() -> int:
         import omni.usd
         from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
         from isaacsim.core.api import World
-        from isaacsim.core.api.objects import FixedCuboid, VisualCuboid
+        from isaacsim.core.api.objects import FixedCuboid, VisualCuboid, VisualSphere
         from isaacsim.core.prims import SingleArticulation
+        from isaacsim.core.utils.types import ArticulationAction
         from isaacsim.core.utils.extensions import enable_extension
         from isaacsim.core.utils.stage import add_reference_to_stage
-        from pxr import UsdPhysics
+        from isaacsim.core.utils.viewports import set_camera_view
+        from pxr import Gf, UsdGeom, UsdLux, UsdPhysics
 
         print("[vkrobo-sim] Enabling extensions...", flush=True)
         if not args.disable_ros2:
@@ -109,16 +184,20 @@ def main() -> int:
         enable_extension("isaacsim.asset.importer.urdf")
         simulation_app.update()
 
-        print("[vkrobo-sim] Creating World and offline ground plane...", flush=True)
+        print("[vkrobo-sim] Creating World, lighting, and offline ground plane...", flush=True)
         world = World(stage_units_in_meters=1.0, physics_dt=1.0 / 60.0, rendering_dt=1.0 / 60.0)
-        world.scene.add(
-            FixedCuboid(
-                prim_path="/World/GroundPlane",
-                name="ground_plane",
-                position=np.array([0.0, 0.0, -0.05], dtype=np.float64),
-                scale=np.array([10.0, 10.0, 0.1], dtype=np.float64),
-            )
-        )
+        stage = omni.usd.get_context().get_stage()
+
+        # Soft studio lighting (avoid blown-out exposure)
+        dome_light = UsdLux.DomeLight.Define(stage, "/World/DomeLight")
+        dome_light.CreateIntensityAttr(220.0)
+        dome_light.CreateColorAttr(Gf.Vec3f(0.92, 0.94, 0.98))
+        sun_light = UsdLux.DistantLight.Define(stage, "/World/SunLight")
+        sun_light.CreateIntensityAttr(420.0)
+        sun_light.CreateColorAttr(Gf.Vec3f(1.0, 0.98, 0.95))
+        UsdGeom.Xformable(sun_light.GetPrim()).AddRotateXYZOp().Set(Gf.Vec3f(-50.0, 30.0, 0.0))
+
+        create_checker_ground_plane(stage, Path("/tmp/vkrobo_checker.png"))
 
         # Import local Franka Panda URDF via Isaac Sim 6.2.0 URDFImporter API (zero Nucleus dependency)
         converted_usd = "/tmp/vkrobo_franka_panda.usd"
@@ -165,13 +244,18 @@ def main() -> int:
         world.scene.add(franka)
 
         # Static obstacles
-        for name, pos, scale in STATIC_OBSTACLES:
+        static_colors = [
+            np.array([0.55, 0.45, 0.35], dtype=np.float32),
+            np.array([0.25, 0.45, 0.75], dtype=np.float32),
+        ]
+        for idx, (name, pos, scale) in enumerate(STATIC_OBSTACLES):
             world.scene.add(
                 FixedCuboid(
                     prim_path=f"/World/Obstacles/{name}",
                     name=name,
                     position=np.array(pos, dtype=np.float64),
                     scale=np.array(scale, dtype=np.float64),
+                    color=static_colors[idx % len(static_colors)],
                 )
             )
 
@@ -182,8 +266,44 @@ def main() -> int:
                 name="dynamic_cube",
                 position=np.array(DYNAMIC_OBSTACLE_BASE, dtype=np.float64),
                 scale=np.array(DYNAMIC_OBSTACLE_SIZE, dtype=np.float64),
+                color=np.array([0.90, 0.35, 0.15], dtype=np.float32),
             )
         )
+
+        if not args.headless:
+            set_camera_view(
+                eye=np.array([1.55, 1.25, 1.15]),
+                target=np.array([0.25, 0.0, 0.45]),
+            )
+
+        # Optional golden IK pose replay & target marker
+        golden_q_list = None
+        golden_goal_pos = None
+        target_marker = None
+        if args.replay_golden is not None:
+            manifest_path = args.replay_golden / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            q_info = manifest["tensors"]["ik_solution_q"]
+            p_info = manifest["tensors"]["ik_goal_position"]
+            golden_q_list = np.fromfile(
+                args.replay_golden / q_info["file"], dtype=np.float32
+            ).reshape(q_info["shape"])[:, 0, :]
+            golden_goal_pos = np.fromfile(
+                args.replay_golden / p_info["file"], dtype=np.float32
+            ).reshape(p_info["shape"])
+            target_marker = world.scene.add(
+                VisualSphere(
+                    prim_path="/World/GoldenTargetMarker",
+                    name="golden_target_marker",
+                    position=golden_goal_pos[0].astype(np.float64),
+                    radius=0.035,
+                    color=np.array([0.1, 0.9, 0.2], dtype=np.float32),
+                )
+            )
+            print(
+                f"[vkrobo-sim] Loaded {len(golden_q_list)} golden IK poses from {args.replay_golden}",
+                flush=True,
+            )
 
         if not args.disable_ros2:
             build_ros2_bridge_graph(robot_prim_path)
@@ -208,12 +328,39 @@ def main() -> int:
         )
 
         step = 0
+        steps_per_pose = 180  # 3.0s per golden pose at 60 Hz
+        interp_steps = 60     # 1.0s smooth transition
+        prev_pose_idx = -1
         while simulation_app.is_running():
             sim_t = step * (1.0 / 60.0)
             dyn_y = DYNAMIC_OBSTACLE_BASE[1] + 0.15 * math.sin(1.5 * sim_t)
             dyn_obstacle.set_world_pose(
                 position=np.array([DYNAMIC_OBSTACLE_BASE[0], dyn_y, DYNAMIC_OBSTACLE_BASE[2]])
             )
+
+            if golden_q_list is not None and len(golden_q_list) > 0:
+                num_poses = len(golden_q_list)
+                pose_idx = (step // steps_per_pose) % num_poses
+                local_step = step % steps_per_pose
+                prev_idx = (pose_idx - 1) % num_poses
+                q_from = golden_q_list[prev_idx][: franka.num_dof]
+                q_to = golden_q_list[pose_idx][: franka.num_dof]
+                if local_step < interp_steps:
+                    alpha = 0.5 * (1.0 - math.cos(math.pi * (local_step / float(interp_steps))))
+                    q_cmd = (1.0 - alpha) * q_from + alpha * q_to
+                else:
+                    q_cmd = q_to
+                franka.apply_action(ArticulationAction(joint_positions=q_cmd))
+                if pose_idx != prev_pose_idx:
+                    prev_pose_idx = pose_idx
+                    if target_marker is not None and golden_goal_pos is not None:
+                        target_marker.set_world_pose(position=golden_goal_pos[pose_idx].astype(np.float64))
+                    print(
+                        f"[vkrobo-sim] Golden IK Pose #{pose_idx + 1}/{num_poses} "
+                        f"goal_xyz={np.round(golden_goal_pos[pose_idx], 4).tolist()}",
+                        flush=True,
+                    )
+
             world.step(render=not args.headless)
             step += 1
 
