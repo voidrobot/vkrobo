@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  FastDDS UDPv4 profile for cross-host ROS 2 communication (Host <-> Target Board LAN).
+  - Disables Shared Memory (SHM) transport to avoid cross-host / Docker transport mismatches.
+  - Uses non_blocking_send, ASYNCHRONOUS publish mode, and PREALLOCATED_WITH_REALLOC memory policy.
+  - Requests 4 MiB UDP socket buffers (aligned with typical Linux net.core.rmem_max / wmem_max).
+  Usage (apply on both host and target):
+    export FASTRTPS_DEFAULT_PROFILES_FILE=/path/to/fastdds_udp.xml
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>udpv4_transport</transport_id>
+            <type>UDPv4</type>
+            <sendBufferSize>4194304</sendBufferSize>
+            <receiveBufferSize>4194304</receiveBufferSize>
+            <maxMessageSize>1450</maxMessageSize>
+            <non_blocking_send>true</non_blocking_send>
+        </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="vkrobo_udp_participant" is_default_profile="true">
+        <rtps>
+            <useBuiltinTransports>false</useBuiltinTransports>
+            <userTransports>
+                <transport_id>udpv4_transport</transport_id>
+            </userTransports>
+            <sendSocketBufferSize>4194304</sendSocketBufferSize>
+            <listenSocketBufferSize>4194304</listenSocketBufferSize>
+        </rtps>
+    </participant>
+
+    <data_writer profile_name="vkrobo_async_writer" is_default_profile="true">
+        <qos>
+            <publishMode>
+                <kind>ASYNCHRONOUS</kind>
+            </publishMode>
+        </qos>
+        <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_writer>
+
+    <data_reader profile_name="vkrobo_reader" is_default_profile="true">
+        <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_reader>
+</profiles>

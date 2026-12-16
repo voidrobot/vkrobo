@@ -1,0 +1,103 @@
+# Host-independent Docker Compose stack for vkrobo development, RViz2,
+# Isaac ROS reference comparison, and Isaac Sim 6.2.0 simulation.
+#
+# Quick commands (run from ws/vkrobo/ or pass -f ws/vkrobo/docker/compose.yaml):
+#   Build dev image          : docker compose -f docker/compose.yaml build dev
+#   Interactive dev shell    : docker compose -f docker/compose.yaml run --rm dev
+#   Build Isaac ROS ref      : docker compose -f docker/compose.yaml --profile isaac-ros build isaac-ros
+#   Launch Isaac Sim 6.2.0   : docker compose -f docker/compose.yaml --profile sim up -d isaac-sim
+
+services:
+  dev:
+    image: vkrobo-dev:jazzy
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: dev
+    network_mode: host
+    ipc: host
+    init: true
+    stdin_open: true
+    tty: true
+    command: ["sleep", "infinity"]
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - QT_X11_NO_MITSHM=1
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/vkrobo/${VKROBO_DDS_PROFILE:-fastdds_udp.xml}
+    volumes:
+      - ..:/workspace/vkrobo:rw
+      - ./config/fastdds_local.xml:/etc/vkrobo/fastdds_local.xml:ro
+      - ./config/fastdds_udp.xml:/etc/vkrobo/fastdds_udp.xml:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${VKROBO_NV_CACHE_DIR:-${HOME}/.cache/vkrobo-nv-compute}:/root/.nv/ComputeCache:rw
+    devices:
+      - /dev/dri:/dev/dri
+    working_dir: /workspace/vkrobo
+
+  isaac-ros:
+    profiles: ["isaac-ros"]
+    image: vkrobo-isaac-ros:jazzy
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: isaac-ros
+    network_mode: host
+    ipc: host
+    init: true
+    stdin_open: true
+    tty: true
+    command: ["sleep", "infinity"]
+    environment:
+      - DISPLAY=${DISPLAY:-:0}
+      - QT_X11_NO_MITSHM=1
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/vkrobo/${VKROBO_DDS_PROFILE:-fastdds_udp.xml}
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+    volumes:
+      - ..:/workspace/vkrobo:rw
+      - ./config/fastdds_local.xml:/etc/vkrobo/fastdds_local.xml:ro
+      - ./config/fastdds_udp.xml:/etc/vkrobo/fastdds_udp.xml:ro
+      - /usr/share/vulkan/icd.d/nvidia_icd.json:/usr/share/vulkan/icd.d/nvidia_icd.json:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${VKROBO_NV_CACHE_DIR:-${HOME}/.cache/vkrobo-nv-compute}:/root/.nv/ComputeCache:rw
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    working_dir: /workspace/vkrobo
+
+  isaac-sim:
+    profiles: ["sim"]
+    image: nvcr.io/nvidia/isaac-sim:6.2.0
+    network_mode: host
+    ipc: host
+    stdin_open: true
+    tty: true
+    environment:
+      - ACCEPT_EULA=Y
+      - PRIVACY_CONSENT=Y
+      - DISPLAY=${DISPLAY:-:0}
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/etc/vkrobo/${VKROBO_DDS_PROFILE:-fastdds_udp.xml}
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=all
+    volumes:
+      - ..:/workspace/vkrobo:rw
+      - ./config/fastdds_local.xml:/etc/vkrobo/fastdds_local.xml:ro
+      - ./config/fastdds_udp.xml:/etc/vkrobo/fastdds_udp.xml:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ${VKROBO_SIM_CACHE_DIR:-${HOME}/.cache/vkrobo-isaac-sim}/cache:/isaac-sim/.cache:rw
+      - ${VKROBO_SIM_CACHE_DIR:-${HOME}/.cache/vkrobo-isaac-sim}/kit:/isaac-sim/kit/cache:rw
+      - ${VKROBO_SIM_CACHE_DIR:-${HOME}/.cache/vkrobo-isaac-sim}/computecache:/isaac-sim/.nv/ComputeCache:rw
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

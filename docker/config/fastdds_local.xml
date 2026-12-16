@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!--
+  FastDDS local profile (high-throughput UDPv4, SHM disabled) for same-host Docker containers.
+  - Disables SHM to avoid UID 1234 (isaac-sim) vs UID 0 (isaac-ros) /dev/shm permission mismatches.
+  - Uses non_blocking_send, ASYNCHRONOUS publish mode, and 4 MiB socket buffers.
+-->
+<profiles xmlns="http://www.eprosima.com/XMLSchemas/fastRTPS_Profiles">
+    <transport_descriptors>
+        <transport_descriptor>
+            <transport_id>udpv4_local_transport</transport_id>
+            <type>UDPv4</type>
+            <sendBufferSize>4194304</sendBufferSize>
+            <receiveBufferSize>4194304</receiveBufferSize>
+            <maxMessageSize>65500</maxMessageSize>
+            <non_blocking_send>true</non_blocking_send>
+        </transport_descriptor>
+    </transport_descriptors>
+
+    <participant profile_name="vkrobo_local_participant" is_default_profile="true">
+        <rtps>
+            <useBuiltinTransports>false</useBuiltinTransports>
+            <userTransports>
+                <transport_id>udpv4_local_transport</transport_id>
+            </userTransports>
+            <sendSocketBufferSize>4194304</sendSocketBufferSize>
+            <listenSocketBufferSize>4194304</listenSocketBufferSize>
+        </rtps>
+    </participant>
+
+    <data_writer profile_name="vkrobo_local_writer" is_default_profile="true">
+        <qos>
+            <publishMode>
+                <kind>ASYNCHRONOUS</kind>
+            </publishMode>
+        </qos>
+        <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_writer>
+
+    <data_reader profile_name="vkrobo_local_reader" is_default_profile="true">
+        <historyMemoryPolicy>PREALLOCATED_WITH_REALLOC</historyMemoryPolicy>
+    </data_reader>
+</profiles>
