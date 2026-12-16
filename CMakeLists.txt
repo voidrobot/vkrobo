@@ -91,12 +91,18 @@ function(vkrobo_add_compute_shader TARGET_NAME SHADER_SRC)
 endfunction()
 
 vkrobo_add_compute_shader(vkrobo_shader_noop vkrobo/shaders/noop.comp)
+vkrobo_add_compute_shader(vkrobo_shader_kinematics vkrobo/shaders/kinematics_forward.comp)
+vkrobo_add_compute_shader(vkrobo_shader_self_collision vkrobo/shaders/self_collision.comp)
+vkrobo_add_compute_shader(vkrobo_shader_scene_collision vkrobo/shaders/scene_collision.comp)
 
 # ---------------------------------------------------------------------------
 # Core library target: libvkrobo
 # ---------------------------------------------------------------------------
 add_library(vkrobo SHARED
+  vkrobo/src/artifact.cpp
+  vkrobo/src/cpu_backend.cpp
   vkrobo/src/version.cpp
+  vkrobo/src/vulkan_backend.cpp
 )
 
 add_library(vkrobo::vkrobo ALIAS vkrobo)
@@ -124,7 +130,12 @@ if(VKROBO_HAS_VULKAN)
 endif()
 
 if(VKROBO_COMPILE_SHADERS)
-  add_dependencies(vkrobo vkrobo_shader_noop)
+  add_dependencies(vkrobo
+    vkrobo_shader_noop
+    vkrobo_shader_kinematics
+    vkrobo_shader_self_collision
+    vkrobo_shader_scene_collision
+  )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -135,4 +146,13 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_executable(vkrobo_smoke_test vkrobo/tests/smoke_test.cpp)
   target_link_libraries(vkrobo_smoke_test PRIVATE vkrobo::vkrobo)
   add_test(NAME vkrobo_smoke_test COMMAND vkrobo_smoke_test)
+
+  add_executable(vkrobo_phase1_golden_test vkrobo/tests/phase1_golden_test.cpp)
+  target_link_libraries(vkrobo_phase1_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase1_golden_test
+    COMMAND vkrobo_phase1_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
 endif()

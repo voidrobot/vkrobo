@@ -4,7 +4,7 @@ This directory holds host-only Isaac Sim 6.2.0 testbench scripts (excluded from 
 
 ## Franka Panda Testbench (`isaac_sim_franka_scene.py`)
 
-Loads the local `curobo/content/assets/robot/franka_description/franka_panda.urdf` (zero Nucleus/network dependency), spawns static (`table`, `pillar_left`) and dynamic (`dynamic_cube`) obstacles, attaches ROS 2 Jazzy Bridge (`/clock`, `/joint_states`, `/joint_command`), and provides a deterministic 2-stage reset.
+Loads the local `assets/robots/franka_description/franka_panda.urdf` (zero Nucleus/network dependency), spawns static (`table`, `pillar_left`) and dynamic (`dynamic_cube`) obstacles, attaches ROS 2 Jazzy Bridge (`/clock`, `/joint_states`, `/joint_command`), and provides a deterministic 2-stage reset.
 
 > **Important**: `nvcr.io/nvidia/isaac-sim:6.2.0` defaults its image entrypoint to `/isaac-sim/runheadless.sh`. Always override `--entrypoint /isaac-sim/python.sh` when invoking Python testbench scripts.
 

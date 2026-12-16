@@ -1,0 +1,349 @@
+#version 450
+
+// Phase 1: Scene Collision (Cuboid OBB, Capsule/Sphere, Cylinder, Voxel ESDF)
+// Adreno A623 constraints: local_size_x = 128, zero float atomics, zero 8-bit storage.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const float SDF_EPS = 1.0e-6;
+
+layout(push_constant) uniform PushConstants {
+    int total_spheres;
+    int num_cuboids;
+    int num_capsules;
+    int num_cylinders;
+    int num_voxel_grids;
+    float weight;
+    float eta;
+} pc;
+
+struct InvPose {
+    vec4 t_qw;     // (tx, ty, tz, qw)
+    vec4 qxyz_pad; // (qx, qy, qz, pad)
+};
+
+struct CuboidObstacle {
+    InvPose inv_pose;
+    vec3 full_extents;
+    uint enabled;
+};
+
+struct CapsuleObstacle {
+    InvPose inv_pose;
+    vec4 base_len;    // (base_x, base_y, base_z, segment_length)
+    vec4 axis_radius; // (axis_x, axis_y, axis_z, radius)
+    uvec4 flags;      // (enabled, 0, 0, 0)
+};
+
+struct CylinderObstacle {
+    InvPose inv_pose;
+    float radius;
+    float height;
+    uint enabled;
+    uint pad;
+};
+
+struct VoxelGridHeader {
+    InvPose inv_pose;
+    int nx;
+    int ny;
+    int nz;
+    float voxel_size;
+    uint data_offset;
+    float max_dist;
+    uint enabled;
+    uint pad;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RobotSpheres { vec4 data[]; } robot_spheres;
+layout(std430, set = 0, binding = 1) readonly buffer Cuboids { CuboidObstacle data[]; } cuboids;
+layout(std430, set = 0, binding = 2) readonly buffer Capsules { CapsuleObstacle data[]; } capsules;
+layout(std430, set = 0, binding = 3) readonly buffer Cylinders { CylinderObstacle data[]; } cylinders;
+layout(std430, set = 0, binding = 4) readonly buffer VoxelGrids { VoxelGridHeader data[]; } voxel_grids;
+layout(std430, set = 0, binding = 5) readonly buffer VoxelData { float data[]; } voxel_data;
+layout(std430, set = 0, binding = 6) writeonly buffer OutDistances { float data[]; } out_dist;
+layout(std430, set = 0, binding = 7) writeonly buffer OutGradients { vec4 data[]; } out_grad;
+
+vec3 rotate_quat_wxyz(float qw, vec3 qxyz, vec3 v) {
+    vec3 t = 2.0 * cross(qxyz, v);
+    return v + qw * t + cross(qxyz, t);
+}
+
+vec3 to_local(InvPose inv, vec3 world_pt) {
+    return rotate_quat_wxyz(inv.t_qw.w, inv.qxyz_pad.xyz, world_pt) + inv.t_qw.xyz;
+}
+
+vec3 grad_to_world(InvPose inv, vec3 g_local) {
+    return rotate_quat_wxyz(inv.t_qw.w, -inv.qxyz_pad.xyz, g_local);
+}
+
+void accumulate_activated(InvPose inv, vec4 sdf_res, float radius, inout float cost_sum, inout vec3 grad_sum) {
+    float pen = -sdf_res.x + (radius + pc.eta);
+    if (pen <= 0.0) {
+        return;
+    }
+    float c;
+    float grad_scale;
+    if (pen > pc.eta) {
+        c = pen - 0.5 * pc.eta;
+        grad_scale = 1.0;
+    } else {
+        c = 0.5 * pen * pen / pc.eta;
+        grad_scale = pen / pc.eta;
+    }
+    vec3 g_local = grad_scale * sdf_res.yzw;
+    cost_sum += c;
+    grad_sum += grad_to_world(inv, g_local);
+}
+
+vec4 cuboid_local_sdf(CuboidObstacle obs, vec3 p) {
+    vec3 h = obs.full_extents * 0.5;
+    vec3 q = abs(p) - h;
+    vec3 c = max(q, vec3(0.0));
+    float outside_dist = length(c);
+    float sdf = outside_dist + min(max(q.x, max(q.y, q.z)), 0.0);
+
+    vec3 g = vec3(0.0);
+    if (outside_dist > SDF_EPS) {
+        float inv_od = -1.0 / outside_dist;
+        g = c * inv_od;
+        if (p.x < 0.0) g.x = -g.x;
+        if (p.y < 0.0) g.y = -g.y;
+        if (p.z < 0.0) g.z = -g.z;
+    } else {
+        float max_q = max(q.x, max(q.y, q.z));
+        if (abs(q.x - max_q) < SDF_EPS) {
+            g.x = (p.x < 0.0) ? 1.0 : -1.0;
+        } else if (abs(q.y - max_q) < SDF_EPS) {
+            g.y = (p.y < 0.0) ? 1.0 : -1.0;
+        } else {
+            g.z = (p.z < 0.0) ? 1.0 : -1.0;
+        }
+    }
+    return vec4(sdf, g);
+}
+
+vec4 capsule_local_sdf(CapsuleObstacle obs, vec3 p) {
+    vec3 pa = p - obs.base_len.xyz;
+    float seg_len = obs.base_len.w;
+    vec3 u = obs.axis_radius.xyz;
+    float t = (seg_len > SDF_EPS) ? clamp(dot(pa, u), 0.0, seg_len) : 0.0;
+    vec3 delta = pa - t * u;
+    float d_len = length(delta);
+    float sdf = d_len - obs.axis_radius.w;
+    if (d_len > SDF_EPS) {
+        return vec4(sdf, -delta / d_len);
+    }
+    if (seg_len <= SDF_EPS) {
+        return vec4(sdf, -1.0, 0.0, 0.0);
+    }
+    vec3 ref_v = (abs(u.x) > abs(u.y)) ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
+    vec3 n = cross(u, ref_v);
+    float n_len = length(n);
+    if (n_len <= SDF_EPS) {
+        return vec4(sdf, -1.0, 0.0, 0.0);
+    }
+    return vec4(sdf, -n / n_len);
+}
+
+vec4 cylinder_local_sdf(CylinderObstacle obs, vec3 p) {
+    float r_dist = length(p.xy);
+    float dr = r_dist - obs.radius;
+    float da = abs(p.z) - 0.5 * obs.height;
+    float or_val = max(dr, 0.0);
+    float oa_val = max(da, 0.0);
+    float outside_dist = length(vec2(or_val, oa_val));
+    float sdf = outside_dist + min(max(dr, da), 0.0);
+
+    vec3 g = vec3(0.0);
+    if (outside_dist > SDF_EPS) {
+        if (or_val > 0.0 && r_dist > SDF_EPS) {
+            float sc = -or_val / (outside_dist * r_dist);
+            g.xy = p.xy * sc;
+        }
+        if (oa_val > 0.0) {
+            g.z = -oa_val / outside_dist;
+            if (p.z < 0.0) g.z = -g.z;
+        }
+    } else {
+        if (dr >= da) {
+            if (r_dist > SDF_EPS) {
+                g.xy = -p.xy / r_dist;
+            } else {
+                g.x = -1.0;
+            }
+        } else {
+            g.z = (p.z < 0.0) ? 1.0 : -1.0;
+        }
+    }
+    return vec4(sdf, g);
+}
+
+float sample_voxel(VoxelGridHeader hdr, int x, int y, int z) {
+    return voxel_data.data[hdr.data_offset + uint((x * hdr.ny + y) * hdr.nz + z)];
+}
+
+vec4 voxel_local_sdf(VoxelGridHeader hdr, vec3 p) {
+    int nx = hdr.nx;
+    int ny = hdr.ny;
+    int nz = hdr.nz;
+    float vs = hdr.voxel_size;
+    if (vs <= 0.0 || nx <= 0 || ny <= 0 || nz <= 0) {
+        return vec4(hdr.max_dist, 0.0, 0.0, 0.0);
+    }
+    if (nx < 2 || ny < 2 || nz < 2) {
+        int ix = int((p.x + 0.5 * float(nx) * vs) / vs);
+        int iy = int((p.y + 0.5 * float(ny) * vs) / vs);
+        int iz = int((p.z + 0.5 * float(nz) * vs) / vs);
+        if (ix < 0 || ix >= nx || iy < 0 || iy >= ny || iz < 0 || iz >= nz) {
+            return vec4(hdr.max_dist, 0.0, 0.0, 0.0);
+        }
+        float s = sample_voxel(hdr, ix, iy, iz);
+        return vec4((s >= hdr.max_dist) ? hdr.max_dist : s, 0.0, 0.0, 0.0);
+    }
+
+    vec3 vf = p / vs + 0.5 * vec3(float(nx), float(ny), float(nz)) - 0.5;
+    ivec3 i0 = ivec3(floor(vf));
+    ivec3 i1 = i0 + ivec3(1);
+    vec3 f = vf - vec3(i0);
+    vec3 f1 = vec3(1.0) - f;
+
+    bool x0_ok = (i0.x >= 0 && i0.x < nx);
+    bool x1_ok = (i1.x >= 0 && i1.x < nx);
+    bool y0_ok = (i0.y >= 0 && i0.y < ny);
+    bool y1_ok = (i1.y >= 0 && i1.y < ny);
+    bool z0_ok = (i0.z >= 0 && i0.z < nz);
+    bool z1_ok = (i1.z >= 0 && i1.z < nz);
+
+    float sdf = hdr.max_dist;
+    vec3 grad = vec3(0.0);
+    float inv_vs = 1.0 / vs;
+
+    if (x0_ok && x1_ok && y0_ok && y1_ok && z0_ok && z1_ok) {
+        float c000 = sample_voxel(hdr, i0.x, i0.y, i0.z);
+        float c001 = sample_voxel(hdr, i0.x, i0.y, i1.z);
+        float c010 = sample_voxel(hdr, i0.x, i1.y, i0.z);
+        float c011 = sample_voxel(hdr, i0.x, i1.y, i1.z);
+        float c100 = sample_voxel(hdr, i1.x, i0.y, i0.z);
+        float c101 = sample_voxel(hdr, i1.x, i0.y, i1.z);
+        float c110 = sample_voxel(hdr, i1.x, i1.y, i0.z);
+        float c111 = sample_voxel(hdr, i1.x, i1.y, i1.z);
+
+        float c00 = c000 * f1.z + c001 * f.z;
+        float c01 = c010 * f1.z + c011 * f.z;
+        float c10 = c100 * f1.z + c101 * f.z;
+        float c11 = c110 * f1.z + c111 * f.z;
+        sdf = (c00 * f1.y + c01 * f.y) * f1.x + (c10 * f1.y + c11 * f.y) * f.x;
+
+        grad.x = ((c100 - c000) * f1.y * f1.z + (c101 - c001) * f1.y * f.z +
+                  (c110 - c010) * f.y * f1.z + (c111 - c011) * f.y * f.z) * inv_vs;
+        grad.y = ((c010 - c000) * f1.x * f1.z + (c011 - c001) * f1.x * f.z +
+                  (c110 - c100) * f.x * f1.z + (c111 - c101) * f.x * f.z) * inv_vs;
+        grad.z = ((c001 - c000) * f1.x * f1.y + (c011 - c010) * f1.x * f.y +
+                  (c101 - c100) * f.x * f1.y + (c111 - c110) * f.x * f.y) * inv_vs;
+    } else {
+        float c[8];
+        bool v[8];
+        v[0] = x0_ok && y0_ok && z0_ok; v[1] = x0_ok && y0_ok && z1_ok;
+        v[2] = x0_ok && y1_ok && z0_ok; v[3] = x0_ok && y1_ok && z1_ok;
+        v[4] = x1_ok && y0_ok && z0_ok; v[5] = x1_ok && y0_ok && z1_ok;
+        v[6] = x1_ok && y1_ok && z0_ok; v[7] = x1_ok && y1_ok && z1_ok;
+
+        float w[8];
+        w[0] = f1.x * f1.y * f1.z; w[1] = f1.x * f1.y * f.z;
+        w[2] = f1.x * f.y  * f1.z; w[3] = f1.x * f.y  * f.z;
+        w[4] = f.x  * f1.y * f1.z; w[5] = f.x  * f1.y * f.z;
+        w[6] = f.x  * f.y  * f1.z; w[7] = f.x  * f.y  * f.z;
+
+        int xs[8] = int[8](i0.x, i0.x, i0.x, i0.x, i1.x, i1.x, i1.x, i1.x);
+        int ys[8] = int[8](i0.y, i0.y, i1.y, i1.y, i0.y, i0.y, i1.y, i1.y);
+        int zs[8] = int[8](i0.z, i1.z, i0.z, i1.z, i0.z, i1.z, i0.z, i1.z);
+
+        float w_sum = 0.0;
+        float val_sum = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            c[i] = 0.0;
+            if (v[i]) {
+                c[i] = sample_voxel(hdr, xs[i], ys[i], zs[i]);
+                val_sum += c[i] * w[i];
+                w_sum += w[i];
+            }
+        }
+        if (w_sum <= 0.0) {
+            return vec4(hdr.max_dist, 0.0, 0.0, 0.0);
+        }
+        sdf = val_sum / w_sum;
+
+        float wyz[4] = float[4](f1.y * f1.z, f1.y * f.z, f.y * f1.z, f.y * f.z);
+        float gx_s = 0.0, gx_w = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            if (v[j] && v[j + 4]) { gx_s += (c[j + 4] - c[j]) * wyz[j]; gx_w += wyz[j]; }
+        }
+        if (gx_w > 0.0) grad.x = (gx_s / gx_w) * inv_vs;
+
+        int ya[4] = int[4](0, 1, 4, 5);
+        int yb[4] = int[4](2, 3, 6, 7);
+        float wxz[4] = float[4](f1.x * f1.z, f1.x * f.z, f.x * f1.z, f.x * f.z);
+        float gy_s = 0.0, gy_w = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            if (v[ya[j]] && v[yb[j]]) { gy_s += (c[yb[j]] - c[ya[j]]) * wxz[j]; gy_w += wxz[j]; }
+        }
+        if (gy_w > 0.0) grad.y = (gy_s / gy_w) * inv_vs;
+
+        float wxy[4] = float[4](f1.x * f1.y, f1.x * f.y, f.x * f1.y, f.x * f.y);
+        float gz_s = 0.0, gz_w = 0.0;
+        for (int j = 0; j < 4; ++j) {
+            if (v[2 * j] && v[2 * j + 1]) { gz_s += (c[2 * j + 1] - c[2 * j]) * wxy[j]; gz_w += wxy[j]; }
+        }
+        if (gz_w > 0.0) grad.z = (gz_s / gz_w) * inv_vs;
+    }
+
+    if (sdf >= hdr.max_dist) {
+        return vec4(hdr.max_dist, 0.0, 0.0, 0.0);
+    }
+    vec3 ng = -grad;
+    float glen = length(ng);
+    if (glen > SDF_EPS) {
+        return vec4(sdf, ng / glen);
+    }
+    return vec4(sdf, 0.0, 0.0, 0.0);
+}
+
+void main() {
+    int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= pc.total_spheres) {
+        return;
+    }
+    vec4 sph = robot_spheres.data[idx];
+    if (sph.w < 0.0) {
+        out_dist.data[idx] = 0.0;
+        out_grad.data[idx] = vec4(0.0);
+        return;
+    }
+
+    float cost_sum = 0.0;
+    vec3 grad_sum = vec3(0.0);
+
+    for (int i = 0; i < pc.num_cuboids; ++i) {
+        CuboidObstacle obs = cuboids.data[i];
+        if (obs.enabled == 0u) continue;
+        accumulate_activated(obs.inv_pose, cuboid_local_sdf(obs, to_local(obs.inv_pose, sph.xyz)), sph.w, cost_sum, grad_sum);
+    }
+    for (int i = 0; i < pc.num_capsules; ++i) {
+        CapsuleObstacle obs = capsules.data[i];
+        if (obs.flags.x == 0u) continue;
+        accumulate_activated(obs.inv_pose, capsule_local_sdf(obs, to_local(obs.inv_pose, sph.xyz)), sph.w, cost_sum, grad_sum);
+    }
+    for (int i = 0; i < pc.num_cylinders; ++i) {
+        CylinderObstacle obs = cylinders.data[i];
+        if (obs.enabled == 0u) continue;
+        accumulate_activated(obs.inv_pose, cylinder_local_sdf(obs, to_local(obs.inv_pose, sph.xyz)), sph.w, cost_sum, grad_sum);
+    }
+    for (int i = 0; i < pc.num_voxel_grids; ++i) {
+        VoxelGridHeader hdr = voxel_grids.data[i];
+        if (hdr.enabled == 0u) continue;
+        accumulate_activated(hdr.inv_pose, voxel_local_sdf(hdr, to_local(hdr.inv_pose, sph.xyz)), sph.w, cost_sum, grad_sum);
+    }
+
+    out_dist.data[idx] = pc.weight * cost_sum;
+    out_grad.data[idx] = vec4(pc.weight * grad_sum, 0.0);
+}

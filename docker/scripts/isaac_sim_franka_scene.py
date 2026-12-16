@@ -17,7 +17,7 @@ import sys
 import zlib
 from pathlib import Path
 
-DEFAULT_URDF = Path("/workspace/vkrobo/curobo/content/assets/robot/franka_description/franka_panda.urdf")
+DEFAULT_URDF = Path("/workspace/vkrobo/assets/robots/franka_description/franka_panda.urdf")
 # Matches curobo/content/configs/robot/franka.yml default_joint_position (9 joints)
 FRANKA_DEFAULT_JOINTS = [0.0, -1.3, 0.0, -2.5, 0.0, 1.5, 0.8, 0.04, 0.04]
 STATIC_OBSTACLES = [

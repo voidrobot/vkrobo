@@ -1,0 +1,245 @@
+#version 450
+
+// Phase 1: Forward Kinematics + Geometric Jacobian (6 x num_dof) + Robot Spheres
+// Adreno A623 constraints: local_size_x = 128, int32/float32 SSBO only, zero float atomics.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    int batch_size;
+    int num_links;
+    int num_dof;
+    int num_tool_frames;
+    int num_spheres;
+} pc;
+
+// Static robot artifact buffers (explicit std430)
+layout(std430, set = 0, binding = 0) readonly buffer FixedTransforms { float data[]; } fixed_transforms;
+layout(std430, set = 0, binding = 1) readonly buffer JointMapType { int data[]; } joint_map_type;
+layout(std430, set = 0, binding = 2) readonly buffer JointMap { int data[]; } joint_map;
+layout(std430, set = 0, binding = 3) readonly buffer LinkMap { int data[]; } link_map;
+layout(std430, set = 0, binding = 4) readonly buffer ToolFrameMap { int data[]; } tool_frame_map;
+layout(std430, set = 0, binding = 5) readonly buffer JointOffsetMap { float data[]; } joint_offset_map;
+layout(std430, set = 0, binding = 6) readonly buffer ToolJointLinksOffsets { int data[]; } tj_offsets;
+layout(std430, set = 0, binding = 7) readonly buffer ToolJointLinksData { int data[]; } tj_data;
+layout(std430, set = 0, binding = 8) readonly buffer LinkSphereMap { int data[]; } link_sphere_map;
+layout(std430, set = 0, binding = 9) readonly buffer LinkSpheres { vec4 data[]; } link_spheres;
+
+// Dynamic batch I/O + scratch cumulative transforms [batch_size * num_links * 12]
+layout(std430, set = 0, binding = 10) readonly buffer QBatch { float data[]; } q_batch;
+layout(std430, set = 0, binding = 11) buffer CumulTransforms { float data[]; } cumul_buf;
+layout(std430, set = 0, binding = 12) writeonly buffer OutToolPos { float data[]; } out_tool_pos;
+layout(std430, set = 0, binding = 13) writeonly buffer OutToolQuat { float data[]; } out_tool_quat;
+layout(std430, set = 0, binding = 14) writeonly buffer OutJacobian { float data[]; } out_jac;
+layout(std430, set = 0, binding = 15) writeonly buffer OutSpheres { vec4 data[]; } out_spheres;
+
+vec4 rot_matrix_to_quat_wxyz(int base_addr) {
+    float t0 = cumul_buf.data[base_addr + 0];
+    float t1 = cumul_buf.data[base_addr + 1];
+    float t2 = cumul_buf.data[base_addr + 2];
+    float t3 = cumul_buf.data[base_addr + 4];
+    float t4 = cumul_buf.data[base_addr + 5];
+    float t5 = cumul_buf.data[base_addr + 6];
+    float t6 = cumul_buf.data[base_addr + 8];
+    float t7 = cumul_buf.data[base_addr + 9];
+    float t8 = cumul_buf.data[base_addr + 10];
+
+    float qx, qy, qz, qw;
+    if (t8 < 0.0) {
+        if (t0 > t4) {
+            float n = 1.0 + t0 - t4 - t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = n * s;
+            qy = (t1 + t3) * s;
+            qz = (t6 + t2) * s;
+            qw = -(t5 - t7) * s;
+        } else {
+            float n = 1.0 - t0 + t4 - t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t1 + t3) * s;
+            qy = n * s;
+            qz = (t5 + t7) * s;
+            qw = -(t6 - t2) * s;
+        }
+    } else {
+        if (t0 < -t4) {
+            float n = 1.0 - t0 - t4 + t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t6 + t2) * s;
+            qy = (t5 + t7) * s;
+            qz = n * s;
+            qw = -(t1 - t3) * s;
+        } else {
+            float n = 1.0 + t0 + t4 + t8;
+            float s = 0.5 * inversesqrt(n);
+            qx = (t5 - t7) * s;
+            qy = (t6 - t2) * s;
+            qz = (t1 - t3) * s;
+            qw = -n * s;
+        }
+    }
+    float inv_len = inversesqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+    if (qw < 0.0) {
+        inv_len = -inv_len;
+    }
+    return vec4(qw * inv_len, qx * inv_len, qy * inv_len, qz * inv_len);
+}
+
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    if (b >= pc.batch_size) {
+        return;
+    }
+
+    int L = pc.num_links;
+    int D = pc.num_dof;
+    int T = pc.num_tool_frames;
+    int S = pc.num_spheres;
+    int cumul_batch_base = b * L * 12;
+    int q_base = b * D;
+
+    // Base link l = 0
+    for (int k = 0; k < 12; ++k) {
+        cumul_buf.data[cumul_batch_base + k] = fixed_transforms.data[k];
+    }
+
+    // Topological forward pass l = 1 .. L - 1
+    float local_m[12];
+    for (int l = 1; l < L; ++l) {
+        int tf_base = l * 12;
+        for (int k = 0; k < 12; ++k) {
+            local_m[k] = fixed_transforms.data[tf_base + k];
+        }
+        int jtype = joint_map_type.data[l];
+        if (jtype != -1) {
+            int jidx = joint_map.data[l];
+            float scale = joint_offset_map.data[l * 2 + 0];
+            float bias = joint_offset_map.data[l * 2 + 1];
+            float q_eff = scale * q_batch.data[q_base + jidx] + bias;
+
+            if (jtype >= 0 && jtype <= 2) {
+                int axis = jtype;
+                local_m[3]  += fixed_transforms.data[tf_base + 0 + axis] * q_eff;
+                local_m[7]  += fixed_transforms.data[tf_base + 4 + axis] * q_eff;
+                local_m[11] += fixed_transforms.data[tf_base + 8 + axis] * q_eff;
+            } else if (jtype >= 3 && jtype <= 5) {
+                float s = sin(q_eff);
+                float c = cos(q_eff);
+                if (jtype == 3) {
+                    for (int r = 0; r < 3; ++r) {
+                        float c1 = fixed_transforms.data[tf_base + r * 4 + 1];
+                        float c2 = fixed_transforms.data[tf_base + r * 4 + 2];
+                        local_m[r * 4 + 1] = c * c1 + s * c2;
+                        local_m[r * 4 + 2] = c * c2 - s * c1;
+                    }
+                } else if (jtype == 4) {
+                    for (int r = 0; r < 3; ++r) {
+                        float c0 = fixed_transforms.data[tf_base + r * 4 + 0];
+                        float c2 = fixed_transforms.data[tf_base + r * 4 + 2];
+                        local_m[r * 4 + 0] = c * c0 - s * c2;
+                        local_m[r * 4 + 2] = c * c2 + s * c0;
+                    }
+                } else {
+                    for (int r = 0; r < 3; ++r) {
+                        float c0 = fixed_transforms.data[tf_base + r * 4 + 0];
+                        float c1 = fixed_transforms.data[tf_base + r * 4 + 1];
+                        local_m[r * 4 + 0] = c * c0 + s * c1;
+                        local_m[r * 4 + 1] = c * c1 - s * c0;
+                    }
+                }
+            }
+        }
+
+        int parent = link_map.data[l];
+        int p_addr = cumul_batch_base + parent * 12;
+        int l_addr = cumul_batch_base + l * 12;
+        for (int r = 0; r < 3; ++r) {
+            float a0 = cumul_buf.data[p_addr + r * 4 + 0];
+            float a1 = cumul_buf.data[p_addr + r * 4 + 1];
+            float a2 = cumul_buf.data[p_addr + r * 4 + 2];
+            float a3 = cumul_buf.data[p_addr + r * 4 + 3];
+            cumul_buf.data[l_addr + r * 4 + 0] = a0 * local_m[0] + a1 * local_m[4] + a2 * local_m[8];
+            cumul_buf.data[l_addr + r * 4 + 1] = a0 * local_m[1] + a1 * local_m[5] + a2 * local_m[9];
+            cumul_buf.data[l_addr + r * 4 + 2] = a0 * local_m[2] + a1 * local_m[6] + a2 * local_m[10];
+            cumul_buf.data[l_addr + r * 4 + 3] = a0 * local_m[3] + a1 * local_m[7] + a2 * local_m[11] + a3;
+        }
+    }
+
+    // Tool poses and Geometric Jacobians
+    for (int t = 0; t < T; ++t) {
+        int link_idx = tool_frame_map.data[t];
+        int tm_addr = cumul_batch_base + link_idx * 12;
+        vec3 ee_pos = vec3(
+            cumul_buf.data[tm_addr + 3],
+            cumul_buf.data[tm_addr + 7],
+            cumul_buf.data[tm_addr + 11]
+        );
+        int pos_base = (b * T + t) * 3;
+        out_tool_pos.data[pos_base + 0] = ee_pos.x;
+        out_tool_pos.data[pos_base + 1] = ee_pos.y;
+        out_tool_pos.data[pos_base + 2] = ee_pos.z;
+
+        vec4 q = rot_matrix_to_quat_wxyz(tm_addr);
+        int quat_base = (b * T + t) * 4;
+        out_tool_quat.data[quat_base + 0] = q.x;
+        out_tool_quat.data[quat_base + 1] = q.y;
+        out_tool_quat.data[quat_base + 2] = q.z;
+        out_tool_quat.data[quat_base + 3] = q.w;
+
+        int jac_base = (b * T + t) * 6 * D;
+        for (int j = 0; j < D; ++j) {
+            int tj_idx = t * D + j;
+            int start = tj_offsets.data[tj_idx];
+            int end = tj_offsets.data[tj_idx + 1];
+            vec3 lin_sum = vec3(0.0);
+            vec3 ang_sum = vec3(0.0);
+            for (int k = start; k < end; ++k) {
+                int jl = tj_data.data[k];
+                int jm_addr = cumul_batch_base + jl * 12;
+                int jtype = joint_map_type.data[jl];
+                float axis_sign = joint_offset_map.data[jl * 2];
+                vec3 jpos = vec3(
+                    cumul_buf.data[jm_addr + 3],
+                    cumul_buf.data[jm_addr + 7],
+                    cumul_buf.data[jm_addr + 11]
+                );
+                if (jtype >= 3 && jtype <= 5) {
+                    int a = jtype - 3;
+                    vec3 s_axis = vec3(
+                        cumul_buf.data[jm_addr + 0 + a],
+                        cumul_buf.data[jm_addr + 4 + a],
+                        cumul_buf.data[jm_addr + 8 + a]
+                    ) * axis_sign;
+                    lin_sum += cross(s_axis, ee_pos - jpos);
+                    ang_sum += s_axis;
+                } else if (jtype >= 0 && jtype <= 2) {
+                    int a = jtype;
+                    vec3 s_axis = vec3(
+                        cumul_buf.data[jm_addr + 0 + a],
+                        cumul_buf.data[jm_addr + 4 + a],
+                        cumul_buf.data[jm_addr + 8 + a]
+                    ) * axis_sign;
+                    lin_sum += s_axis;
+                }
+            }
+            out_jac.data[jac_base + 0 * D + j] = lin_sum.x;
+            out_jac.data[jac_base + 1 * D + j] = lin_sum.y;
+            out_jac.data[jac_base + 2 * D + j] = lin_sum.z;
+            out_jac.data[jac_base + 3 * D + j] = ang_sum.x;
+            out_jac.data[jac_base + 4 * D + j] = ang_sum.y;
+            out_jac.data[jac_base + 5 * D + j] = ang_sum.z;
+        }
+    }
+
+    // Robot spheres
+    for (int s = 0; s < S; ++s) {
+        int link_idx = link_sphere_map.data[s];
+        int lm_addr = cumul_batch_base + link_idx * 12;
+        vec4 ls = link_spheres.data[s];
+        vec3 world_p = vec3(
+            cumul_buf.data[lm_addr + 0] * ls.x + cumul_buf.data[lm_addr + 1] * ls.y + cumul_buf.data[lm_addr + 2] * ls.z + cumul_buf.data[lm_addr + 3],
+            cumul_buf.data[lm_addr + 4] * ls.x + cumul_buf.data[lm_addr + 5] * ls.y + cumul_buf.data[lm_addr + 6] * ls.z + cumul_buf.data[lm_addr + 7],
+            cumul_buf.data[lm_addr + 8] * ls.x + cumul_buf.data[lm_addr + 9] * ls.y + cumul_buf.data[lm_addr + 10] * ls.z + cumul_buf.data[lm_addr + 11]
+        );
+        out_spheres.data[b * S + s] = vec4(world_p, ls.w);
+    }
+}

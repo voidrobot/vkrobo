@@ -1,0 +1,191 @@
+#version 450
+
+// Phase 1: Self-Collision (MAX=0, SUM=1, PER_SPHERE_MAX=2)
+// Adreno A623 constraints:
+//   - local_size_x = 128 (matches subgroupSize = 128)
+//   - Zero float atomics (VK_EXT_shader_atomic_float = NO)
+//   - Zero 64-bit atomics, zero 8-bit storage
+//   - Shared memory: sh_spheres(4096B) + sh_val(512B) + sh_pair(1024B) +
+//                    sh_best_d(1024B) + sh_best_partner(1024B) + sh_g_acc(4096B) = 11,776 B << 32 KiB
+//   - Requires num_spheres <= 256 (validated by VulkanBackend before dispatch)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    int batch_size;
+    int num_spheres;
+    int num_pairs;
+    uint mode;     // 0 = MAX, 1 = SUM, 2 = PER_SPHERE_MAX
+    float weight;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer RobotSpheres { vec4 data[]; } robot_spheres;
+layout(std430, set = 0, binding = 1) readonly buffer SphereOffsets { float data[]; } sphere_offsets;
+layout(std430, set = 0, binding = 2) readonly buffer CollisionPairs { ivec2 data[]; } pairs;
+layout(std430, set = 0, binding = 3) writeonly buffer OutDistances { float data[]; } out_dist;
+layout(std430, set = 0, binding = 4) writeonly buffer OutGradients { vec4 data[]; } out_grad;
+
+shared vec4 sh_spheres[256];
+shared float sh_val[128];
+shared ivec2 sh_pair[128];
+shared float sh_best_d[256];
+shared int sh_best_partner[256];
+shared vec4 sh_g_acc[256];
+
+void main() {
+    int b = int(gl_WorkGroupID.x);
+    if (b >= pc.batch_size) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    int S = pc.num_spheres;
+    int P = pc.num_pairs;
+    int sph_base = b * S;
+
+    // Load padded spheres into shared memory and zero output gradients
+    for (int s = int(tid); s < S; s += 128) {
+        vec4 sp = robot_spheres.data[sph_base + s];
+        sp.w += sphere_offsets.data[s];
+        sh_spheres[s] = sp;
+        if (pc.mode != 2u) {
+            out_grad.data[sph_base + s] = vec4(0.0);
+        }
+    }
+    memoryBarrierBuffer();
+    barrier();
+
+    if (pc.mode == 0u) {
+        // MAX mode: parallel reduction over pairs -> single global max pair
+        float best_d = 0.0;
+        ivec2 best_p = ivec2(-1, -1);
+        for (int p = int(tid); p < P; p += 128) {
+            ivec2 ab = pairs.data[p];
+            vec4 sa = sh_spheres[ab.x];
+            vec4 sb = sh_spheres[ab.y];
+            if (sa.w < 0.0 || sb.w < 0.0) continue;
+            float rsum = sa.w + sb.w;
+            vec3 diff = sa.xyz - sb.xyz;
+            float d_raw = rsum * rsum - dot(diff, diff);
+            if (d_raw > best_d) {
+                best_d = d_raw;
+                best_p = ab;
+            }
+        }
+        sh_val[tid] = best_d;
+        sh_pair[tid] = best_p;
+        barrier();
+
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                if (sh_val[tid + stride] > sh_val[tid]) {
+                    sh_val[tid] = sh_val[tid + stride];
+                    sh_pair[tid] = sh_pair[tid + stride];
+                }
+            }
+            barrier();
+        }
+
+        if (tid == 0u) {
+            float max_d = sh_val[0];
+            ivec2 max_p = sh_pair[0];
+            if (max_d > 0.0 && max_p.x >= 0) {
+                out_dist.data[b] = 0.5 * pc.weight * max_d;
+                vec4 sa = sh_spheres[max_p.x];
+                vec4 sb = sh_spheres[max_p.y];
+                vec3 g = pc.weight * (sb.xyz - sa.xyz);
+                out_grad.data[sph_base + max_p.x] = vec4(g, -pc.weight);
+                out_grad.data[sph_base + max_p.y] = vec4(-g, -pc.weight);
+            } else {
+                out_dist.data[b] = 0.0;
+            }
+        }
+    } else if (pc.mode == 1u) {
+        // SUM mode: deterministic sphere-gather (zero float atomics)
+        float local_dist_half = 0.0;
+        for (int s = int(tid); s < S; s += 128) {
+            vec4 sa = sh_spheres[s];
+            if (sa.w < 0.0) continue;
+            vec3 g_acc = vec3(0.0);
+            bool hit = false;
+            for (int p = 0; p < P; ++p) {
+                ivec2 ab = pairs.data[p];
+                int other = -1;
+                if (ab.x == s) other = ab.y;
+                else if (ab.y == s) other = ab.x;
+                else continue;
+
+                vec4 sb = sh_spheres[other];
+                if (sb.w < 0.0) continue;
+                float rsum = sa.w + sb.w;
+                vec3 diff = sa.xyz - sb.xyz;
+                float d_raw = rsum * rsum - dot(diff, diff);
+                if (d_raw > 0.0) {
+                    local_dist_half += 0.5 * d_raw;
+                    g_acc += pc.weight * (sb.xyz - sa.xyz);
+                    hit = true;
+                }
+            }
+            if (hit) {
+                out_grad.data[sph_base + s] = vec4(g_acc, -pc.weight);
+            }
+        }
+        sh_val[tid] = local_dist_half;
+        barrier();
+
+        for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                sh_val[tid] += sh_val[tid + stride];
+            }
+            barrier();
+        }
+        if (tid == 0u) {
+            out_dist.data[b] = 0.5 * pc.weight * sh_val[0];
+        }
+    } else {
+        // PER_SPHERE_MAX mode (2): uses shared memory (zero private spill, zero 64-bit atomics)
+        for (int s = int(tid); s < S; s += 128) {
+            sh_best_d[s] = 0.0;
+            sh_best_partner[s] = -1;
+            sh_g_acc[s] = vec4(0.0);
+        }
+        barrier();
+
+        if (tid == 0u) {
+            for (int p = 0; p < P; ++p) {
+                ivec2 ab = pairs.data[p];
+                vec4 sa = sh_spheres[ab.x];
+                vec4 sb = sh_spheres[ab.y];
+                if (sa.w < 0.0 || sb.w < 0.0) continue;
+                float rsum = sa.w + sb.w;
+                vec3 diff = sa.xyz - sb.xyz;
+                float d_raw = rsum * rsum - dot(diff, diff);
+                if (d_raw > 0.0) {
+                    if (d_raw > sh_best_d[ab.x] || (d_raw == sh_best_d[ab.x] && ab.y > sh_best_partner[ab.x])) {
+                        sh_best_d[ab.x] = d_raw;
+                        sh_best_partner[ab.x] = ab.y;
+                    }
+                    if (d_raw > sh_best_d[ab.y] || (d_raw == sh_best_d[ab.y] && ab.x > sh_best_partner[ab.y])) {
+                        sh_best_d[ab.y] = d_raw;
+                        sh_best_partner[ab.y] = ab.x;
+                    }
+                }
+            }
+            float sum_d = 0.0;
+            for (int s = 0; s < S; ++s) {
+                int partner = sh_best_partner[s];
+                if (partner < 0) continue;
+                sum_d += sh_best_d[s];
+                vec3 g = pc.weight * (sh_spheres[partner].xyz - sh_spheres[s].xyz);
+                sh_g_acc[s].xyz += g;
+                sh_g_acc[s].w = -pc.weight;
+                sh_g_acc[partner].xyz -= g;
+                sh_g_acc[partner].w = -pc.weight;
+            }
+            out_dist.data[b] = 0.5 * pc.weight * sum_d;
+        }
+        barrier();
+
+        for (int s = int(tid); s < S; s += 128) {
+            out_grad.data[sph_base + s] = sh_g_acc[s];
+        }
+    }
+}
