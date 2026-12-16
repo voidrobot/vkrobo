@@ -50,6 +50,14 @@ struct SceneCollisionOptions {
   std::vector<std::uint32_t> sphere_collision_mask;
 };
 
+struct SweptSceneCollisionOptions {
+  bool sum_distance = true;         // true -> [B * H] state-summed; false -> [B * H * num_spheres]
+  bool accumulate = false;          // true -> add into existing out.distances / out.sphere_gradients
+  bool enable_speed_metric = false; // true -> apply cuRobo wp_sweep_collision_kernel speed/curvature metric
+  std::vector<std::uint32_t> sphere_collision_mask;
+  std::vector<float> speed_dt;      // [B], required when enable_speed_metric == true
+};
+
 struct SceneCollisionOutput {
   std::vector<float> distances;         // [B] if sum_distance else [B * num_spheres]
   std::vector<float> sphere_gradients;  // [B * num_spheres * 4]
@@ -102,6 +110,17 @@ class ComputeBackend {
       float weight,
       float activation_distance,
       const SceneCollisionOptions& options,
+      SceneCollisionOutput& out,
+      std::string& error_out) = 0;
+
+  virtual bool compute_scene_collision_swept(
+      const std::vector<float>& robot_spheres,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      const SceneRuntime& scene,
+      float weight,
+      float activation_distance,
+      const SweptSceneCollisionOptions& options,
       SceneCollisionOutput& out,
       std::string& error_out) = 0;
 

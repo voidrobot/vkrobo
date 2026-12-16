@@ -435,6 +435,10 @@ void TrajectoryOptimizer::set_link_collision_enabled(const std::string& link_nam
 }
 
 bool TrajectoryOptimizer::update_links_inertial(const LinkInertialUpdates& updates, std::string& error_out) {
+  if (shared_model_ != nullptr) {
+    artifact_.link_masses_com = shared_model_->artifact().link_masses_com;
+    artifact_.link_inertias = shared_model_->artifact().link_inertias;
+  }
   for (const auto& u : updates) {
     std::int32_t link_idx = -1;
     for (std::int32_t k = 0; k < artifact_.num_links; ++k) {
@@ -456,6 +460,18 @@ bool TrajectoryOptimizer::update_links_inertial(const LinkInertialUpdates& updat
     if (u.has_inertia) {
       for (int i = 0; i < 6; ++i) artifact_.link_inertias[link_idx * 8 + i] = u.inertia[i];
     }
+  }
+  if (shared_model_ != nullptr) {
+    try {
+      shared_model_->update_links_inertial(updates);
+    } catch (const std::exception& e) {
+      error_out = e.what();
+      return false;
+    }
+    if (timeopt_) {
+      if (!timeopt_->update_links_inertial(updates, error_out)) return false;
+    }
+    return true;
   }
   if (timeopt_) {
     if (!timeopt_->update_links_inertial(updates, error_out)) return false;

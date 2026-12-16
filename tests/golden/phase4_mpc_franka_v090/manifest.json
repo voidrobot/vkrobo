@@ -1,0 +1,259 @@
+{
+  "schema": "vkrobo_phase4_golden_v1",
+  "robot": "franka.yml",
+  "dof": 7,
+  "num_knots": 16,
+  "degree": 3,
+  "interp_steps": 4,
+  "horizon": 81,
+  "batch_size": 4,
+  "swept_batch_size": 2,
+  "num_spheres": 65,
+  "swept_weight": 10000.0,
+  "swept_eta": 0.005,
+  "cuboids": [
+    {
+      "name": "mpc_box_0",
+      "pose": [
+        0.21572649478912354,
+        0.14344561100006104,
+        0.726723849773407,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "dims": [
+        0.12,
+        0.12,
+        0.12
+      ]
+    },
+    {
+      "name": "mpc_box_1",
+      "pose": [
+        0.295726478099823,
+        0.08344560861587524,
+        0.7767238616943359,
+        1.0,
+        0.0,
+        0.0,
+        0.0
+      ],
+      "dims": [
+        0.1,
+        0.14,
+        0.08
+      ]
+    }
+  ],
+  "tensors": {
+    "mpc_cost_weights": {
+      "file": "mpc_cost_weights.bin",
+      "dtype": "float32",
+      "shape": [
+        19
+      ],
+      "bytes": 76,
+      "sha256": "556e07fedab62ab4496a19504661b6a1e364cd55c4515454059f076e6f810647"
+    },
+    "mpc_u_knots": {
+      "file": "mpc_u_knots.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        16,
+        7
+      ],
+      "bytes": 1792,
+      "sha256": "138cccfcb8ea2679e2aa53f01684dac68172f05d78c0cf471b65b2830370a543"
+    },
+    "mpc_q_start": {
+      "file": "mpc_q_start.bin",
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "bytes": 28,
+      "sha256": "2ae55ba6ee6a9db0f3c2d10c9b9f79005eb33ad289111cb0d79491a0cb7ff6a2"
+    },
+    "mpc_v_start": {
+      "file": "mpc_v_start.bin",
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "bytes": 28,
+      "sha256": "7e8ff00a04c42cf86e0ea53266fc07b01c0e1598be79824168d889b99e4ba7c4"
+    },
+    "mpc_a_start": {
+      "file": "mpc_a_start.bin",
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "bytes": 28,
+      "sha256": "1ea023ed1e10d69481cabbe284e4a317f31cac547fa23fe8f59246eeffc8b773"
+    },
+    "mpc_j_start": {
+      "file": "mpc_j_start.bin",
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "bytes": 28,
+      "sha256": "0b298d7db84be7403cd8d24f9f43192c3f7b28693b932dfd8e2537b62bbdca68"
+    },
+    "mpc_q_goal": {
+      "file": "mpc_q_goal.bin",
+      "dtype": "float32",
+      "shape": [
+        7
+      ],
+      "bytes": 28,
+      "sha256": "73da868c1a14fde1c5e8fe2983b6e9977688e3be44c17f02c139a8f62d35c74b"
+    },
+    "mpc_cand_dts": {
+      "file": "mpc_cand_dts.bin",
+      "dtype": "float32",
+      "shape": [
+        4
+      ],
+      "bytes": 16,
+      "sha256": "a3a10aa37aabb11e13a72e3ae3b07bf49e1770cb4b83210330a72f29b4bdea5a"
+    },
+    "mpc_bspline_pos": {
+      "file": "mpc_bspline_pos.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        81,
+        7
+      ],
+      "bytes": 9072,
+      "sha256": "ab5e2eb037a0fb0b738cbbe9c513387cdc5fa2a717bc3cc395f1cd1fd5580e70"
+    },
+    "mpc_bspline_vel": {
+      "file": "mpc_bspline_vel.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        81,
+        7
+      ],
+      "bytes": 9072,
+      "sha256": "81a672ed03bd8bca2ec3e1060946cdbbe749c189f439c3041c990d8b977fa380"
+    },
+    "mpc_bspline_acc": {
+      "file": "mpc_bspline_acc.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        81,
+        7
+      ],
+      "bytes": 9072,
+      "sha256": "7a7fa6feacb8029290dd00c12b2a9e8843f089c0e48663b1f337a81b2fb12bf4"
+    },
+    "mpc_bspline_jerk": {
+      "file": "mpc_bspline_jerk.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        81,
+        7
+      ],
+      "bytes": 9072,
+      "sha256": "0a50085b947d78d154b2e5c0d3a7e35b1a92a55ce0d2289836753c6a4eae08ca"
+    },
+    "mpc_cspace_cost": {
+      "file": "mpc_cspace_cost.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        81,
+        7
+      ],
+      "bytes": 9072,
+      "sha256": "4d0ac8089cc334add91bc95b47450244733bff0db20ae137e56418e5c59d805f"
+    },
+    "mpc_cspace_grad_knots": {
+      "file": "mpc_cspace_grad_knots.bin",
+      "dtype": "float32",
+      "shape": [
+        4,
+        16,
+        7
+      ],
+      "bytes": 1792,
+      "sha256": "93f9ab8257914a8d029e4ab2f38e09944db7372d45e1295dfa3ec3597368fa90"
+    },
+    "swept_nospeed_dist": {
+      "file": "swept_nospeed_dist.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        81,
+        1
+      ],
+      "bytes": 648,
+      "sha256": "22b417f8fd3d98b71985b923fe0e1ddfa9038ba0993c8bd18417737e4d5cc356"
+    },
+    "swept_nospeed_grad": {
+      "file": "swept_nospeed_grad.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        81,
+        65,
+        4
+      ],
+      "bytes": 168480,
+      "sha256": "125d95d556568b3a74f0c335e5cd744c7298c51aefa7084f93ebd0e75e8d78ec"
+    },
+    "swept_speed_dist": {
+      "file": "swept_speed_dist.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        81,
+        1
+      ],
+      "bytes": 648,
+      "sha256": "65d62291a5bc22314aef07ac42bee8be4e2e14339ee3c463f30631dd85fb39e4"
+    },
+    "swept_speed_grad": {
+      "file": "swept_speed_grad.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        81,
+        65,
+        4
+      ],
+      "bytes": 168480,
+      "sha256": "4d7de0b31cb71d91ab16a7fa39d1ecabcbb2a7a69dcab54501a3e668778bd906"
+    },
+    "swept_spheres": {
+      "file": "swept_spheres.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        81,
+        65,
+        4
+      ],
+      "bytes": 168480,
+      "sha256": "c707b98209eaf7bd40d60b8f86cc1a97d4497d2f3faa30543c1d36233406f882"
+    },
+    "swept_speed_dt": {
+      "file": "swept_speed_dt.bin",
+      "dtype": "float32",
+      "shape": [
+        2
+      ],
+      "bytes": 8,
+      "sha256": "73862fa48060f2d27459c88ae3a82fb2f2f3ec894d8859bf91ca020f712ecfbb"
+    }
+  }
+}

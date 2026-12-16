@@ -255,12 +255,17 @@ GraspCollisionScope::GraspCollisionScope(
   active_ = true;
 
   if (policy_.target_points != nullptr) {
-    std::vector<float> spheres = model_.link_spheres();
-    const auto& slots = model_.link_sphere_slots(policy_.attachment_link);
-    for (const std::int32_t slot : slots) {
-      spheres[static_cast<std::size_t>(slot) * 4u + 3u] = kDisabledSphereRadius;
+    try {
+      std::vector<float> spheres = model_.link_spheres();
+      const auto& slots = model_.link_sphere_slots(policy_.attachment_link);
+      for (const std::int32_t slot : slots) {
+        spheres[static_cast<std::size_t>(slot) * 4u + 3u] = kDisabledSphereRadius;
+      }
+      model_.set_link_spheres_raw(spheres);
+    } catch (...) {
+      restore();
+      throw;
     }
-    model_.set_link_spheres_raw(spheres);
   }
 }
 

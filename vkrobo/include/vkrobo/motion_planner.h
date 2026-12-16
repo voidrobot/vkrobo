@@ -229,6 +229,8 @@ class MotionPlanner final {
   std::int32_t native_horizon() const noexcept { return info_.spline_layout.native_horizon; }
   const MotionPlanningConfig& config() const noexcept { return config_; }
   std::shared_ptr<SharedRobotModel> shared_model() const noexcept { return model_; }
+  ComputeBackend& backend() const noexcept { return backend_; }
+  const SceneRuntime* scene() const noexcept { return scene_; }
 
   double last_rrt_time() const noexcept { return last_rrt_time_seconds_; }
   double last_ik_time() const noexcept { return last_ik_time_seconds_; }

@@ -90,6 +90,20 @@ struct SceneCollisionPushConstants {
 };
 static_assert(sizeof(SceneCollisionPushConstants) == 36u);
 
+struct SceneCollisionSweptPushConstants {
+  std::int32_t batch_size;
+  std::int32_t horizon;
+  std::int32_t num_spheres;
+  std::int32_t num_cuboids;
+  std::int32_t num_capsules;
+  std::int32_t num_cylinders;
+  std::int32_t num_voxel_grids;
+  std::uint32_t flags;
+  float weight;
+  float eta;
+};
+static_assert(sizeof(SceneCollisionSweptPushConstants) == 40u);
+
 struct PoseCostPushConstants {
   std::int32_t num_problems;
   std::int32_t num_tool_frames;
@@ -315,6 +329,7 @@ class VulkanBackend final : public ComputeBackend {
     if (!create_pipeline(spirv_dir + "/kinematics_backward.comp.spv", 13u, sizeof(KinematicsBackwardPushConstants), kin_bwd_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/self_collision.comp.spv", 5u, sizeof(SelfCollisionPushConstants), sc_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/scene_collision.comp.spv", 9u, sizeof(SceneCollisionPushConstants), scene_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/scene_collision_swept.comp.spv", 10u, sizeof(SceneCollisionSweptPushConstants), scene_swept_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/pose_cost.comp.spv", 10u, sizeof(PoseCostPushConstants), pose_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/bound_cost.comp.spv", 9u, sizeof(BoundCostPushConstants), bound_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/lbfgs_prepare.comp.spv", 16u, sizeof(LbfgsPreparePushConstants), lbfgs_prep_pipe_, err)) return false;
@@ -530,6 +545,95 @@ class VulkanBackend final : public ComputeBackend {
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
     vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.distances.resize(dist_size);
+    out.sphere_gradients.resize(total * 4u);
+    safe_memcpy(out.distances.data(), ws_scene_dist_.mapped, dist_size * sizeof(float));
+    safe_memcpy(out.sphere_gradients.data(), ws_grad_spheres_.mapped, total * 4u * sizeof(float));
+    return true;
+  }
+
+  bool compute_scene_collision_swept(
+      const std::vector<float>& robot_spheres,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      const SceneRuntime& scene_rt,
+      float weight,
+      float activation_distance,
+      const SweptSceneCollisionOptions& options,
+      SceneCollisionOutput& out,
+      std::string& err) override {
+    const int S = artifact_.num_spheres;
+    if (batch_size <= 0 || horizon <= 0) {
+      err = "Invalid batch_size or horizon for Vulkan compute_scene_collision_swept";
+      return false;
+    }
+    const std::size_t total_states = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(horizon);
+    const std::size_t total = total_states * static_cast<std::size_t>(S);
+    if (total * 4u != robot_spheres.size()) {
+      err = "Invalid robot_spheres size for Vulkan compute_scene_collision_swept";
+      return false;
+    }
+    if (!std::isfinite(activation_distance) || activation_distance < 0.0f) {
+      err = "Invalid activation_distance (must be finite and >= 0)";
+      return false;
+    }
+    if (!options.sphere_collision_mask.empty() &&
+        options.sphere_collision_mask.size() != static_cast<std::size_t>(S)) {
+      err = "sphere_collision_mask size mismatch";
+      return false;
+    }
+    if (options.enable_speed_metric &&
+        (options.speed_dt.empty() || !std::isfinite(options.speed_dt[0]) || options.speed_dt[0] <= 0.0f)) {
+      err = "finite positive speed_dt required when enable_speed_metric is true";
+      return false;
+    }
+    if (total_states > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+      err = "batch_size * horizon exceeds int32 workspace limit";
+      return false;
+    }
+    const std::size_t dist_size = options.sum_distance ? total_states : total;
+    if (options.accumulate && (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u)) {
+      err = "Pre-sized output buffers required when accumulate=true";
+      return false;
+    }
+
+    if (!ensure_batch_workspace(static_cast<std::int32_t>(total_states), err)) return false;
+    if (!sync_scene(scene_rt, err)) return false;
+    upload_sphere_mask(options.sphere_collision_mask);
+
+    safe_memcpy(ws_spheres_.mapped, robot_spheres.data(), robot_spheres.size() * sizeof(float));
+    float dt0 = options.enable_speed_metric ? options.speed_dt[0] : 1.0f;
+    safe_memcpy(ws_swept_speed_dt_.mapped, &dt0, sizeof(float));
+    if (options.accumulate) {
+      safe_memcpy(ws_scene_dist_.mapped, out.distances.data(), dist_size * sizeof(float));
+      safe_memcpy(ws_grad_spheres_.mapped, out.sphere_gradients.data(), total * 4u * sizeof(float));
+    }
+
+    const SceneData& sc = scene_rt.data();
+    const std::uint32_t flags =
+        (options.accumulate ? 1u : 0u) |
+        (options.sum_distance ? 2u : 0u) |
+        (options.enable_speed_metric ? 4u : 0u);
+    const SceneCollisionSweptPushConstants pc{
+        batch_size,
+        horizon,
+        S,
+        static_cast<std::int32_t>(sc.cuboids.size()),
+        static_cast<std::int32_t>(sc.capsules.size()),
+        static_cast<std::int32_t>(sc.cylinders.size()),
+        static_cast<std::int32_t>(sc.voxel_grids.size()),
+        flags,
+        weight,
+        activation_distance,
+    };
+
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.layout, 0, 1, &scene_swept_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, scene_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
     if (!submit_and_wait(err)) return false;
 
     out.distances.resize(dist_size);
@@ -2174,6 +2278,10 @@ class VulkanBackend final : public ComputeBackend {
         &ws_spheres_, &sc_cuboids_, &sc_capsules_, &sc_cylinders_,
         &sc_voxel_grids_, &sc_voxel_data_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_,
     });
+    update_dset(scene_swept_pipe_.dset, {
+        &ws_spheres_, &sc_cuboids_, &sc_capsules_, &sc_cylinders_,
+        &sc_voxel_grids_, &sc_voxel_data_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_, &ws_swept_speed_dt_,
+    });
     if (ik_cap_problems_ > 0) {
       rebind_ik_descriptors();
     }
@@ -2323,7 +2431,8 @@ class VulkanBackend final : public ComputeBackend {
         !create_storage_buffer(B * S * 4u * sizeof(float), nullptr, ws_grad_spheres_, err) ||
         !create_storage_buffer(B * T * 3u * sizeof(float), nullptr, ws_grad_tool_pos_, err) ||
         !create_storage_buffer(B * T * 4u * sizeof(float), nullptr, ws_grad_tool_quat_, err) ||
-        !create_storage_buffer(B * D * sizeof(float), nullptr, ws_grad_q_, err)) {
+        !create_storage_buffer(B * D * sizeof(float), nullptr, ws_grad_q_, err) ||
+        !create_storage_buffer(std::max<std::size_t>(B, 4u) * sizeof(float), nullptr, ws_swept_speed_dt_, err)) {
       destroy_workspace_buffers();
       return false;
     }
@@ -2345,6 +2454,7 @@ class VulkanBackend final : public ComputeBackend {
     destroy_buffer(ws_grad_tool_pos_);
     destroy_buffer(ws_grad_tool_quat_);
     destroy_buffer(ws_grad_q_);
+    destroy_buffer(ws_swept_speed_dt_);
     ws_batch_capacity_ = 0;
   }
 
@@ -2554,6 +2664,7 @@ class VulkanBackend final : public ComputeBackend {
       destroy_pipeline(kin_bwd_pipe_);
       destroy_pipeline(sc_pipe_);
       destroy_pipeline(scene_pipe_);
+      destroy_pipeline(scene_swept_pipe_);
       destroy_pipeline(pose_pipe_);
       destroy_pipeline(bound_pipe_);
       destroy_pipeline(lbfgs_prep_pipe_);
@@ -2627,6 +2738,7 @@ class VulkanBackend final : public ComputeBackend {
   ComputePipelineHandle kin_bwd_pipe_{};
   ComputePipelineHandle sc_pipe_{};
   ComputePipelineHandle scene_pipe_{};
+  ComputePipelineHandle scene_swept_pipe_{};
   ComputePipelineHandle pose_pipe_{};
   ComputePipelineHandle bound_pipe_{};
   ComputePipelineHandle lbfgs_prep_pipe_{};
@@ -2682,6 +2794,7 @@ class VulkanBackend final : public ComputeBackend {
   VkBufferHandle ws_grad_tool_pos_{};
   VkBufferHandle ws_grad_tool_quat_{};
   VkBufferHandle ws_grad_q_{};
+  VkBufferHandle ws_swept_speed_dt_{};
   VkBufferHandle ws_sphere_mask_{};
 
   // Persistent cached scene SSBOs (keyed by unique SceneRuntime::id() + version() to prevent ABA aliasing)

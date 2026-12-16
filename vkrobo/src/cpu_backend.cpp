@@ -993,6 +993,255 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  bool compute_scene_collision_swept(
+      const std::vector<float>& robot_spheres,
+      std::int32_t batch_size,
+      std::int32_t horizon,
+      const SceneRuntime& scene_rt,
+      float weight,
+      float activation_distance,
+      const SweptSceneCollisionOptions& options,
+      SceneCollisionOutput& out,
+      std::string& error_out) override {
+    const SceneData& scene = scene_rt.data();
+    const int S = artifact_.num_spheres;
+    if (batch_size <= 0 || horizon <= 0) {
+      error_out = "Invalid batch_size or horizon for compute_scene_collision_swept";
+      return false;
+    }
+    const std::size_t total_states = static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(horizon);
+    const std::size_t total = total_states * static_cast<std::size_t>(S);
+    if (total * 4u != robot_spheres.size()) {
+      error_out = "Invalid robot_spheres size for compute_scene_collision_swept";
+      return false;
+    }
+    if (!std::isfinite(activation_distance) || activation_distance < 0.0f) {
+      error_out = "Invalid activation_distance (must be finite and >= 0)";
+      return false;
+    }
+    if (!options.sphere_collision_mask.empty() &&
+        options.sphere_collision_mask.size() != static_cast<std::size_t>(S)) {
+      error_out = "sphere_collision_mask size mismatch";
+      return false;
+    }
+    if (options.enable_speed_metric &&
+        (options.speed_dt.empty() || !std::isfinite(options.speed_dt[0]) || options.speed_dt[0] <= 0.0f)) {
+      error_out = "finite positive speed_dt required when enable_speed_metric is true";
+      return false;
+    }
+    for (const auto& hdr : scene.voxel_grids) {
+      if (hdr.enabled == 0u) continue;
+      if (hdr.nx <= 0 || hdr.ny <= 0 || hdr.nz <= 0 || !(hdr.voxel_size > 0.0f)) {
+        error_out = "Invalid VoxelGridHeader dims or voxel_size";
+        return false;
+      }
+      const std::uint64_t count =
+          static_cast<std::uint64_t>(hdr.nx) * static_cast<std::uint64_t>(hdr.ny) * static_cast<std::uint64_t>(hdr.nz);
+      if (static_cast<std::uint64_t>(hdr.data_offset) + count > scene.voxel_esdf_data.size()) {
+        error_out = "VoxelGridHeader data_offset + volume exceeds voxel_esdf_data size";
+        return false;
+      }
+    }
+
+    const std::size_t dist_size = options.sum_distance ? total_states : total;
+    if (!options.accumulate) {
+      out.distances.assign(dist_size, 0.0f);
+      out.sphere_gradients.assign(total * 4u, 0.0f);
+    } else if (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u) {
+      error_out = "Pre-sized output buffers required when accumulate=true";
+      return false;
+    }
+
+    constexpr int kSweepSteps = 3;
+    auto activated_contrib = [&](const Vec4& sdf_res, float r_adj) noexcept -> Vec4 {
+      const float pen = -sdf_res.x + r_adj;
+      if (pen <= 0.0f) return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+      float c = 0.0f;
+      float g_scale = 0.0f;
+      if (pen > activation_distance) {
+        c = pen - 0.5f * activation_distance;
+        g_scale = 1.0f;
+      } else {
+        c = 0.5f * pen * pen / activation_distance;
+        g_scale = pen / activation_distance;
+      }
+      return Vec4{c, g_scale * sdf_res.y, g_scale * sdf_res.z, g_scale * sdf_res.w};
+    };
+
+    auto sweep_jump = [](float pen, float r_adj) noexcept -> float {
+      if (pen > 0.0f) return pen;
+      const float clearance = -pen;
+      if (clearance >= 1000.0f) return r_adj;
+      return std::max(clearance, r_adj);
+    };
+
+    auto to_local_pt = [](const InvPose& inv, const Vec3& wp) noexcept -> Vec3 {
+      const Vec3 rot = rotate_quat_wxyz(inv.qw, inv.qx, inv.qy, inv.qz, wp);
+      return Vec3{rot.x + inv.tx, rot.y + inv.ty, rot.z + inv.tz};
+    };
+
+    auto eval_swept_obs = [&](const InvPose& inv, auto&& sdf_fn,
+                              const Vec3& cur_w, const Vec3& prev_w, const Vec3& next_w,
+                              bool has_prev, bool has_next, float r_adj) noexcept -> Vec4 {
+      const Vec3 l_cur = to_local_pt(inv, cur_w);
+      const Vec4 cur_sdf = sdf_fn(l_cur);
+      const float cur_pen = -cur_sdf.x + r_adj;
+      const Vec4 cur_c = activated_contrib(cur_sdf, r_adj);
+      Vec4 contrib = cur_c;
+
+      auto sweep_seg = [&](const Vec3& l_nbr) noexcept {
+        const Vec3 seg{l_nbr.x - l_cur.x, l_nbr.y - l_cur.y, l_nbr.z - l_cur.z};
+        const float half_dist = 0.5f * std::sqrt(seg.x * seg.x + seg.y * seg.y + seg.z * seg.z);
+        if (half_dist <= 0.0f) return;
+        contrib.x += cur_c.x;
+        contrib.y += cur_c.y;
+        contrib.z += cur_c.z;
+        contrib.w += cur_c.w;
+        float jump = sweep_jump(cur_pen, r_adj);
+        const float inv_s = 0.5f / std::max(half_dist, 0.001f);
+        const Vec3 dir{seg.x * inv_s, seg.y * inv_s, seg.z * inv_s};
+        for (int k = 0; k < kSweepSteps - 1; ++k) {
+          if (jump >= half_dist) break;
+          const Vec3 pt{l_cur.x + jump * dir.x, l_cur.y + jump * dir.y, l_cur.z + jump * dir.z};
+          const Vec4 s_res = sdf_fn(pt);
+          const float pen = -s_res.x + r_adj;
+          const Vec4 ac = activated_contrib(s_res, r_adj);
+          contrib.x += ac.x;
+          contrib.y += ac.y;
+          contrib.z += ac.z;
+          contrib.w += ac.w;
+          jump += sweep_jump(pen, r_adj);
+        }
+      };
+
+      if (has_prev) sweep_seg(to_local_pt(inv, prev_w));
+      if (has_next) sweep_seg(to_local_pt(inv, next_w));
+
+      if (contrib.x > 0.0f) {
+        const Vec3 gw = rotate_quat_wxyz(inv.qw, -inv.qx, -inv.qy, -inv.qz, Vec3{contrib.y, contrib.z, contrib.w});
+        return Vec4{contrib.x, gw.x, gw.y, gw.z};
+      }
+      return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+    };
+
+    const float speed_dt0 = options.enable_speed_metric ? std::max(options.speed_dt[0], 1.0e-6f) : 1.0f;
+
+    for (int b = 0; b < batch_size; ++b) {
+      for (int h = 0; h < horizon; ++h) {
+        const std::size_t state_idx = static_cast<std::size_t>(b) * static_cast<std::size_t>(horizon) + static_cast<std::size_t>(h);
+        const bool has_prev = (h > 0);
+        const bool has_next = (h < horizon - 1);
+        float state_cost_sum = 0.0f;
+
+        for (int s = 0; s < S; ++s) {
+          const std::size_t idx = state_idx * static_cast<std::size_t>(S) + static_cast<std::size_t>(s);
+          const float r = robot_spheres[idx * 4u + 3u];
+          const std::uint32_t s_mask = options.sphere_collision_mask.empty()
+                                           ? 0xFFFFFFFFu
+                                           : options.sphere_collision_mask[static_cast<std::size_t>(s)];
+          Vec4 total{0.0f, 0.0f, 0.0f, 0.0f};
+
+          if (r >= 0.0f && s_mask != 0u) {
+            const float r_adj = r + activation_distance;
+            const Vec3 cur_w{robot_spheres[idx * 4u + 0u], robot_spheres[idx * 4u + 1u], robot_spheres[idx * 4u + 2u]};
+            const Vec3 prev_w = has_prev
+                ? Vec3{robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 0u],
+                       robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 1u],
+                       robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 2u]}
+                : cur_w;
+            const Vec3 next_w = has_next
+                ? Vec3{robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 0u],
+                       robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 1u],
+                       robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 2u]}
+                : cur_w;
+
+            auto add_v4 = [&](const Vec4& v) noexcept {
+              total.x += v.x; total.y += v.y; total.z += v.z; total.w += v.w;
+            };
+            for (const auto& obs : scene.cuboids) {
+              if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+              add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return cuboid_local_sdf(obs, p); },
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+            }
+            for (const auto& obs : scene.capsules) {
+              if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+              add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return capsule_local_sdf(obs, p); },
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+            }
+            for (const auto& obs : scene.cylinders) {
+              if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+              add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return cylinder_local_sdf(obs, p); },
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+            }
+            for (const auto& hdr : scene.voxel_grids) {
+              if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
+              add_v4(eval_swept_obs(hdr.inv_pose, [&](const Vec3& p) { return voxel_local_sdf(hdr, scene.voxel_esdf_data, p); },
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+            }
+          }
+
+          Vec4 weighted{weight * total.x, weight * total.y, weight * total.z, weight * total.w};
+          if (total.x > 0.0f && options.enable_speed_metric && has_prev && has_next) {
+            const Vec3 prev_pt{
+                robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 0u],
+                robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 1u],
+                robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 2u]};
+            const Vec3 cur_pt{robot_spheres[idx * 4u + 0u], robot_spheres[idx * 4u + 1u], robot_spheres[idx * 4u + 2u]};
+            const Vec3 next_pt{
+                robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 0u],
+                robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 1u],
+                robot_spheres[(idx + static_cast<std::size_t>(S)) * 4u + 2u]};
+            const float inv2dt = 0.5f / speed_dt0;
+            const Vec3 vel{(next_pt.x - prev_pt.x) * inv2dt, (next_pt.y - prev_pt.y) * inv2dt, (next_pt.z - prev_pt.z) * inv2dt};
+            const float speed = std::sqrt(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z);
+            if (speed >= 1.0e-3f) {
+              const float inv_dt2 = 1.0f / (speed_dt0 * speed_dt0);
+              const Vec3 acc{
+                  (prev_pt.x + next_pt.x - 2.0f * cur_pt.x) * inv_dt2,
+                  (prev_pt.y + next_pt.y - 2.0f * cur_pt.y) * inv_dt2,
+                  (prev_pt.z + next_pt.z - 2.0f * cur_pt.z) * inv_dt2};
+              const Vec3 nv{vel.x / speed, vel.y / speed, vel.z / speed};
+              const float inv_sp2 = 1.0f / (speed * speed);
+              const Vec3 curv{acc.x * inv_sp2, acc.y * inv_sp2, acc.z * inv_sp2};
+              const Vec3 g{weighted.y, weighted.z, weighted.w};
+              const float vg = nv.x * g.x + nv.y * g.y + nv.z * g.z;
+              const float vc = nv.x * curv.x + nv.y * curv.y + nv.z * curv.z;
+              const Vec3 og{g.x - vg * nv.x, g.y - vg * nv.y, g.z - vg * nv.z};
+              const Vec3 oc{curv.x - vc * nv.x, curv.y - vc * nv.y, curv.z - vc * nv.z};
+              weighted.y = speed * (og.x - weighted.x * oc.x);
+              weighted.z = speed * (og.y - weighted.x * oc.y);
+              weighted.w = speed * (og.z - weighted.x * oc.z);
+              weighted.x = speed * weighted.x;
+            }
+          }
+          if (r < 0.0f) {
+            weighted = Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+          }
+
+          state_cost_sum += weighted.x;
+          if (!options.sum_distance) {
+            out.distances[idx] = options.accumulate ? (out.distances[idx] + weighted.x) : weighted.x;
+          }
+          if (options.accumulate) {
+            out.sphere_gradients[idx * 4u + 0u] += weighted.y;
+            out.sphere_gradients[idx * 4u + 1u] += weighted.z;
+            out.sphere_gradients[idx * 4u + 2u] += weighted.w;
+          } else {
+            out.sphere_gradients[idx * 4u + 0u] = weighted.y;
+            out.sphere_gradients[idx * 4u + 1u] = weighted.z;
+            out.sphere_gradients[idx * 4u + 2u] = weighted.w;
+            out.sphere_gradients[idx * 4u + 3u] = 0.0f;
+          }
+        }
+        if (options.sum_distance) {
+          out.distances[state_idx] =
+              options.accumulate ? (out.distances[state_idx] + state_cost_sum) : state_cost_sum;
+        }
+      }
+    }
+    return true;
+  }
+
   bool compute_rollout_step(
       const std::vector<float>& q_batch,
       std::int32_t batch_size,
