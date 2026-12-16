@@ -113,6 +113,11 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Path to golden fixture dir (e.g., /workspace/vkrobo/tests/golden/franka_v090) to cycle IK poses",
     )
+    parser.add_argument(
+        "--demo-sync",
+        action="store_true",
+        help="Subscribe /demo/mode, /demo/target_pose, /demo/obstacle_pose to synchronize visual markers & obstacles",
+    )
     return parser.parse_args()
 
 
@@ -211,8 +216,8 @@ def main() -> int:
             allow_self_collision=True,
             joint_drive_type="force",
             joint_target_type="position",
-            override_joint_stiffness=400.0,
-            override_joint_damping=40.0,
+            override_joint_stiffness=4000.0,
+            override_joint_damping=200.0,
             run_asset_transformer=False,
         )
 
@@ -248,8 +253,11 @@ def main() -> int:
             np.array([0.55, 0.45, 0.35], dtype=np.float32),
             np.array([0.25, 0.45, 0.75], dtype=np.float32),
         ]
+        pillar_obs = None
         for idx, (name, pos, scale) in enumerate(STATIC_OBSTACLES):
-            world.scene.add(
+            if args.demo_sync and name == "pillar_left":
+                continue
+            obj = world.scene.add(
                 FixedCuboid(
                     prim_path=f"/World/Obstacles/{name}",
                     name=name,
@@ -258,15 +266,41 @@ def main() -> int:
                     color=static_colors[idx % len(static_colors)],
                 )
             )
+            if name == "pillar_left":
+                pillar_obs = obj
 
-        # Dynamic obstacle (deterministic oscillation for A/B reproducibility)
+        # Center barrier wall for Scenario B (Wall-Bypass Pick-and-Place)
+        center_wall = None
+        demo_target_marker = None
+        if args.demo_sync:
+            center_wall = world.scene.add(
+                VisualCuboid(
+                    prim_path="/World/Obstacles/center_wall",
+                    name="center_wall",
+                    position=np.array([0.50, 0.0, 0.56], dtype=np.float64),
+                    scale=np.array([0.36, 0.06, 0.32], dtype=np.float64),
+                    color=np.array([0.18, 0.48, 0.88], dtype=np.float32),
+                )
+            )
+            demo_target_marker = world.scene.add(
+                VisualSphere(
+                    prim_path="/World/DemoTargetMarker",
+                    name="demo_target_marker",
+                    position=np.array([0.48, 0.26, 0.54], dtype=np.float64),
+                    radius=0.042,
+                    color=np.array([0.10, 0.95, 0.25], dtype=np.float32),
+                )
+            )
+
+        # Dynamic obstacle (deterministic oscillation or ROS 2 synced)
+        dyn_scale = (0.16, 0.16, 0.16) if args.demo_sync else DYNAMIC_OBSTACLE_SIZE
         dyn_obstacle = world.scene.add(
             VisualCuboid(
                 prim_path="/World/Obstacles/dynamic_cube",
                 name="dynamic_cube",
-                position=np.array(DYNAMIC_OBSTACLE_BASE, dtype=np.float64),
-                scale=np.array(DYNAMIC_OBSTACLE_SIZE, dtype=np.float64),
-                color=np.array([0.90, 0.35, 0.15], dtype=np.float32),
+                position=np.array([1.5, 1.5, 0.2] if args.demo_sync else DYNAMIC_OBSTACLE_BASE, dtype=np.float64),
+                scale=np.array(dyn_scale, dtype=np.float64),
+                color=np.array([0.95, 0.35, 0.10], dtype=np.float32),
             )
         )
 
@@ -308,6 +342,47 @@ def main() -> int:
         if not args.disable_ros2:
             build_ros2_bridge_graph(robot_prim_path)
 
+        # Optional lightweight rclpy visual sync for interactive demo scenarios
+        sync_node = None
+        sync_state = {
+            "mode": 1,  # 1=wall-bypass, 2=reactive-dynamic
+            "target_pos": [0.48, 0.26, 0.54],
+            "obs_pos": [1.5, 1.5, 0.2],
+        }
+        if args.demo_sync and not args.disable_ros2:
+            import rclpy
+            from geometry_msgs.msg import PoseStamped
+            from std_msgs.msg import Int32
+
+            if not rclpy.ok():
+                rclpy.init()
+            sync_node = rclpy.create_node("vkrobo_sim_visual_sync")
+            sync_node.create_subscription(
+                Int32,
+                "/demo/mode",
+                lambda msg: sync_state.__setitem__("mode", int(msg.data)),
+                10,
+            )
+            sync_node.create_subscription(
+                PoseStamped,
+                "/demo/target_pose",
+                lambda msg: sync_state.__setitem__(
+                    "target_pos",
+                    [float(msg.pose.position.x), float(msg.pose.position.y), float(msg.pose.position.z)],
+                ),
+                10,
+            )
+            sync_node.create_subscription(
+                PoseStamped,
+                "/demo/obstacle_pose",
+                lambda msg: sync_state.__setitem__(
+                    "obs_pos",
+                    [float(msg.pose.position.x), float(msg.pose.position.y), float(msg.pose.position.z)],
+                ),
+                10,
+            )
+            print("[vkrobo-sim] ROS 2 visual sync active (/demo/mode, /demo/target_pose, /demo/obstacle_pose)", flush=True)
+
         def two_stage_reset(settle_steps: int = 5) -> np.ndarray:
             """Stage 1: reset world + teleport robot/obstacles; Stage 2: physics settle."""
             world.reset()
@@ -333,10 +408,21 @@ def main() -> int:
         prev_pose_idx = -1
         while simulation_app.is_running():
             sim_t = step * (1.0 / 60.0)
-            dyn_y = DYNAMIC_OBSTACLE_BASE[1] + 0.15 * math.sin(1.5 * sim_t)
-            dyn_obstacle.set_world_pose(
-                position=np.array([DYNAMIC_OBSTACLE_BASE[0], dyn_y, DYNAMIC_OBSTACLE_BASE[2]])
-            )
+            if args.demo_sync and sync_node is not None:
+                import rclpy
+
+                rclpy.spin_once(sync_node, timeout_sec=0.0)
+                if center_wall is not None:
+                    wall_z = 0.56 if sync_state["mode"] == 1 else -1.0
+                    center_wall.set_world_pose(position=np.array([0.50, 0.0, wall_z], dtype=np.float64))
+                if demo_target_marker is not None:
+                    demo_target_marker.set_world_pose(position=np.array(sync_state["target_pos"], dtype=np.float64))
+                dyn_obstacle.set_world_pose(position=np.array(sync_state["obs_pos"], dtype=np.float64))
+            else:
+                dyn_y = DYNAMIC_OBSTACLE_BASE[1] + 0.15 * math.sin(1.5 * sim_t)
+                dyn_obstacle.set_world_pose(
+                    position=np.array([DYNAMIC_OBSTACLE_BASE[0], dyn_y, DYNAMIC_OBSTACLE_BASE[2]])
+                )
 
             if golden_q_list is not None and len(golden_q_list) > 0:
                 num_poses = len(golden_q_list)
