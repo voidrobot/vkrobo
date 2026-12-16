@@ -3,6 +3,7 @@
 // Ported 1:1 from cuRobo v0.9.0 TrajectoryOptimizerRuntime, trajectory_waypoints_cuda.cu,
 // wp_tool_pose.py, wp_pose_metric.py, and trajopt.py.
 #include "vkrobo/trajectory_optimization.h"
+#include "vkrobo/attachment.h"
 
 #include <algorithm>
 #include <array>
@@ -386,7 +387,30 @@ TrajectoryOptimizer::TrajectoryOptimizer(
   to_spatial_controls_.assign((K + 6u) * D, 0.0f);
 }
 
+TrajectoryOptimizer::TrajectoryOptimizer(
+    std::shared_ptr<SharedRobotModel> shared_model,
+    ComputeBackend& backend,
+    const TrajectoryOptimizationConfig& config,
+    const SceneRuntime* scene)
+    : TrajectoryOptimizer(
+          shared_model != nullptr
+              ? shared_model->artifact()
+              : throw std::invalid_argument("TrajectoryOptimizer: shared_model must not be null"),
+          backend,
+          config,
+          scene) {
+  shared_model_ = std::move(shared_model);
+}
+
+const std::vector<std::uint32_t>& TrajectoryOptimizer::active_sphere_collision_mask() const noexcept {
+  return shared_model_ != nullptr ? shared_model_->sphere_collision_mask() : sphere_collision_mask_;
+}
+
 void TrajectoryOptimizer::set_link_collision_mask(const std::string& link_name, std::uint32_t layers) {
+  if (shared_model_ != nullptr) {
+    shared_model_->set_link_collision_mask(link_name, layers);
+    return;
+  }
   std::int32_t link_idx = -1;
   for (std::int32_t k = 0; k < artifact_.num_links; ++k) {
     if (artifact_.link_names[k] == link_name) {
@@ -403,6 +427,10 @@ void TrajectoryOptimizer::set_link_collision_mask(const std::string& link_name, 
 }
 
 void TrajectoryOptimizer::set_link_collision_enabled(const std::string& link_name, bool enabled) {
+  if (shared_model_ != nullptr) {
+    shared_model_->set_link_collision_enabled(link_name, enabled);
+    return;
+  }
   set_link_collision_mask(link_name, enabled ? 0xFFFFFFFFu : 0u);
 }
 
@@ -550,7 +578,7 @@ bool TrajectoryOptimizer::validate_impl(
     SceneCollisionOptions opt;
     opt.sum_distance = true;
     opt.accumulate = false;
-    opt.sphere_collision_mask = sphere_collision_mask_;
+    opt.sphere_collision_mask = active_sphere_collision_mask();
     SceneCollisionOutput wc;
     if (!backend_.compute_scene_collision(fk.robot_spheres, BS, *scene_, 1.0f, 0.0f, opt, wc, error_out)) {
       return false;
@@ -840,7 +868,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
       SceneCollisionOptions sopt;
       sopt.sum_distance = true;
       sopt.accumulate = false;
-      sopt.sphere_collision_mask = sphere_collision_mask_;
+      sopt.sphere_collision_mask = active_sphere_collision_mask();
       SceneCollisionOutput wc;
       if (!backend_.compute_scene_collision(fk.robot_spheres, M * H, *scene_, 200.0f, world_eta, sopt, wc, error_out)) {
         return false;

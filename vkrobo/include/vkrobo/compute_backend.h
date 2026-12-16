@@ -261,6 +261,12 @@ class ComputeBackend {
       const std::vector<float>& link_inertias,
       std::string& error_out) = 0;
 
+  // In-place update of robot link-local collision spheres [num_spheres * 4] (x, y, z, r).
+  // Negative radius (e.g., -100.0f) disables a sphere in collision checks.
+  virtual bool update_link_spheres(
+      const std::vector<float>& link_spheres,
+      std::string& error_out) = 0;
+
   virtual bool compute_trajopt_cost_reduce(
       const std::vector<float>& cspace_cost,
       const std::vector<float>& world_coll_cost,

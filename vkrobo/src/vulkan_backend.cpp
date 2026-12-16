@@ -1555,7 +1555,9 @@ class VulkanBackend final : public ComputeBackend {
     gpu_p.act_234_target_w[0] = params.activation_distance[2];
     gpu_p.act_234_target_w[1] = params.activation_distance[3];
     gpu_p.act_234_target_w[2] = params.activation_distance[4];
-    gpu_p.act_234_target_w[3] = params.cspace_target_weight;
+    const bool has_cspace_target =
+        params.cspace_target_weight > 0.0f && !target_joint_pos.empty() && !target_idx.empty();
+    gpu_p.act_234_target_w[3] = has_cspace_target ? params.cspace_target_weight : 0.0f;
     gpu_p.non_term_flags[0] = params.cspace_non_terminal_weight_factor;
     gpu_p.non_term_flags[1] = params.compute_effort ? 1.0f : 0.0f;
     gpu_p.non_term_flags[2] = params.write_state_grad ? 1.0f : 0.0f;
@@ -1570,8 +1572,8 @@ class VulkanBackend final : public ComputeBackend {
         !upload_p3_vec(2, acc, err) ||
         !upload_p3_vec(3, jerk, err) ||
         !upload_p3_vec(5, state_dt, err) ||
-        !upload_p3_vec(6, target_joint_pos.empty() ? dummy_target : target_joint_pos, err) ||
-        !upload_p3_vec(7, target_idx.empty() ? dummy_tidx : target_idx, err) ||
+        !upload_p3_vec(6, has_cspace_target ? target_joint_pos : dummy_target, err) ||
+        !upload_p3_vec(7, has_cspace_target ? target_idx : dummy_tidx, err) ||
         !upload_p3_vec(13, dof_w, err) ||
         !ensure_p3_buf(14, total * sizeof(float), err) ||
         !ensure_p3_buf(15, params.write_state_grad ? total * sizeof(float) : 16u, err) ||
@@ -1698,6 +1700,25 @@ class VulkanBackend final : public ComputeBackend {
     }
     std::memcpy(p3_link_masses_com_.mapped, link_masses_com.data(), link_masses_com.size() * sizeof(float));
     std::memcpy(p3_link_inertias_.mapped, link_inertias.data(), link_inertias.size() * sizeof(float));
+    return true;
+  }
+
+  bool update_link_spheres(
+      const std::vector<float>& link_spheres,
+      std::string& err) override {
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (link_spheres.size() != S * 4u) {
+      err = "Vulkan update_link_spheres: size mismatch";
+      return false;
+    }
+    artifact_.link_spheres = link_spheres;
+    if (!link_spheres.empty()) {
+      if (buf_link_spheres_.mapped == nullptr) {
+        err = "Vulkan update_link_spheres: link spheres buffer not mapped";
+        return false;
+      }
+      std::memcpy(buf_link_spheres_.mapped, link_spheres.data(), link_spheres.size() * sizeof(float));
+    }
     return true;
   }
 

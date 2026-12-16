@@ -112,8 +112,14 @@ vkrobo_add_compute_shader(vkrobo_shader_cost_reduce vkrobo/shaders/trajopt_cost_
 # ---------------------------------------------------------------------------
 add_library(vkrobo SHARED
   vkrobo/src/artifact.cpp
+  vkrobo/src/attachment.cpp
+  vkrobo/src/c_api.cpp
   vkrobo/src/cpu_backend.cpp
+  vkrobo/src/grasp_collision.cpp
   vkrobo/src/inverse_kinematics.cpp
+  vkrobo/src/motion_planner.cpp
+  vkrobo/src/rrt.cpp
+  vkrobo/src/sphere_fit.cpp
   vkrobo/src/trajectory_optimization.cpp
   vkrobo/src/trajectory_seed_fitter.cpp
   vkrobo/src/trajectory_timeopt.cpp
@@ -219,6 +225,16 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
     NAME vkrobo_phase3a_legacy_unit_test
     COMMAND vkrobo_phase3a_legacy_unit_test
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase3b_legacy_unit_test vkrobo/tests/phase3b_legacy_unit_test.cpp)
+  target_link_libraries(vkrobo_phase3b_legacy_unit_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase3b_legacy_unit_test
+    COMMAND vkrobo_phase3b_legacy_unit_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
             "${VKROBO_SPIRV_DIR}"
   )

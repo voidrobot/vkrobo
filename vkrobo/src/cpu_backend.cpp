@@ -2552,6 +2552,18 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  bool update_link_spheres(
+      const std::vector<float>& link_spheres,
+      std::string& error_out) override {
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (link_spheres.size() != S * 4u) {
+      error_out = "update_link_spheres: size mismatch";
+      return false;
+    }
+    artifact_.link_spheres = link_spheres;
+    return true;
+  }
+
   bool compute_trajopt_cost_reduce(
       const std::vector<float>& cspace_cost,
       const std::vector<float>& world_coll_cost,

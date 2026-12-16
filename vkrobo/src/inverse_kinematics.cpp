@@ -8,8 +8,10 @@
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <vector>
 
+#include "vkrobo/attachment.h"
 #include "vkrobo/compute_backend.h"
 
 namespace vkrobo {
@@ -68,12 +70,36 @@ InverseKinematics::InverseKinematics(
     const RobotArtifact& artifact,
     ComputeBackend& backend,
     const InverseKinematicsConfig& config)
-    : artifact_(artifact), backend_(backend), config_(config) {
-  const int D = artifact_.num_dof;
+    : artifact_ptr_(&artifact), backend_(backend), config_(config) {
+  init_halton_seeds();
+}
+
+InverseKinematics::InverseKinematics(
+    std::shared_ptr<SharedRobotModel> shared_model,
+    ComputeBackend& backend,
+    const InverseKinematicsConfig& config,
+    const SceneRuntime* default_scene)
+    : shared_model_(std::move(shared_model)),
+      backend_(backend),
+      config_(config),
+      default_scene_(default_scene) {
+  if (shared_model_ == nullptr) {
+    throw std::invalid_argument("InverseKinematics: shared_model must not be null");
+  }
+  init_halton_seeds();
+}
+
+const RobotArtifact& InverseKinematics::active_artifact() const noexcept {
+  return shared_model_ != nullptr ? shared_model_->artifact() : *artifact_ptr_;
+}
+
+void InverseKinematics::init_halton_seeds() {
+  const RobotArtifact& art = active_artifact();
+  const int D = art.num_dof;
   halton_template_seeds_.resize(static_cast<std::size_t>(kHaltonTemplateCount) * D, 0.0f);
-  if (D > 0 && artifact_.joint_position_bounds.size() == static_cast<std::size_t>(2 * D)) {
-    const float* lo = artifact_.joint_position_bounds.data();
-    const float* hi = artifact_.joint_position_bounds.data() + D;
+  if (D > 0 && art.joint_position_bounds.size() == static_cast<std::size_t>(2 * D)) {
+    const float* lo = art.joint_position_bounds.data();
+    const float* hi = art.joint_position_bounds.data() + D;
     for (int s = 0; s < kHaltonTemplateCount; ++s) {
       for (int j = 0; j < D; ++j) {
         const int prime = kSmallPrimes[j % 16];
@@ -89,13 +115,15 @@ bool InverseKinematics::solve(
     const SceneRuntime* scene,
     IkSolveResult& result,
     std::string& error_out) {
+  const RobotArtifact& artifact_ = active_artifact();
   const int B = request.batch_size;
   const int S = config_.num_seeds;
+  const int S_lm = (config_.lm_num_seeds > 0) ? config_.lm_num_seeds : S;
   const int G = request.num_goalset;
   const int N_sol = request.num_solutions;
   const int T = artifact_.num_tool_frames;
   const int D = artifact_.num_dof;
-  if (B <= 0 || S <= 0 || G <= 0 || N_sol <= 0 || N_sol > S || request.seed_offset < 0) {
+  if (B <= 0 || S <= 0 || S_lm < S || G <= 0 || N_sol <= 0 || N_sol > S || request.seed_offset < 0) {
     error_out = "Invalid IK solve request dimensions";
     return false;
   }
@@ -111,17 +139,30 @@ bool InverseKinematics::solve(
     error_out = "RobotArtifact missing DOF/tool_frames/joint_position_bounds";
     return false;
   }
+  if (config_.check_effort_limits &&
+      (!artifact_.has_dynamics ||
+       artifact_.joint_effort_bounds.size() != static_cast<std::size_t>(2 * D))) {
+    error_out = "InverseKinematics check_effort_limits requires dynamics and effort bounds";
+    return false;
+  }
   if (request.goal_positions.size() != static_cast<std::size_t>(B) * T * G * 3u ||
       request.goal_quaternions_wxyz.size() != static_cast<std::size_t>(B) * T * G * 4u) {
     error_out = "Goal pose buffer size mismatch in IkSolveRequest";
     return false;
   }
   const int P = B * S;
+  const int P_lm = B * S_lm;
   if (!request.seed_positions.empty() &&
+      request.seed_positions.size() != static_cast<std::size_t>(P_lm) * D &&
       request.seed_positions.size() != static_cast<std::size_t>(P) * D) {
     error_out = "seed_positions size mismatch in IkSolveRequest";
     return false;
   }
+  const std::vector<std::uint32_t>& eff_mask =
+      (!request.sphere_collision_mask.empty())
+          ? request.sphere_collision_mask
+          : (shared_model_ != nullptr ? shared_model_->sphere_collision_mask()
+                                      : request.sphere_collision_mask);
   if (!request.current_positions.empty() &&
       request.current_positions.size() != static_cast<std::size_t>(B) * D) {
     error_out = "current_positions size mismatch in IkSolveRequest";
@@ -129,15 +170,20 @@ bool InverseKinematics::solve(
   }
 
   // 1. Initialize seeds (cpp_runtime/robot/kernels/ik.py:71-87)
-  std::vector<float> q_seeds(static_cast<std::size_t>(P) * D, 0.0f);
+  std::vector<float> q_lm_seeds(static_cast<std::size_t>(P_lm) * D, 0.0f);
   const bool use_req_seeds = !request.seed_positions.empty();
   const bool use_cur_pos = !request.current_positions.empty();
-  if (use_req_seeds) {
-    q_seeds = request.seed_positions;
+  if (use_req_seeds && request.seed_positions.size() == static_cast<std::size_t>(P_lm) * D) {
+    q_lm_seeds = request.seed_positions;
   } else {
-    for (int p = 0; p < P; ++p) {
-      const int seed_idx = p % S;
-      const int batch_idx = p / S;
+    for (int p = 0; p < P_lm; ++p) {
+      const int seed_idx = p % S_lm;
+      const int batch_idx = p / S_lm;
+      if (use_req_seeds && seed_idx < S) {
+        const std::size_t src = (static_cast<std::size_t>(batch_idx) * S + seed_idx) * D;
+        std::copy_n(request.seed_positions.data() + src, D, q_lm_seeds.data() + static_cast<std::size_t>(p) * D);
+        continue;
+      }
       int tmpl_idx = seed_idx;
       if (use_cur_pos && seed_idx > 0) tmpl_idx = seed_idx - 1;
       const int seed_off = request.seed_offset % kHaltonTemplateCount;
@@ -146,11 +192,11 @@ bool InverseKinematics::solve(
         float val = halton_template_seeds_[static_cast<std::size_t>(tmpl_idx) * D + j];
         if (use_cur_pos && seed_idx == 0) {
           val = request.current_positions[static_cast<std::size_t>(batch_idx) * D + j];
-        } else if (!use_cur_pos && seed_idx == S - 1 &&
+        } else if (!use_cur_pos && seed_idx == S_lm - 1 &&
                    artifact_.default_joint_position.size() == static_cast<std::size_t>(D)) {
           val = artifact_.default_joint_position[static_cast<std::size_t>(j)];
         }
-        q_seeds[static_cast<std::size_t>(p) * D + j] = val;
+        q_lm_seeds[static_cast<std::size_t>(p) * D + j] = val;
       }
     }
   }
@@ -190,13 +236,33 @@ bool InverseKinematics::solve(
       SceneCollisionOptions s_opts{};
       s_opts.sum_distance = true;
       s_opts.accumulate = false;
-      s_opts.sphere_collision_mask = request.sphere_collision_mask;
+      s_opts.sphere_collision_mask = eff_mask;
       SceneCollisionOutput scene_o{};
       if (!backend_.compute_scene_collision(
               kin.robot_spheres, P, *scene, 1.0f, config_.collision_activation_distance, s_opts, scene_o, error_out)) {
         return false;
       }
       world_col = std::move(scene_o.distances);
+    }
+
+    std::vector<std::uint8_t> effort_ok(static_cast<std::size_t>(P), 1u);
+    if (config_.check_effort_limits) {
+      std::vector<float> zeros(static_cast<std::size_t>(P) * D, 0.0f);
+      RneaOutput rnea_o{};
+      if (!backend_.compute_rnea_forward(q_cand, zeros, zeros, P, false, nullptr, rnea_o, error_out)) {
+        return false;
+      }
+      const float* elo = artifact_.joint_effort_bounds.data();
+      const float* ehi = artifact_.joint_effort_bounds.data() + D;
+      for (int p = 0; p < P; ++p) {
+        for (int j = 0; j < D; ++j) {
+          const float tau = rnea_o.tau[static_cast<std::size_t>(p) * D + j];
+          if (!std::isfinite(tau) || tau < elo[j] || tau > ehi[j]) {
+            effort_ok[static_cast<std::size_t>(p)] = 0u;
+            break;
+          }
+        }
+      }
     }
 
     std::vector<std::uint8_t> rank_success(static_cast<std::size_t>(P), 0u);
@@ -215,7 +281,8 @@ bool InverseKinematics::solve(
         }
       }
       const float col = world_col[static_cast<std::size_t>(p)] + self_col[static_cast<std::size_t>(p)];
-      rank_success[static_cast<std::size_t>(p)] = (pose_ok && bounds_ok && col <= 0.0f) ? 1u : 0u;
+      rank_success[static_cast<std::size_t>(p)] =
+          (pose_ok && bounds_ok && col <= 0.0f && effort_ok[static_cast<std::size_t>(p)] != 0u) ? 1u : 0u;
 
       float cspace = 0.0f;
       if (use_cur_pos) {
@@ -273,13 +340,14 @@ bool InverseKinematics::solve(
   };
 
   // 2. Stage 1: Optional Pose-only Levenberg-Marquardt seed refinement (kernels/ik.py:18-33,305-361)
+  std::vector<float> q_seeds(static_cast<std::size_t>(P) * D, 0.0f);
   if (config_.lm_iterations > 0) {
     PoseCostParams lm_pose_p{};
     lm_pose_p.position_weight = config_.lm_position_weight;
     lm_pose_p.orientation_weight = config_.lm_orientation_weight;
     lm_pose_p.track_orientation = request.track_orientation;
     lm_pose_p.num_goalset = G;
-    lm_pose_p.num_seeds = S;
+    lm_pose_p.num_seeds = S_lm;
 
     const float sqrt_wp = std::sqrt(std::max(config_.lm_position_weight, 0.0f));
     const float sqrt_2wr =
@@ -288,15 +356,15 @@ bool InverseKinematics::solve(
 
     auto eval_lm = [&](const std::vector<float>& q_in, KinematicsOutput& kin_o, PoseCostOutput& pose_o,
                        std::vector<float>& err_tot, std::vector<float>& grad_tot) -> bool {
-      if (!backend_.compute_kinematics(q_in, P, kin_o, error_out)) return false;
+      if (!backend_.compute_kinematics(q_in, P_lm, kin_o, error_out)) return false;
       if (!backend_.compute_pose_cost(
               kin_o.tool_positions, kin_o.tool_quaternions_wxyz, kin_o.tool_jacobians,
-              request.goal_positions, request.goal_quaternions_wxyz, P, lm_pose_p, pose_o, error_out)) {
+              request.goal_positions, request.goal_quaternions_wxyz, P_lm, lm_pose_p, pose_o, error_out)) {
         return false;
       }
       err_tot = pose_o.costs;
       grad_tot = pose_o.grad_q;
-      for (int p = 0; p < P; ++p) {
+      for (int p = 0; p < P_lm; ++p) {
         for (int j = 0; j < D; ++j) {
           const float v = q_in[static_cast<std::size_t>(p) * D + j];
           const float le = std::max(lo[j] - v, 0.0f);
@@ -315,17 +383,17 @@ bool InverseKinematics::solve(
     KinematicsOutput cur_kin{};
     PoseCostOutput cur_pose{};
     std::vector<float> cur_err, cur_grad;
-    if (!eval_lm(q_seeds, cur_kin, cur_pose, cur_err, cur_grad)) return false;
+    if (!eval_lm(q_lm_seeds, cur_kin, cur_pose, cur_err, cur_grad)) return false;
 
-    std::vector<float> damping(static_cast<std::size_t>(P), config_.initial_damping);
-    std::vector<float> q_cand(static_cast<std::size_t>(P) * D, 0.0f);
-    std::vector<float> pred_red(static_cast<std::size_t>(P), 0.0f);
+    std::vector<float> damping(static_cast<std::size_t>(P_lm), config_.initial_damping);
+    std::vector<float> q_cand(static_cast<std::size_t>(P_lm) * D, 0.0f);
+    std::vector<float> pred_red(static_cast<std::size_t>(P_lm), 0.0f);
     std::vector<float> A(static_cast<std::size_t>(D) * D, 0.0f);
     std::vector<float> neg_g(static_cast<std::size_t>(D), 0.0f);
     std::vector<float> dq(static_cast<std::size_t>(D), 0.0f);
 
     for (int it = 0; it < config_.lm_iterations; ++it) {
-      for (int p = 0; p < P; ++p) {
+      for (int p = 0; p < P_lm; ++p) {
         std::fill(A.begin(), A.end(), 0.0f);
         for (int l = 0; l < T; ++l) {
           const float* jac = cur_kin.tool_jacobians.data() + (static_cast<std::size_t>(p) * T + l) * 6u * D;
@@ -343,7 +411,7 @@ bool InverseKinematics::solve(
         }
         const float lam = damping[static_cast<std::size_t>(p)];
         for (int j = 0; j < D; ++j) {
-          const float v = q_seeds[static_cast<std::size_t>(p) * D + j];
+          const float v = q_lm_seeds[static_cast<std::size_t>(p) * D + j];
           float lim_j = 0.0f;
           if (v < lo[j]) lim_j -= w_lim;
           if (v > hi[j]) lim_j += w_lim;
@@ -356,13 +424,13 @@ bool InverseKinematics::solve(
             const float gj = cur_grad[static_cast<std::size_t>(p) * D + j];
             pr += 0.5f * dq[static_cast<std::size_t>(j)] * (lam * dq[static_cast<std::size_t>(j)] - gj);
             q_cand[static_cast<std::size_t>(p) * D + j] =
-                q_seeds[static_cast<std::size_t>(p) * D + j] + dq[static_cast<std::size_t>(j)];
+                q_lm_seeds[static_cast<std::size_t>(p) * D + j] + dq[static_cast<std::size_t>(j)];
           }
           pred_red[static_cast<std::size_t>(p)] = pr;
         } else {
           pred_red[static_cast<std::size_t>(p)] = 0.0f;
           for (int j = 0; j < D; ++j) {
-            q_cand[static_cast<std::size_t>(p) * D + j] = q_seeds[static_cast<std::size_t>(p) * D + j];
+            q_cand[static_cast<std::size_t>(p) * D + j] = q_lm_seeds[static_cast<std::size_t>(p) * D + j];
           }
         }
       }
@@ -372,7 +440,7 @@ bool InverseKinematics::solve(
       std::vector<float> cand_err, cand_grad;
       if (!eval_lm(q_cand, cand_kin, cand_pose, cand_err, cand_grad)) return false;
 
-      for (int p = 0; p < P; ++p) {
+      for (int p = 0; p < P_lm; ++p) {
         const float act_red = cur_err[static_cast<std::size_t>(p)] - cand_err[static_cast<std::size_t>(p)];
         const float pr = pred_red[static_cast<std::size_t>(p)];
         const float rho = act_red / (pr + 1.0e-8f);
@@ -380,7 +448,7 @@ bool InverseKinematics::solve(
                             (rho >= config_.minimum_trust_ratio);
         if (accept) {
           for (int j = 0; j < D; ++j) {
-            q_seeds[static_cast<std::size_t>(p) * D + j] = q_cand[static_cast<std::size_t>(p) * D + j];
+            q_lm_seeds[static_cast<std::size_t>(p) * D + j] = q_cand[static_cast<std::size_t>(p) * D + j];
             cur_grad[static_cast<std::size_t>(p) * D + j] = cand_grad[static_cast<std::size_t>(p) * D + j];
           }
           for (int l = 0; l < T; ++l) {
@@ -399,10 +467,41 @@ bool InverseKinematics::solve(
       }
     }
 
+    if (S_lm == S) {
+      q_seeds = q_lm_seeds;
+    } else {
+      std::vector<int> lm_order(static_cast<std::size_t>(S_lm));
+      for (int b = 0; b < B; ++b) {
+        std::iota(lm_order.begin(), lm_order.end(), 0);
+        std::stable_sort(lm_order.begin(), lm_order.end(), [&](int a, int c) {
+          const float ea = cur_err[static_cast<std::size_t>(b) * S_lm + a];
+          const float ec = cur_err[static_cast<std::size_t>(b) * S_lm + c];
+          const bool fa = std::isfinite(ea);
+          const bool fc = std::isfinite(ec);
+          if (fa != fc) return fa;
+          if (ea != ec) return ea < ec;
+          return a < c;
+        });
+        for (int s = 0; s < S; ++s) {
+          const std::size_t src = (static_cast<std::size_t>(b) * S_lm + lm_order[static_cast<std::size_t>(s)]) * D;
+          const std::size_t dst = (static_cast<std::size_t>(b) * S + s) * D;
+          std::copy_n(q_lm_seeds.data() + src, D, q_seeds.data() + dst);
+        }
+      }
+    }
+
     if (config_.exit_early) {
       bool all_ok = false;
       if (!finalize_and_rank(q_seeds, all_ok)) return false;
       if (all_ok) return true;
+    }
+  } else {
+    for (int b = 0; b < B; ++b) {
+      for (int s = 0; s < S; ++s) {
+        const std::size_t src = (static_cast<std::size_t>(b) * S_lm + s) * D;
+        const std::size_t dst = (static_cast<std::size_t>(b) * S + s) * D;
+        std::copy_n(q_lm_seeds.data() + src, D, q_seeds.data() + dst);
+      }
     }
   }
 
@@ -410,7 +509,7 @@ bool InverseKinematics::solve(
   IkLbfgsLoopOutput lbfgs_out{};
   if (!backend_.solve_ik_lbfgs_loop(
           q_seeds, request.goal_positions, request.goal_quaternions_wxyz, B, S, G, request.track_orientation, scene,
-          request.sphere_collision_mask, config_, lbfgs_out, error_out)) {
+          eff_mask, config_, lbfgs_out, error_out)) {
     return false;
   }
 

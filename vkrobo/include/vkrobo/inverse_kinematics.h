@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -12,6 +13,7 @@
 namespace vkrobo {
 
 class ComputeBackend;
+class SharedRobotModel;
 
 // Matches line_search_kernel.cuh:15-17
 enum class LineSearchMode : std::uint32_t {
@@ -115,9 +117,11 @@ struct LbfgsState {
 // Matches upstream InverseKinematicsConfig (inverse_kinematics.h:26-64) + lbfgs_ik.yml defaults.
 struct InverseKinematicsConfig {
   std::int32_t num_seeds = 32;
+  std::int32_t lm_num_seeds = 0;  // 0 -> use num_seeds; > num_seeds -> larger LM pool staged down to num_seeds
   std::int32_t lm_iterations = 16;
   std::int32_t lbfgs_iterations = 80;
   bool exit_early = true;
+  bool check_effort_limits = false;
 
   float position_tolerance = 0.005f;
   float orientation_tolerance = 0.05f;
@@ -205,6 +209,12 @@ class InverseKinematics final {
       ComputeBackend& backend,
       const InverseKinematicsConfig& config = {});
 
+  InverseKinematics(
+      std::shared_ptr<SharedRobotModel> shared_model,
+      ComputeBackend& backend,
+      const InverseKinematicsConfig& config = {},
+      const SceneRuntime* default_scene = nullptr);
+
   const InverseKinematicsConfig& config() const noexcept { return config_; }
 
   bool solve(
@@ -213,10 +223,22 @@ class InverseKinematics final {
       IkSolveResult& result,
       std::string& error_out);
 
+  bool solve(
+      const IkSolveRequest& request,
+      IkSolveResult& result,
+      std::string& error_out) {
+    return solve(request, default_scene_, result, error_out);
+  }
+
  private:
-  const RobotArtifact& artifact_;
+  void init_halton_seeds();
+  const RobotArtifact& active_artifact() const noexcept;
+
+  const RobotArtifact* artifact_ptr_ = nullptr;
+  std::shared_ptr<SharedRobotModel> shared_model_;
   ComputeBackend& backend_;
   InverseKinematicsConfig config_;
+  const SceneRuntime* default_scene_ = nullptr;
   std::vector<float> halton_template_seeds_;  // [kHaltonTemplateCount * num_dof]
 };
 

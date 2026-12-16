@@ -17,6 +17,8 @@
 
 namespace vkrobo {
 
+class SharedRobotModel;
+
 struct TrajectoryOptimizationConfig {
   std::int32_t num_seeds = 4;
   std::int32_t max_iterations = 50;
@@ -162,6 +164,12 @@ class TrajectoryOptimizer final {
       const TrajectoryOptimizationConfig& config = {},
       const SceneRuntime* scene = nullptr);
 
+  TrajectoryOptimizer(
+      std::shared_ptr<SharedRobotModel> shared_model,
+      ComputeBackend& backend,
+      const TrajectoryOptimizationConfig& config = {},
+      const SceneRuntime* scene = nullptr);
+
   TrajectoryOptimizationInfo info() const noexcept { return info_; }
   std::int32_t native_horizon() const noexcept { return info_.spline_layout.native_horizon; }
   const TrajectoryOptimizationConfig& config() const noexcept { return config_; }
@@ -187,7 +195,9 @@ class TrajectoryOptimizer final {
       bool check_effort,
       std::vector<std::int32_t>& out_flags,
       std::string& error_out) const;
+  const std::vector<std::uint32_t>& active_sphere_collision_mask() const noexcept;
   RobotArtifact artifact_;
+  std::shared_ptr<SharedRobotModel> shared_model_;
   ComputeBackend& backend_;
   TrajectoryOptimizationConfig config_;
   const SceneRuntime* scene_ = nullptr;
