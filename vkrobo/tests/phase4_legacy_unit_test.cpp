@@ -719,33 +719,43 @@ bool run_suite4_mpc_e2e(
       REQUIRE(validate_controller_window(mpc, moving, moving.remaining()),
               "4e disabling braking obstacle restores validation");
 
+      // Endpoint-free & swept-collision isolation with tiny attachment (mpc_test.cpp:592-607)
+      scene.update_pose(blocker_h, start_xyz, {1, 0, 0, 0});
+      REQUIRE(!validate_controller_window(mpc, hold, 0.1f), "4e blocker at start fails hold");
+      std::array<float, 3> iso_mid{
+          0.5f * (start_xyz[0] + goal_xyz[0]),
+          0.5f * (start_xyz[1] + goal_xyz[1]),
+          0.5f * (start_xyz[2] + goal_xyz[2])};
+      scene.update_pose(blocker_h, iso_mid, {1, 0, 0, 0});
+      REQUIRE(validate_controller_window(mpc, hold, 0.1f), "4e start hold free with midpoint blocker");
+      FakeQuinticController goal_hold(goal_q);
+      REQUIRE(validate_controller_window(mpc, goal_hold, 0.1f), "4e goal hold free with midpoint blocker");
+      scene.update_pose(blocker_h, {10, 10, 10}, {1, 0, 0, 0});
+
+      // Step-function swept collision & large sphere displacement guard & NaN
+      // Keep tiny_att + attached_object-only collision mask active (mpc_test.cpp:608-630)
+      const int H = pinfo.trajectory_steps;
+      std::vector<float> step_q(static_cast<std::size_t>(H * DOF)), zero_traj(static_cast<std::size_t>(H * DOF), 0.0f);
+      for (int s = 0; s < H; ++s) {
+        const Joints& src = (s < H / 2) ? initial : goal_q;
+        std::copy_n(src.data(), DOF, step_q.data() + s * DOF);
+      }
+      scene.update_pose(blocker_h, iso_mid, {1, 0, 0, 0});
+      REQUIRE(!mpc.validate_trajectory(step_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.1f),
+              "4e step-function rejected with midpoint blocker");
+      scene.update_pose(blocker_h, {10, 10, 10}, {1, 0, 0, 0});
+      REQUIRE(!mpc.validate_trajectory(step_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.1f),
+              "4e step-function rejected by large sphere displacement guard");
+
+      std::vector<float> hold_q(static_cast<std::size_t>(H * DOF));
+      for (int s = 0; s < H; ++s) std::copy_n(initial.data(), DOF, hold_q.data() + s * DOF);
+      hold_q[0] = std::numeric_limits<float>::quiet_NaN();
+      REQUIRE(!mpc.validate_trajectory(hold_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.025f),
+              "4e NaN trajectory rejected");
+
       planner.detach_object("attached_object");
       planner.set_collision_mask(0xFFFFFFFFu);
     }
-
-    // Step-function swept collision & large sphere displacement guard & NaN
-    const int H = pinfo.trajectory_steps;
-    std::vector<float> step_q(static_cast<std::size_t>(H * DOF)), zero_traj(static_cast<std::size_t>(H * DOF), 0.0f);
-    for (int s = 0; s < H; ++s) {
-      const Joints& src = (s < H / 2) ? initial : goal_q;
-      std::copy_n(src.data(), DOF, step_q.data() + s * DOF);
-    }
-    std::array<float, 3> mid_xyz{
-        0.5f * (start_xyz[0] + goal_xyz[0]),
-        0.5f * (start_xyz[1] + goal_xyz[1]),
-        0.5f * (start_xyz[2] + goal_xyz[2])};
-    scene.update_pose(blocker_h, mid_xyz, {1, 0, 0, 0});
-    REQUIRE(!mpc.validate_trajectory(step_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.1f),
-            "4e step-function rejected with midpoint blocker");
-    scene.update_pose(blocker_h, {10, 10, 10}, {1, 0, 0, 0});
-    REQUIRE(!mpc.validate_trajectory(step_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.1f),
-            "4e step-function rejected by large sphere displacement guard");
-
-    std::vector<float> hold_q(static_cast<std::size_t>(H * DOF));
-    for (int s = 0; s < H; ++s) std::copy_n(initial.data(), DOF, hold_q.data() + s * DOF);
-    hold_q[0] = std::numeric_limits<float>::quiet_NaN();
-    REQUIRE(!mpc.validate_trajectory(hold_q.data(), zero_traj.data(), zero_traj.data(), zero_traj.data(), 0.025f),
-            "4e NaN trajectory rejected");
     std::cout << "    [PASS] 4e: attachment, swept collision, displacement guard, NaN rejection\n";
   }
 
@@ -927,12 +937,16 @@ bool run_suite4_mpc_e2e(
   // 4h. check_moving_dt_batch (speed in {0.25, 0.5, 1.0}, idempotence without accept)
   for (float speed : {0.25f, 0.5f, 1.0f}) {
     FakeQuinticController ctrl(initial);
-    std::vector<float> sv = init_vel, sa = init_acc;
-    for (float& x : sv) x *= speed;
-    for (float& x : sa) x *= speed * speed;
     const float scaled_dt = std::min(mcfg.trajectory_dt / speed, 0.0375f);
+    const float eff_speed = mcfg.trajectory_dt / scaled_dt;
+    std::vector<float> sv = init_vel, sa = init_acc;
+    for (float& x : sv) x *= eff_speed;
+    for (float& x : sa) x *= eff_speed * eff_speed;
     ctrl.accept(init_pos, sv, sa, scaled_dt, spk);
     const State pred = ctrl.predict(4.0f * static_cast<float>(spk) * scaled_dt);
+    float max_pred_v = 0.0f;
+    for (float v : pred.v) max_pred_v = std::max(max_pred_v, std::abs(v));
+    REQUIRE(max_pred_v > 0.01f, "4h predicted state must be moving (mpc_test.cpp:138)");
 
     vkrobo::MpcConfig scfg = mcfg;
     scfg.trajectory_dt = scaled_dt;
@@ -946,23 +960,19 @@ bool run_suite4_mpc_e2e(
     if (r1.feasible) q1.assign(r1.position, r1.position + pinfo.trajectory_steps * DOF);
     // Repeated step without accept must be identical (no warm-start leak)
     const auto r2 = smpc.step(pred.q.data(), pred.v.data(), pred.a.data(), pred.jerk.data(), 0);
-    REQUIRE(r1.feasible == r2.feasible && r1.selected_candidate == r2.selected_candidate,
-            "4h repeated step without accept identical");
-    if (r1.feasible) {
-      for (std::size_t i = 0; i < q1.size(); ++i) {
-        REQUIRE(std::abs(q1[i] - r2.position[i]) < 1.0e-5f, "4h no warm-start leak");
-      }
-      ctrl.seek(4.0f * static_cast<float>(spk) * scaled_dt);
-      std::vector<float> v2(r2.velocity, r2.velocity + pinfo.trajectory_steps * DOF);
-      std::vector<float> a2(r2.acceleration, r2.acceleration + pinfo.trajectory_steps * DOF);
-      ctrl.accept(q1, v2, a2, r2.trajectory_dt, spk);
-      REQUIRE(validate_controller_window(smpc, ctrl, ctrl.remaining()), "4h retimed quintic validates");
-      ctrl.advance(ctrl.remaining());
-      REQUIRE(max_abs_diff(ctrl.predict().q, goal_q) < 1.0e-4f, "4h endpoint reaches goal < 1e-4");
-      smpc.accept();
-    } else {
-      REQUIRE(r1.selected_candidate == -1, "4h infeasible selected_candidate == -1");
+    REQUIRE(r1.feasible && r2.feasible && r1.selected_candidate == r2.selected_candidate,
+            "4h moving dt batch feasible & idempotent without accept");
+    for (std::size_t i = 0; i < q1.size(); ++i) {
+      REQUIRE(std::abs(q1[i] - r2.position[i]) < 1.0e-5f, "4h no warm-start leak");
     }
+    ctrl.seek(4.0f * static_cast<float>(spk) * scaled_dt);
+    std::vector<float> v2(r2.velocity, r2.velocity + pinfo.trajectory_steps * DOF);
+    std::vector<float> a2(r2.acceleration, r2.acceleration + pinfo.trajectory_steps * DOF);
+    ctrl.accept(q1, v2, a2, r2.trajectory_dt, spk);
+    REQUIRE(validate_controller_window(smpc, ctrl, ctrl.remaining()), "4h retimed quintic validates");
+    ctrl.advance(ctrl.remaining());
+    REQUIRE(max_abs_diff(ctrl.predict().q, goal_q) < 1.0e-4f, "4h endpoint reaches goal < 1e-4");
+    smpc.accept();
     REQUIRE(smpc.graph_capture_count() == 1, "4h capture count == 1");
   }
   std::cout << "    [PASS] 4h: check_moving_dt_batch (3 speeds + idempotence)\n";

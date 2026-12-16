@@ -118,8 +118,11 @@ add_library(vkrobo SHARED
   vkrobo/src/cpu_backend.cpp
   vkrobo/src/grasp_collision.cpp
   vkrobo/src/inverse_kinematics.cpp
+  vkrobo/src/joint_target_servo.cpp
   vkrobo/src/motion_planner.cpp
+  vkrobo/src/motion_retargeter.cpp
   vkrobo/src/mpc.cpp
+  vkrobo/src/robot_segmenter.cpp
   vkrobo/src/rrt.cpp
   vkrobo/src/sphere_fit.cpp
   vkrobo/src/trajectory_optimization.cpp
@@ -141,7 +144,7 @@ target_compile_definitions(vkrobo
   PUBLIC
     VKROBO_HAS_VULKAN=${VKROBO_HAS_VULKAN}
   PRIVATE
-    VKROBO_BUILD_LIBRARY=1
+    VKROBO_BUILD=1
 )
 
 target_compile_options(vkrobo
@@ -262,4 +265,62 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase4_mpc_franka_v090"
             "${VKROBO_SPIRV_DIR}"
   )
+
+  add_executable(vkrobo_phase4b_utilities_dualarm_test vkrobo/tests/phase4b_utilities_dualarm_test.cpp)
+  target_link_libraries(vkrobo_phase4b_utilities_dualarm_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase4b_utilities_dualarm_test
+    COMMAND vkrobo_phase4b_utilities_dualarm_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_ab_bench vkrobo/tools/vkrobo_ab_bench.cpp)
+  target_link_libraries(vkrobo_ab_bench PRIVATE vkrobo::vkrobo)
 endif()
+
+# ---------------------------------------------------------------------------
+# Install & find_package(vkrobo) Packaging
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS vkrobo
+  EXPORT vkroboTargets
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+)
+install(DIRECTORY vkrobo/include/vkrobo DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+set(VKROBO_INSTALL_SHADER_DIR "${CMAKE_INSTALL_DATADIR}/vkrobo/shaders")
+if(VKROBO_COMPILE_SHADERS)
+  install(DIRECTORY "${VKROBO_SPIRV_DIR}/"
+    DESTINATION "${VKROBO_INSTALL_SHADER_DIR}"
+    FILES_MATCHING PATTERN "*.spv"
+  )
+endif()
+
+install(EXPORT vkroboTargets
+  FILE vkroboTargets.cmake
+  NAMESPACE vkrobo::
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
+)
+
+configure_package_config_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vkroboConfig.cmake.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
+  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
+  PATH_VARS VKROBO_INSTALL_SHADER_DIR
+)
+write_basic_package_version_file(
+  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
+  VERSION "${PROJECT_VERSION}"
+  COMPATIBILITY SameMajorVersion
+)
+install(FILES
+  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
+  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
+  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
+)

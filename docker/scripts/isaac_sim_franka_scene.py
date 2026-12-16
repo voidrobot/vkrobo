@@ -317,7 +317,7 @@ def main() -> int:
             franka.set_joint_velocities(np.zeros(num_dof, dtype=np.float32))
             dyn_obstacle.set_world_pose(position=np.array(DYNAMIC_OBSTACLE_BASE, dtype=np.float64))
             for _ in range(settle_steps):
-                world.step(render=not args.headless)
+                world.step(render=(not args.headless) or (not args.disable_ros2))
             return franka.get_joint_positions()
 
         settled_q = two_stage_reset()
@@ -361,7 +361,7 @@ def main() -> int:
                         flush=True,
                     )
 
-            world.step(render=not args.headless)
+            world.step(render=(not args.headless) or (not args.disable_ros2))
             step += 1
 
             if args.smoke_steps > 0 and step >= args.smoke_steps:
