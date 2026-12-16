@@ -19,7 +19,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     cmake \
     curl \
+    g++-aarch64-linux-gnu \
     git \
+    glslang-tools \
     glslc \
     gnupg \
     libvulkan-dev \
@@ -28,6 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ninja-build \
     pkg-config \
     python3-colcon-common-extensions \
+    python3-numpy \
+    python3-yaml \
     ros-jazzy-rmw-fastrtps-cpp \
     ros-jazzy-rosbag2-storage-sqlite3 \
     vulkan-tools \
@@ -65,7 +69,12 @@ RUN curl -fsSL "${CUDA_KEYRING_URL}" -o /tmp/cuda-keyring.deb \
     && echo "deb [signed-by=/usr/share/keyrings/nvidia-isaac-ros.gpg] https://isaac.download.nvidia.com/isaac-ros/${ISAAC_ROS_RELEASE} noble main" \
         > /etc/apt/sources.list.d/nvidia-isaac-ros.list \
     && apt-get update \
-    && rm -rf /var/lib/apt/lists/*
+    && apt-get install -y --no-install-recommends \
+        python3-dev \
+        python3-pip \
+        python3-venv \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
 WORKDIR /workspace/vkrobo
 

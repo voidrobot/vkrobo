@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+# SPDX-License-Identifier: Apache-2.0
+cmake_minimum_required(VERSION 3.22)
+
+project(vkrobo VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+option(VKROBO_ENABLE_VULKAN "Enable Vulkan Compute backend" ON)
+option(VKROBO_COMPILE_SHADERS "Compile compute shaders to SPIR-V offline" ON)
+option(VKROBO_BUILD_TESTS "Build vkrobo C++ unit and golden tests" ON)
+
+set(VKROBO_SPIRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${VKROBO_SPIRV_DIR}")
+
+# ---------------------------------------------------------------------------
+# Vulkan discovery (zero CUDA / zero PyTorch dependency)
+# ---------------------------------------------------------------------------
+set(VKROBO_HAS_VULKAN 0)
+if(VKROBO_ENABLE_VULKAN)
+  if(CMAKE_CROSSCOMPILING)
+    # Cross-compiling without an aarch64 Vulkan sysroot still validates header/CPU build.
+    find_package(Vulkan QUIET)
+    if(Vulkan_FOUND)
+      set(VKROBO_HAS_VULKAN 1)
+    else()
+      message(STATUS "vkrobo: Vulkan library not found in cross-compile sysroot; configuring CPU-only target.")
+    endif()
+  else()
+    find_package(Vulkan REQUIRED)
+    set(VKROBO_HAS_VULKAN 1)
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
+# Offline SPIR-V shader compiler discovery (glslc preferred, glslangValidator fallback)
+# ---------------------------------------------------------------------------
+set(VKROBO_SHADER_COMPILER "")
+set(VKROBO_SHADER_COMPILER_KIND "")
+if(VKROBO_COMPILE_SHADERS)
+  find_program(VKROBO_GLSLC NAMES glslc)
+  find_program(VKROBO_GLSLANG NAMES glslangValidator)
+  if(VKROBO_GLSLC)
+    set(VKROBO_SHADER_COMPILER "${VKROBO_GLSLC}")
+    set(VKROBO_SHADER_COMPILER_KIND "glslc")
+  elseif(VKROBO_GLSLANG)
+    set(VKROBO_SHADER_COMPILER "${VKROBO_GLSLANG}")
+    set(VKROBO_SHADER_COMPILER_KIND "glslangValidator")
+  else()
+    message(FATAL_ERROR "vkrobo: Neither glslc nor glslangValidator found. Disable with -DVKROBO_COMPILE_SHADERS=OFF or install glslc/glslang-tools.")
+  endif()
+  message(STATUS "vkrobo: Using SPIR-V compiler (${VKROBO_SHADER_COMPILER_KIND}): ${VKROBO_SHADER_COMPILER}")
+endif()
+
+function(vkrobo_add_compute_shader TARGET_NAME SHADER_SRC)
+  if(NOT VKROBO_COMPILE_SHADERS)
+    return()
+  endif()
+  get_filename_component(SHADER_NAME "${SHADER_SRC}" NAME)
+  set(SPIRV_OUT "${VKROBO_SPIRV_DIR}/${SHADER_NAME}.spv")
+  if(VKROBO_SHADER_COMPILER_KIND STREQUAL "glslc")
+    add_custom_command(
+      OUTPUT "${SPIRV_OUT}"
+      COMMAND "${VKROBO_SHADER_COMPILER}"
+              --target-env=vulkan1.3
+              -O
+              -o "${SPIRV_OUT}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SRC}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SRC}"
+      COMMENT "Compiling SPIR-V (glslc): ${SHADER_SRC}"
+      VERBATIM
+    )
+  else()
+    add_custom_command(
+      OUTPUT "${SPIRV_OUT}"
+      COMMAND "${VKROBO_SHADER_COMPILER}"
+              -V
+              --target-env vulkan1.3
+              -o "${SPIRV_OUT}"
+              "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SRC}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${SHADER_SRC}"
+      COMMENT "Compiling SPIR-V (glslangValidator): ${SHADER_SRC}"
+      VERBATIM
+    )
+  endif()
+  add_custom_target("${TARGET_NAME}" DEPENDS "${SPIRV_OUT}")
+endfunction()
+
+vkrobo_add_compute_shader(vkrobo_shader_noop vkrobo/shaders/noop.comp)
+
+# ---------------------------------------------------------------------------
+# Core library target: libvkrobo
+# ---------------------------------------------------------------------------
+add_library(vkrobo SHARED
+  vkrobo/src/version.cpp
+)
+
+add_library(vkrobo::vkrobo ALIAS vkrobo)
+
+target_include_directories(vkrobo
+  PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vkrobo/include>
+    $<INSTALL_INTERFACE:include>
+)
+
+target_compile_definitions(vkrobo
+  PUBLIC
+    VKROBO_HAS_VULKAN=${VKROBO_HAS_VULKAN}
+  PRIVATE
+    VKROBO_BUILD_LIBRARY=1
+)
+
+target_compile_options(vkrobo
+  PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+if(VKROBO_HAS_VULKAN)
+  target_link_libraries(vkrobo PUBLIC Vulkan::Vulkan)
+endif()
+
+if(VKROBO_COMPILE_SHADERS)
+  add_dependencies(vkrobo vkrobo_shader_noop)
+endif()
+
+# ---------------------------------------------------------------------------
+# Unit & Golden Tests
+# ---------------------------------------------------------------------------
+include(CTest)
+if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
+  add_executable(vkrobo_smoke_test vkrobo/tests/smoke_test.cpp)
+  target_link_libraries(vkrobo_smoke_test PRIVATE vkrobo::vkrobo)
+  add_test(NAME vkrobo_smoke_test COMMAND vkrobo_smoke_test)
+endif()
