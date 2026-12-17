@@ -12,6 +12,7 @@
 //          SeedIKSolver (Cholesky/QR/SVD + unreachable target non-NaN guard)
 
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -428,7 +429,7 @@ int main(int argc, char** argv) {
   test_5e_optimizers_legacy("CPU", *cpu, franka);
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(franka, argv[4], true, err);
+  auto vk = vkrobo::create_vulkan_backend(franka, argv[4], vkrobo_test::enable_vulkan_validation(), err);
   require(vk != nullptr, "create_vulkan_backend failed: " + err);
   test_5d_dynamics_spd_and_fd("Vulkan", *vk, franka);
   test_5e_optimizers_legacy("Vulkan", *vk, franka);

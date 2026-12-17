@@ -10,6 +10,7 @@
 //   7. planner_ik_model_test.cpp
 //   8. C ABI golden & error contract test (api.h / c_api.cpp)
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -1106,7 +1107,7 @@ int main(int argc, char** argv) {
 
   // Vulkan backend with VK_LAYER_KHRONOS_validation
   {
-    auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, /*enable_validation=*/true, err);
+    auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
     if (!vk) {
       std::cerr << "[FAIL] create_vulkan_backend: " << err << "\n";
       return 1;

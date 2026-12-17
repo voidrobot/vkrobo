@@ -21,6 +21,7 @@
 //   - ik_shared_model_test.cpp / ik_parallelism_test.cpp (shared backend/artifact repeated solves)
 
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -970,7 +971,7 @@ int main(int argc, char** argv) {
   ok &= test_ik_shared_model_repeated("CPU", art, *cpu);
 
 #if defined(VKROBO_HAS_VULKAN) && VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(art, argv[2], true, err);
+  auto vk = vkrobo::create_vulkan_backend(art, argv[2], vkrobo_test::enable_vulkan_validation(), err);
   if (!vk || vk->kind() != vkrobo::BackendKind::kVulkan) {
     std::fprintf(stderr, "Failed to create Vulkan backend: %s\n", err.c_str());
     return 1;

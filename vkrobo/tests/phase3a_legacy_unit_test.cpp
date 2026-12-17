@@ -12,6 +12,7 @@
 //   9. trajopt_parallelism_test.cpp
 //  10. waypoints_test.cpp (Part 2: TrajOpt waypoints, outer_iterations, rejection rules)
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -925,7 +926,7 @@ int main(int argc, char** argv) {
   if (!run_all("CPU", artifact, *cpu)) return 1;
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(artifact, argv[3], true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, argv[3], vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::fprintf(stderr, "FAIL: create_vulkan_backend: %s\n", err.c_str());
     return 1;

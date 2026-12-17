@@ -8,10 +8,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(VKROBO_HAS_VULKAN) && VKROBO_HAS_VULKAN
@@ -417,6 +420,15 @@ class VulkanBackend final : public ComputeBackend {
     if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, 1u, 1u, 1u, 1u, err)) return false;
     if (!ensure_batch_workspace(1, err)) return false;
     if (!ensure_ik_workspace(1, 1, std::max(artifact_.num_dof, 1), 1, 1, err)) return false;
+    // Optional CPU/Vulkan hybrid dispatch threshold for small 1D control/rollout batches.
+    // Defaults to 0 (100% pure GPU shader execution) so golden/parity tests always exercise Vulkan shaders.
+    if (const char* env_h = std::getenv("VKROBO_HYBRID_MIN_ELEMENTS")) {
+      const long v = std::strtol(env_h, nullptr, 10);
+      if (v > 0) {
+        hybrid_min_elements_ = static_cast<std::size_t>(v);
+        cpu_hybrid_ = create_cpu_backend(artifact_);
+      }
+    }
     return true;
   }
 
@@ -424,6 +436,199 @@ class VulkanBackend final : public ComputeBackend {
   std::string device_name() const override { return device_name_; }
   std::uint32_t validation_error_count() const noexcept override {
     return validation_errors_.load(std::memory_order_relaxed);
+  }
+
+  bool compute_fk_collision_fused(
+      const std::vector<float>& q_batch,
+      const SceneRuntime* scene_rt,
+      const FusedFkCollisionParams& params,
+      FusedFkCollisionOutput& out,
+      std::string& err) override {
+    const std::int32_t total_states = params.swept ? (params.batch_size * params.horizon) : params.batch_size;
+    const std::size_t ts = static_cast<std::size_t>(total_states);
+    const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
+    const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
+    const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
+    const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
+    if (total_states <= 0 || params.batch_size <= 0 || params.horizon <= 0 ||
+        q_batch.size() != ts * D) {
+      err = "Invalid q_batch or batch/horizon for Vulkan compute_fk_collision_fused";
+      return false;
+    }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ && ts * S < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_fk_collision_fused(q_batch, scene_rt, params, out, err);
+    }
+
+    const bool do_self = params.check_self_collision && params.self_collision_weight > 0.0f;
+    const bool do_world = params.check_world_collision && scene_rt != nullptr && params.world_collision_weight > 0.0f;
+    if (do_self && artifact_.num_spheres > TargetLimits::kMaxSelfCollisionSpheres) {
+      err = "num_spheres exceeds shader shared memory limit (256) in compute_fk_collision_fused";
+      return false;
+    }
+    if (do_world) {
+      if (!std::isfinite(params.world_activation_distance) || params.world_activation_distance < 0.0f) {
+        err = "Invalid world_activation_distance in compute_fk_collision_fused";
+        return false;
+      }
+      if (!params.sphere_collision_mask.empty() && params.sphere_collision_mask.size() != S) {
+        err = "sphere_collision_mask size mismatch in compute_fk_collision_fused";
+        return false;
+      }
+      if (params.swept && params.enable_speed_metric &&
+          (params.speed_dt.empty() || !std::isfinite(params.speed_dt[0]) || params.speed_dt[0] <= 0.0f)) {
+        err = "finite positive speed_dt required when swept && enable_speed_metric";
+        return false;
+      }
+    }
+
+    if (!ensure_batch_workspace(total_states, err)) return false;
+    if (do_world) {
+      if (!sync_scene(*scene_rt, err)) return false;
+      upload_sphere_mask(params.sphere_collision_mask);
+      if (params.swept) {
+        const float dt0 = params.enable_speed_metric ? params.speed_dt[0] : 1.0f;
+        safe_memcpy(ws_swept_speed_dt_.mapped, &dt0, sizeof(float));
+      }
+    }
+
+    safe_memcpy(ws_q_.mapped, q_batch.data(), q_batch.size() * sizeof(float));
+    if (do_world && do_self) {
+      // Scene collision will accumulate onto ws_grad_spheres_ (populated by self_collision)
+      // and onto ws_scene_dist_ (must start at zero).
+      std::memset(ws_scene_dist_.mapped, 0, ts * sizeof(float));
+    } else if (!do_self && !do_world && (params.run_kinematics_backward || params.export_grad_spheres)) {
+      std::memset(ws_grad_spheres_.mapped, 0, ts * S * 4u * sizeof(float));
+    }
+    if (params.run_kinematics_backward) {
+      std::memset(ws_grad_tool_pos_.mapped, 0, ts * T * 3u * sizeof(float));
+      std::memset(ws_grad_tool_quat_.mapped, 0, ts * T * 4u * sizeof(float));
+    }
+
+    if (!begin_cmd(err)) return false;
+
+    // 1. Forward Kinematics
+    {
+      const KinematicsPushConstants pc{
+          total_states, artifact_.num_links, artifact_.num_dof, artifact_.num_tool_frames, artifact_.num_spheres};
+      const std::uint32_t gx =
+          (static_cast<std::uint32_t>(total_states) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+          TargetLimits::kPreferredWorkGroupSizeX;
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.layout, 0, 1, &kin_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, kin_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+      vkCmdDispatch(cmd_, gx, 1, 1);
+    }
+
+    // 2. Self Collision (writes ws_sc_dist_ and initializes ws_grad_spheres_)
+    if (do_self) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const SelfCollisionPushConstants pc{
+          total_states, artifact_.num_spheres, artifact_.num_self_collision_pairs,
+          static_cast<std::uint32_t>(params.self_collision_mode), params.self_collision_weight};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.layout, 0, 1, &sc_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, sc_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+    }
+
+    // 3. Scene Collision (Static or Swept; accumulates onto ws_grad_spheres_ if do_self)
+    if (do_world) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const SceneData& sc = scene_rt->data();
+      const std::uint32_t acc_flag = do_self ? 1u : 0u;
+      if (params.swept) {
+        const std::uint32_t flags = acc_flag | 2u | (params.enable_speed_metric ? 4u : 0u);
+        const SceneCollisionSweptPushConstants pc{
+            params.batch_size, params.horizon, artifact_.num_spheres,
+            static_cast<std::int32_t>(sc.cuboids.size()),
+            static_cast<std::int32_t>(sc.capsules.size()),
+            static_cast<std::int32_t>(sc.cylinders.size()),
+            static_cast<std::int32_t>(sc.voxel_grids.size()),
+            flags, params.world_collision_weight, params.world_activation_distance};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.layout, 0, 1, &scene_swept_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, scene_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+        if (!sc.meshes.empty()) {
+          cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          const SceneMeshCollisionSweptPushConstants mpc{
+              params.batch_size, params.horizon, artifact_.num_spheres,
+              static_cast<std::int32_t>(sc.meshes.size()),
+              flags | 1u, params.world_collision_weight, params.world_activation_distance};
+          vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.pipeline);
+          vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.layout, 0, 1, &scene_mesh_swept_pipe_.dset, 0, nullptr);
+          vkCmdPushConstants(cmd_, scene_mesh_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+          vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+        }
+      } else {
+        const std::uint32_t flags = acc_flag | 2u;
+        const SceneCollisionPushConstants pc{
+            total_states, artifact_.num_spheres,
+            static_cast<std::int32_t>(sc.cuboids.size()),
+            static_cast<std::int32_t>(sc.capsules.size()),
+            static_cast<std::int32_t>(sc.cylinders.size()),
+            static_cast<std::int32_t>(sc.voxel_grids.size()),
+            flags, params.world_collision_weight, params.world_activation_distance};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+        if (!sc.meshes.empty()) {
+          cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          const SceneMeshCollisionPushConstants mpc{
+              total_states, artifact_.num_spheres,
+              static_cast<std::int32_t>(sc.meshes.size()),
+              flags | 1u, params.world_collision_weight, params.world_activation_distance};
+          vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+          vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+          vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+          vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+        }
+      }
+    }
+
+    // 4. Optional Kinematics Backward (reads GPU-resident ws_cumul_ and ws_grad_spheres_)
+    if (params.run_kinematics_backward) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const KinematicsBackwardPushConstants pc{
+          total_states, artifact_.num_links, artifact_.num_dof,
+          artifact_.num_tool_frames, artifact_.num_spheres, artifact_.influence_word_count};
+      const std::uint32_t gx =
+          (static_cast<std::uint32_t>(total_states) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+          TargetLimits::kPreferredWorkGroupSizeX;
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.layout, 0, 1, &kin_bwd_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, kin_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+      vkCmdDispatch(cmd_, gx, 1, 1);
+    }
+
+    if (!submit_and_wait(err)) return false;
+
+    out.self_distances.assign(ts, 0.0f);
+    if (do_self) safe_memcpy(out.self_distances.data(), ws_sc_dist_.mapped, ts * sizeof(float));
+    out.world_distances.assign(ts, 0.0f);
+    if (do_world) safe_memcpy(out.world_distances.data(), ws_scene_dist_.mapped, ts * sizeof(float));
+    if (params.export_grad_spheres) {
+      out.grad_spheres.resize(ts * S * 4u);
+      safe_memcpy(out.grad_spheres.data(), ws_grad_spheres_.mapped, out.grad_spheres.size() * sizeof(float));
+    }
+    if (params.run_kinematics_backward) {
+      out.grad_q.resize(ts * D);
+      safe_memcpy(out.grad_q.data(), ws_grad_q_.mapped, out.grad_q.size() * sizeof(float));
+    }
+    if (params.export_fk) {
+      out.fk.tool_positions.resize(ts * T * 3u);
+      out.fk.tool_quaternions_wxyz.resize(ts * T * 4u);
+      out.fk.tool_jacobians.resize(ts * T * 6u * D);
+      out.fk.robot_spheres.resize(ts * S * 4u);
+      out.fk.cumul_transforms.resize(ts * L * 12u);
+      safe_memcpy(out.fk.tool_positions.data(), ws_tool_pos_.mapped, out.fk.tool_positions.size() * sizeof(float));
+      safe_memcpy(out.fk.tool_quaternions_wxyz.data(), ws_tool_quat_.mapped, out.fk.tool_quaternions_wxyz.size() * sizeof(float));
+      safe_memcpy(out.fk.tool_jacobians.data(), ws_jac_.mapped, out.fk.tool_jacobians.size() * sizeof(float));
+      safe_memcpy(out.fk.robot_spheres.data(), ws_spheres_.mapped, out.fk.robot_spheres.size() * sizeof(float));
+      safe_memcpy(out.fk.cumul_transforms.data(), ws_cumul_.mapped, out.fk.cumul_transforms.size() * sizeof(float));
+    }
+    return true;
   }
 
   bool compute_kinematics(
@@ -1005,6 +1210,11 @@ class VulkanBackend final : public ComputeBackend {
       err = "Invalid dimensions for Vulkan compute_line_search_step";
       return false;
     }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(opt_dim) * static_cast<std::size_t>(K) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_line_search_step(
+          search_cost, search_action, search_gradient, step_direction, batch_size, opt_dim, params, state, err);
+    }
     const std::size_t B = static_cast<std::size_t>(batch_size);
     const std::size_t D = static_cast<std::size_t>(opt_dim);
     const std::size_t BK = B * static_cast<std::size_t>(K);
@@ -1098,6 +1308,11 @@ class VulkanBackend final : public ComputeBackend {
         K <= 0 || K > TargetLimits::kMaxLineSearchProbes) {
       err = "Invalid dimensions for Vulkan compute_lbfgs_step";
       return false;
+    }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(opt_dim) * static_cast<std::size_t>(M) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_lbfgs_step(
+          q, grad_q, curvature_update_allowed, line_search_status, beta, batch_size, opt_dim, params, state, err);
     }
     const std::size_t B = static_cast<std::size_t>(batch_size);
     const std::size_t D = static_cast<std::size_t>(opt_dim);
@@ -1423,6 +1638,12 @@ class VulkanBackend final : public ComputeBackend {
       err = "Vulkan compute_bspline_forward: invalid dimensions or unsupported degree";
       return false;
     }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ &&
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(H) * static_cast<std::size_t>(D) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_bspline_forward(
+          u_knots, start_pos, start_vel, start_acc, start_jerk,
+          goal_pos, goal_vel, goal_acc, goal_jerk, start_idx, goal_idx, traj_dt, use_implicit_goal, params, out, err);
+    }
     const std::size_t expected_u = static_cast<std::size_t>(B) * K * D;
     if (u_knots.size() != expected_u || start_idx.size() != static_cast<std::size_t>(B) ||
         goal_idx.size() != static_cast<std::size_t>(B) ||
@@ -1540,6 +1761,11 @@ class VulkanBackend final : public ComputeBackend {
         traj_dt.empty() || use_implicit_goal.empty()) {
       err = "Vulkan compute_bspline_backward: invalid dimensions";
       return false;
+    }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ && state_sz < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_bspline_backward(
+          grad_pos, grad_vel, grad_acc, grad_jerk, coll_joint_grad,
+          effort_grad_pos, effort_grad_vel, effort_grad_acc, traj_dt, dt_idx, use_implicit_goal, params, out, err);
     }
     for (std::int32_t b = 0; b < B; ++b) {
       if (dt_idx[b] < 0 || static_cast<std::size_t>(dt_idx[b]) >= traj_dt.size() ||
@@ -1732,6 +1958,10 @@ class VulkanBackend final : public ComputeBackend {
       err = "Vulkan compute_cspace_state_cost: artifact missing dynamics/bounds extension";
       return false;
     }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ && total < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_cspace_state_cost(
+          pos, vel, acc, jerk, effort, state_dt, target_joint_pos, target_idx, params, out, err);
+    }
     if (params.compute_effort && effort.size() != total) {
       err = "Vulkan compute_cspace_state_cost: effort buffer size mismatch";
       return false;
@@ -1920,10 +2150,14 @@ class VulkanBackend final : public ComputeBackend {
     artifact_.link_inertias = link_inertias;
     artifact_.has_dynamics = true;
     if (p3_link_masses_com_.mapped == nullptr || p3_link_inertias_.mapped == nullptr) {
-      return upload_dynamics_buffers(err);
+      if (!upload_dynamics_buffers(err)) return false;
+    } else {
+      std::memcpy(p3_link_masses_com_.mapped, link_masses_com.data(), link_masses_com.size() * sizeof(float));
+      std::memcpy(p3_link_inertias_.mapped, link_inertias.data(), link_inertias.size() * sizeof(float));
     }
-    std::memcpy(p3_link_masses_com_.mapped, link_masses_com.data(), link_masses_com.size() * sizeof(float));
-    std::memcpy(p3_link_inertias_.mapped, link_inertias.data(), link_inertias.size() * sizeof(float));
+    if (cpu_hybrid_) {
+      if (!cpu_hybrid_->update_dynamics_inertial(link_masses_com, link_inertias, err)) return false;
+    }
     return true;
   }
 
@@ -1942,6 +2176,9 @@ class VulkanBackend final : public ComputeBackend {
         return false;
       }
       std::memcpy(buf_link_spheres_.mapped, link_spheres.data(), link_spheres.size() * sizeof(float));
+    }
+    if (cpu_hybrid_) {
+      if (!cpu_hybrid_->update_link_spheres(link_spheres, err)) return false;
     }
     return true;
   }
@@ -1963,6 +2200,12 @@ class VulkanBackend final : public ComputeBackend {
         cspace_cost.size() != static_cast<std::size_t>(batch_size) * horizon * D) {
       err = "Vulkan compute_trajopt_cost_reduce: invalid dimensions";
       return false;
+    }
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(horizon) * static_cast<std::size_t>(D) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_trajopt_cost_reduce(
+          cspace_cost, world_coll_cost, self_coll_cost, pose_pos_cost, pose_rot_cost,
+          batch_size, horizon, num_tool_frames, use_pose, out_total_cost, err);
     }
     const bool use_world = !world_coll_cost.empty();
     const bool use_self = !self_coll_cost.empty();
@@ -2646,19 +2889,27 @@ class VulkanBackend final : public ComputeBackend {
     return true;
   }
 
-  std::int32_t find_memory_type(std::uint32_t type_bits, VkMemoryPropertyFlags required, VkMemoryPropertyFlags preferred) const {
+  std::int32_t find_memory_type(
+      std::uint32_t type_bits,
+      VkMemoryPropertyFlags required,
+      VkMemoryPropertyFlags preferred,
+      VkMemoryPropertyFlags secondary_preferred = 0) const {
     VkPhysicalDeviceMemoryProperties mem_props{};
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &mem_props);
+    std::int32_t secondary = -1;
     std::int32_t fallback = -1;
     for (std::uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
       if ((type_bits & (1u << i)) == 0) continue;
       const VkMemoryPropertyFlags flags = mem_props.memoryTypes[i].propertyFlags;
       if ((flags & required) == required) {
         if ((flags & preferred) == preferred) return static_cast<std::int32_t>(i);
+        if (secondary_preferred != 0 && secondary < 0 && (flags & secondary_preferred) == secondary_preferred) {
+          secondary = static_cast<std::int32_t>(i);
+        }
         if (fallback < 0) fallback = static_cast<std::int32_t>(i);
       }
     }
-    return fallback;
+    return (secondary >= 0) ? secondary : fallback;
   }
 
   bool create_storage_buffer(std::size_t byte_size, const void* initial_data, VkBufferHandle& out, std::string& err) {
@@ -2680,9 +2931,13 @@ class VulkanBackend final : public ComputeBackend {
 
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, out.buffer, &req);
+    // Prefer UMA DEVICE_LOCAL | HOST_CACHED (Adreno A623 type[1]) for fast zero-copy CPU readback,
+    // falling back to DEVICE_LOCAL, then any HOST_VISIBLE | HOST_COHERENT type.
+    const VkMemoryPropertyFlags req_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const std::int32_t mem_idx = find_memory_type(
-        req.memoryTypeBits,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        req.memoryTypeBits, req_flags,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (mem_idx < 0) {
       err = "Failed to find HOST_VISIBLE | HOST_COHERENT memory type";
@@ -2721,6 +2976,7 @@ class VulkanBackend final : public ComputeBackend {
       h.mapped = nullptr;
     }
     if (h.buffer != VK_NULL_HANDLE) {
+      dset_cache_.clear();
       vkDestroyBuffer(device_, h.buffer, nullptr);
       h.buffer = VK_NULL_HANDLE;
     }
@@ -2762,9 +3018,23 @@ class VulkanBackend final : public ComputeBackend {
   }
 
   void update_dset(VkDescriptorSet dset, const std::vector<VkBufferHandle*>& buffers) {
+    auto& cached = dset_cache_[dset];
+    bool unchanged = (cached.size() == buffers.size());
+    if (unchanged) {
+      for (std::size_t i = 0; i < buffers.size(); ++i) {
+        if (cached[i].first != buffers[i]->buffer || cached[i].second != buffers[i]->size) {
+          unchanged = false;
+          break;
+        }
+      }
+    }
+    if (unchanged) return;
+
+    cached.resize(buffers.size());
     std::vector<VkDescriptorBufferInfo> infos(buffers.size());
     std::vector<VkWriteDescriptorSet> writes(buffers.size());
     for (std::size_t i = 0; i < buffers.size(); ++i) {
+      cached[i] = {buffers[i]->buffer, buffers[i]->size};
       infos[i].buffer = buffers[i]->buffer;
       infos[i].offset = 0;
       infos[i].range = buffers[i]->size;
@@ -3358,6 +3628,9 @@ class VulkanBackend final : public ComputeBackend {
   VkBufferHandle ws_grad_tool_pos_{};
   VkBufferHandle ws_grad_tool_quat_{};
   VkBufferHandle ws_grad_q_{};
+  std::unordered_map<VkDescriptorSet, std::vector<std::pair<VkBuffer, VkDeviceSize>>> dset_cache_;
+  std::size_t hybrid_min_elements_ = 0;
+  std::unique_ptr<ComputeBackend> cpu_hybrid_;
   VkBufferHandle ws_swept_speed_dt_{};
   VkBufferHandle ws_sphere_mask_{};
 

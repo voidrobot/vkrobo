@@ -1,4 +1,5 @@
 #include <cmath>
+#include "test_vulkan_env.h"
 #include <iostream>
 #include <memory>
 #include <string>
@@ -230,7 +231,7 @@ int main(int argc, char** argv) {
   std::string err;
   require(vkrobo::load_robot_artifact(argv[1], artifact, err),
           "load_robot_artifact failed: " + err);
-  auto vk = vkrobo::create_vulkan_backend(artifact, argv[2], true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, argv[2], vkrobo_test::enable_vulkan_validation(), err);
   require(vk != nullptr, "Failed to create Vulkan backend: " + err);
   test_morphit_sphere_fit("Vulkan", vk.get());
 

@@ -6,6 +6,7 @@
 //   2. MPC 4-candidate B-Spline forward + C-Space state cost (retime_weights=false) + backward grad_knots
 //   3. Swept World Collision (speed_metric=false and speed_metric=true) distances & sphere gradients
 #include <cmath>
+#include "test_vulkan_env.h"
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -265,7 +266,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, true, err);
+  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::cerr << "create_vulkan_backend failed: " << err << "\n";
     return 1;

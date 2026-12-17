@@ -6,6 +6,7 @@
 //   Suite 3: MotionRetargeter (Franka IK & MPC sequence + Dual-UR10e 12-DOF 2-tool-frame IK sequence)
 //   Suite 4: Dual-Arm (dual_ur10e, 12 DOF, 2 tool frames) FK, Self-Collision, Multi-Tool IK, MotionPlanner, MPC
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -399,7 +400,7 @@ int main(int argc, char** argv) {
 
   // Vulkan Backend (with Validation Layers)
   {
-    auto vk_f = vkrobo::create_vulkan_backend(franka, spirv_dir, true, err);
+    auto vk_f = vkrobo::create_vulkan_backend(franka, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
     if (!vk_f) {
       std::cerr << "Vulkan franka init failed: " << err << "\n";
       return 1;
@@ -408,7 +409,7 @@ int main(int argc, char** argv) {
     if (!run_suite3_retargeter(franka, *vk_f, "Vulkan")) return 1;
     if (vk_f->validation_error_count() != 0u) return 1;
 
-    auto vk_d = vkrobo::create_vulkan_backend(dual_art, spirv_dir, true, err);
+    auto vk_d = vkrobo::create_vulkan_backend(dual_art, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
     if (!vk_d) {
       std::cerr << "Vulkan dual_ur10e init failed: " << err << "\n";
       return 1;

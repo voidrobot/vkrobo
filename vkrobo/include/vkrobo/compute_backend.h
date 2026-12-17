@@ -358,6 +358,113 @@ class ComputeBackend {
       std::vector<float>& out_grad_qd,             // [batch_size * num_dof]
       std::vector<float>& out_grad_qdd,            // [batch_size * num_dof]
       std::string& error_out) = 0;
+
+  // --- Phase 6: GPU-Resident Fused FK + Self/Scene(Static or Swept) Collision (+ Optional Kinematics Backward) ---
+  struct FusedFkCollisionParams {
+    std::int32_t batch_size = 1;       // Number of trajectories (B) when swept, or total states when !swept
+    std::int32_t horizon = 1;          // Horizon (H) when swept, 1 when !swept
+    bool swept = false;
+    bool enable_speed_metric = false;
+    std::vector<float> speed_dt;       // [B] when swept && enable_speed_metric
+    bool check_self_collision = false;
+    float self_collision_weight = 0.0f;
+    SelfCollisionMode self_collision_mode = SelfCollisionMode::kSum;
+    bool check_world_collision = false;
+    float world_collision_weight = 0.0f;
+    float world_activation_distance = 0.0f;
+    std::vector<std::uint32_t> sphere_collision_mask;
+    bool run_kinematics_backward = false;  // When true, fuses kinematics_backward (zero tool pose grads)
+    bool export_fk = false;                // When true, populates out.fk (needed for pose cost or final output)
+    bool export_grad_spheres = false;      // When true, populates out.grad_spheres (needed when pose cost runs on CPU)
+  };
+
+  struct FusedFkCollisionOutput {
+    std::vector<float> self_distances;     // [total_states]
+    std::vector<float> world_distances;    // [total_states]
+    std::vector<float> grad_spheres;       // [total_states * S * 4] when export_grad_spheres
+    std::vector<float> grad_q;             // [total_states * D] when run_kinematics_backward
+    KinematicsOutput fk;                   // populated when export_fk
+  };
+
+  virtual bool compute_fk_collision_fused(
+      const std::vector<float>& q_batch,
+      const SceneRuntime* scene_rt,
+      const FusedFkCollisionParams& params,
+      FusedFkCollisionOutput& out,
+      std::string& error_out) {
+    if (params.batch_size <= 0 || params.horizon <= 0) {
+      error_out = "Invalid batch_size or horizon for compute_fk_collision_fused";
+      return false;
+    }
+    const std::int32_t total_states = params.swept ? (params.batch_size * params.horizon) : params.batch_size;
+    KinematicsOutput fk_local;
+    KinematicsOutput& fk = params.export_fk ? out.fk : fk_local;
+    if (!compute_kinematics(q_batch, total_states, fk, error_out)) return false;
+
+    const std::size_t ts = static_cast<std::size_t>(total_states);
+    out.self_distances.assign(ts, 0.0f);
+    out.world_distances.assign(ts, 0.0f);
+    const std::size_t sph_grad_sz = fk.robot_spheres.size();
+    std::vector<float> gs_local;
+    std::vector<float>& gs = params.export_grad_spheres ? out.grad_spheres : gs_local;
+    const bool need_gs = params.run_kinematics_backward || params.export_grad_spheres;
+    if (need_gs) gs.assign(sph_grad_sz, 0.0f);
+
+    if (params.check_self_collision && params.self_collision_weight > 0.0f) {
+      SelfCollisionOutput sc;
+      if (!compute_self_collision(fk.robot_spheres, total_states, params.self_collision_weight,
+                                  params.self_collision_mode, sc, error_out)) {
+        return false;
+      }
+      out.self_distances = std::move(sc.distances);
+      if (need_gs) {
+        for (std::size_t i = 0; i < sph_grad_sz; ++i) gs[i] += sc.sphere_gradients[i];
+      }
+    }
+
+    if (params.check_world_collision && scene_rt != nullptr && params.world_collision_weight > 0.0f) {
+      SceneCollisionOutput wc;
+      if (params.swept) {
+        SweptSceneCollisionOptions opt;
+        opt.sum_distance = true;
+        opt.accumulate = false;
+        opt.enable_speed_metric = params.enable_speed_metric;
+        opt.sphere_collision_mask = params.sphere_collision_mask;
+        opt.speed_dt = params.speed_dt;
+        if (!compute_scene_collision_swept(fk.robot_spheres, params.batch_size, params.horizon, *scene_rt,
+                                           params.world_collision_weight, params.world_activation_distance,
+                                           opt, wc, error_out)) {
+          return false;
+        }
+      } else {
+        SceneCollisionOptions opt;
+        opt.sum_distance = true;
+        opt.accumulate = false;
+        opt.sphere_collision_mask = params.sphere_collision_mask;
+        if (!compute_scene_collision(fk.robot_spheres, total_states, *scene_rt,
+                                     params.world_collision_weight, params.world_activation_distance,
+                                     opt, wc, error_out)) {
+          return false;
+        }
+      }
+      out.world_distances = std::move(wc.distances);
+      if (need_gs) {
+        for (std::size_t i = 0; i < sph_grad_sz; ++i) gs[i] += wc.sphere_gradients[i];
+      }
+    }
+
+    if (params.run_kinematics_backward) {
+      const std::size_t T = fk.tool_positions.size() / (ts * 3u);
+      std::vector<float> zero_tp(ts * T * 3u, 0.0f);
+      std::vector<float> zero_tq(ts * T * 4u, 0.0f);
+      KinematicsBackwardOutput kb;
+      if (!compute_kinematics_backward(fk.cumul_transforms, gs, zero_tp, zero_tq, total_states, kb, error_out)) {
+        return false;
+      }
+      out.grad_q = std::move(kb.grad_q);
+    }
+    return true;
+  }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(const RobotArtifact& artifact);

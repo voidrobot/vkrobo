@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
 // SPDX-License-Identifier: Apache-2.0
 #include <cmath>
+#include "test_vulkan_env.h"
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -260,7 +261,7 @@ int main(int argc, char** argv) {
   if (!check_backend_golden("CPU", *cpu, argv[2])) return 1;
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(artifact, argv[3], true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, argv[3], vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::cerr << "create_vulkan_backend failed: " << err << "\n";
     return 1;

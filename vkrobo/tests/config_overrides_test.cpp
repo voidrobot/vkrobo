@@ -4,6 +4,7 @@
 // uses distinct primes without wrapping, and invalid Config values are rejected.
 
 #include <cmath>
+#include "test_vulkan_env.h"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -94,7 +95,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   auto cpu = vkrobo::create_cpu_backend(art);
-  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, true, err);
+  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
   check(vk != nullptr, "Vulkan backend initialized with validation layer");
 
   const int D = art.num_dof;

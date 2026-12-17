@@ -14,6 +14,7 @@
 //          test_sphere_fit.py (MorphIt weight sensitivity, clip_plane vs negative control, num_spheres=1, empty mesh)
 
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -488,7 +489,7 @@ int main(int argc, char** argv) {
   test_5g_control_and_morphit_legacy("CPU", nullptr);
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(franka, argv[2], true, err);
+  auto vk = vkrobo::create_vulkan_backend(franka, argv[2], vkrobo_test::enable_vulkan_validation(), err);
   require(vk != nullptr, "create_vulkan_backend failed: " + err);
   test_5f_prm_and_projector_legacy("Vulkan", *vk, franka);
   test_5g_control_and_morphit_legacy("Vulkan", vk.get());

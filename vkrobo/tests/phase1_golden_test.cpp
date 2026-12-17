@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
 // SPDX-License-Identifier: Apache-2.0
 #include <cmath>
+#include "test_vulkan_env.h"
 #include <cstddef>
 #include <cstdio>
 #include <fstream>
@@ -246,7 +247,7 @@ int main(int argc, char** argv) {
   bool ok = run_backend_suite(*cpu, artifact, golden_dir, cpu_rollout);
 
 #if defined(VKROBO_HAS_VULKAN) && VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(artifact, spirv_dir, /*enable_validation=*/true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::fprintf(stderr, "Failed to initialize Vulkan backend: %s\n", err.c_str());
     return 1;

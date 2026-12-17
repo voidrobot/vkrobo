@@ -903,59 +903,44 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
       return false;
     }
 
-    // FK + Self/World Collision + Pose Cost
-    KinematicsOutput fk;
-    if (!backend_.compute_kinematics(bs.position, M * H, fk, error_out)) return false;
-
-    std::vector<float> self_coll_cost(static_cast<std::size_t>(M) * H, 0.0f);
-    std::vector<float> world_coll_cost(static_cast<std::size_t>(M) * H, 0.0f);
-    std::vector<float> grad_spheres(static_cast<std::size_t>(M) * H * artifact_.num_spheres * 4u, 0.0f);
-
-    if (config_.check_self_collision) {
-      SelfCollisionOutput sc;
-      const float sc_w = config_.self_collision_weight / static_cast<float>(config_.interpolation_steps);
-      if (!backend_.compute_self_collision(fk.robot_spheres, M * H, sc_w, SelfCollisionMode::kSum, sc, error_out)) {
-        return false;
-      }
-      self_coll_cost = std::move(sc.distances);
-      if (need_grad) {
-        for (std::size_t i = 0; i < grad_spheres.size(); ++i) grad_spheres[i] += sc.sphere_gradients[i];
-      }
-    }
-
+    // Fused FK + Self/World Collision (+ Kinematics Backward when !use_pose && need_grad)
     auto scene_has_obs = [](const SceneRuntime* s) {
-    if (s == nullptr) return false;
-    const auto& d = s->data();
-    return !d.cuboids.empty() || !d.capsules.empty() || !d.cylinders.empty() || !d.voxel_grids.empty();
-  };
-  if (scene_has_obs(scene_)) {
-      SceneCollisionOptions sopt;
-      sopt.sum_distance = true;
-      sopt.accumulate = false;
-      sopt.sphere_collision_mask = active_sphere_collision_mask();
-      SceneCollisionOutput wc;
-      if (!backend_.compute_scene_collision(fk.robot_spheres, M * H, *scene_, config_.world_collision_weight, world_eta, sopt, wc, error_out)) {
-        return false;
-      }
-      world_coll_cost = std::move(wc.distances);
-      if (need_grad) {
-        for (std::size_t i = 0; i < grad_spheres.size(); ++i) grad_spheres[i] += wc.sphere_gradients[i];
-      }
+      if (s == nullptr) return false;
+      const auto& d = s->data();
+      return !d.cuboids.empty() || !d.capsules.empty() || !d.cylinders.empty() || !d.voxel_grids.empty() || !d.meshes.empty();
+    };
+    const bool use_pose = (path_settings.mode != ToolPathMode::kDisabled);
+    ComputeBackend::FusedFkCollisionParams fkp;
+    fkp.batch_size = M * H;
+    fkp.horizon = 1;
+    fkp.swept = false;
+    fkp.check_self_collision = config_.check_self_collision;
+    fkp.self_collision_weight = config_.self_collision_weight / static_cast<float>(config_.interpolation_steps);
+    fkp.self_collision_mode = SelfCollisionMode::kSum;
+    fkp.check_world_collision = scene_has_obs(scene_);
+    fkp.world_collision_weight = config_.world_collision_weight;
+    fkp.world_activation_distance = world_eta;
+    fkp.sphere_collision_mask = active_sphere_collision_mask();
+    fkp.run_kinematics_backward = (need_grad && !use_pose);
+    fkp.export_fk = (use_pose || out_fk != nullptr);
+    fkp.export_grad_spheres = (need_grad && use_pose);
+
+    ComputeBackend::FusedFkCollisionOutput fk_fused;
+    if (!backend_.compute_fk_collision_fused(bs.position, scene_, fkp, fk_fused, error_out)) {
+      return false;
     }
+    const std::vector<float>& self_coll_cost = fk_fused.self_distances;
+    const std::vector<float>& world_coll_cost = fk_fused.world_distances;
 
     std::vector<float> pose_pos_cost, pose_rot_cost, grad_tool_pos, grad_tool_quat;
-    const bool use_pose = (path_settings.mode != ToolPathMode::kDisabled);
     if (use_pose) {
       eval_trajectory_pose_cost(
-          fk.tool_positions, fk.tool_quaternions_wxyz,
+          fk_fused.fk.tool_positions, fk_fused.fk.tool_quaternions_wxyz,
           ref_tool_pos, ref_tool_quat, path_settings,
           M, H, T,
           config_.tool_pose_running_weight[0], config_.tool_pose_running_weight[1],
           config_.tool_pose_terminal_weight[0], config_.tool_pose_terminal_weight[1],
           pose_pos_cost, pose_rot_cost, grad_tool_pos, grad_tool_quat);
-    } else if (need_grad) {
-      grad_tool_pos.assign(static_cast<std::size_t>(M) * H * T * 3u, 0.0f);
-      grad_tool_quat.assign(static_cast<std::size_t>(M) * H * T * 4u, 0.0f);
     }
 
     if (!backend_.compute_trajopt_cost_reduce(
@@ -975,9 +960,13 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
 
     if (need_grad) {
       KinematicsBackwardOutput kb;
-      if (!backend_.compute_kinematics_backward(
-              fk.cumul_transforms, grad_spheres, grad_tool_pos, grad_tool_quat, M * H, kb, error_out)) {
-        return false;
+      if (use_pose) {
+        if (!backend_.compute_kinematics_backward(
+                fk_fused.fk.cumul_transforms, fk_fused.grad_spheres, grad_tool_pos, grad_tool_quat, M * H, kb, error_out)) {
+          return false;
+        }
+      } else {
+        kb.grad_q = std::move(fk_fused.grad_q);
       }
 
       // Compute effort gradient backpropagation (∂tau/∂q, ∂tau/∂qd, ∂tau/∂qdd)^T * grad_tau
@@ -1067,7 +1056,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     }
 
     if (out_bspline != nullptr) *out_bspline = std::move(bs);
-    if (out_fk != nullptr) *out_fk = std::move(fk);
+    if (out_fk != nullptr) *out_fk = std::move(fk_fused.fk);
     return true;
   };
 

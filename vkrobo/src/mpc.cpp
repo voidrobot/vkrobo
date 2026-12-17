@@ -516,7 +516,6 @@ struct MpcController::Impl final {
     const int K = info_.num_knots;
     const int H = info_.trajectory_steps;
     const int T = info_.num_tool_frames;
-    const int S = model_->artifact().num_spheres;
     const int total_states = B * H;
 
     BSplineForwardParams fparams;
@@ -565,68 +564,52 @@ struct MpcController::Impl final {
       return false;
     }
 
-    // 2. FK on all [B * H] states
-    KinematicsOutput kin_out;
-    if (!backend_.compute_kinematics(bs_out.position, total_states, kin_out, err)) {
+    // 2~5. Fused FK + Swept World Collision + Self Collision (+ Kinematics Backward for C-space)
+    ComputeBackend::FusedFkCollisionParams fkp;
+    fkp.batch_size = B;
+    fkp.horizon = H;
+    fkp.swept = true;
+    fkp.enable_speed_metric = true;
+    fkp.speed_dt = traj_dt_batch;
+    fkp.check_self_collision = (weights_.self_collision_weight > 0.0f);
+    fkp.self_collision_weight = weights_.self_collision_weight;
+    fkp.self_collision_mode = SelfCollisionMode::kMax;
+    fkp.check_world_collision = (scene_ != nullptr && weights_.world_collision_weight > 0.0f);
+    fkp.world_collision_weight = weights_.world_collision_weight;
+    fkp.world_activation_distance = config_.collision_activation_distance;
+    fkp.sphere_collision_mask = model_->sphere_collision_mask();
+    fkp.run_kinematics_backward = !cartesian_;
+    fkp.export_fk = cartesian_;
+    fkp.export_grad_spheres = cartesian_;
+
+    ComputeBackend::FusedFkCollisionOutput fk_fused;
+    if (!backend_.compute_fk_collision_fused(bs_out.position, scene_, fkp, fk_fused, err)) {
       return false;
     }
 
-    // 3. Swept World Collision (with speed metric) & Self Collision
-    std::vector<float> world_dist(static_cast<std::size_t>(total_states), 0.0f);
-    std::vector<float> grad_spheres(static_cast<std::size_t>(total_states) * static_cast<std::size_t>(S) * 4u, 0.0f);
-    if (scene_ != nullptr && weights_.world_collision_weight > 0.0f) {
-      SweptSceneCollisionOptions sw_opts;
-      sw_opts.sum_distance = true;
-      sw_opts.accumulate = false;
-      sw_opts.enable_speed_metric = true;
-      sw_opts.sphere_collision_mask = model_->sphere_collision_mask();
-      sw_opts.speed_dt = traj_dt_batch;
-      SceneCollisionOutput sc_out;
-      if (!backend_.compute_scene_collision_swept(
-              kin_out.robot_spheres, B, H, *scene_,
-              weights_.world_collision_weight, config_.collision_activation_distance,
-              sw_opts, sc_out, err)) {
-        return false;
-      }
-      world_dist = std::move(sc_out.distances);
-      grad_spheres = std::move(sc_out.sphere_gradients);
-    }
-
-    std::vector<float> self_dist(static_cast<std::size_t>(total_states), 0.0f);
-    if (weights_.self_collision_weight > 0.0f) {
-      SelfCollisionOutput self_out;
-      if (!backend_.compute_self_collision(
-              kin_out.robot_spheres, total_states,
-              weights_.self_collision_weight, SelfCollisionMode::kMax, self_out, err)) {
-        return false;
-      }
-      self_dist = std::move(self_out.distances);
-      for (std::size_t i = 0; i < grad_spheres.size(); ++i) {
-        grad_spheres[i] += self_out.sphere_gradients[i];
-      }
-    }
-
-    // 4. Cartesian Pose Cost & Gradients (when cartesian_ == true)
     std::vector<float> pose_pos_cost;
     std::vector<float> pose_rot_cost;
-    std::vector<float> grad_tool_pos(static_cast<std::size_t>(total_states) * static_cast<std::size_t>(T) * 3u, 0.0f);
-    std::vector<float> grad_tool_quat(static_cast<std::size_t>(total_states) * static_cast<std::size_t>(T) * 4u, 0.0f);
-    std::vector<float> ori_dist;
+    std::vector<float> grad_q;
     if (cartesian_) {
+      std::vector<float> grad_tool_pos(static_cast<std::size_t>(total_states) * static_cast<std::size_t>(T) * 3u, 0.0f);
+      std::vector<float> grad_tool_quat(static_cast<std::size_t>(total_states) * static_cast<std::size_t>(T) * 4u, 0.0f);
+      std::vector<float> ori_dist;
       eval_mpc_pose_cost(
-          kin_out.tool_positions, kin_out.tool_quaternions_wxyz,
+          fk_fused.fk.tool_positions, fk_fused.fk.tool_quaternions_wxyz,
           tool_positions_, tool_quaternions_,
           path_direction_, direction_in_goal_frame_, along_direction_weight_,
           config_.tool_pose_weight, B, H, T,
           pose_pos_cost, pose_rot_cost, grad_tool_pos, grad_tool_quat, ori_dist);
-    }
 
-    // 5. Kinematics Backward
-    KinematicsBackwardOutput kb_out;
-    if (!backend_.compute_kinematics_backward(
-            kin_out.cumul_transforms, grad_spheres, grad_tool_pos, grad_tool_quat,
-            total_states, kb_out, err)) {
-      return false;
+      KinematicsBackwardOutput kb_out;
+      if (!backend_.compute_kinematics_backward(
+              fk_fused.fk.cumul_transforms, fk_fused.grad_spheres, grad_tool_pos, grad_tool_quat,
+              total_states, kb_out, err)) {
+        return false;
+      }
+      grad_q = std::move(kb_out.grad_q);
+    } else {
+      grad_q = std::move(fk_fused.grad_q);
     }
 
     // 6. B-Spline Backward
@@ -644,7 +627,7 @@ struct MpcController::Impl final {
     BSplineBackwardOutput bsb_out;
     if (!backend_.compute_bspline_backward(
             c_out.grad_pos, c_out.grad_vel, c_out.grad_acc, c_out.grad_jerk,
-            kb_out.grad_q, empty_f, empty_f, empty_f,
+            grad_q, empty_f, empty_f, empty_f,
             traj_dt_batch, dt_idx, imp_flag, bparams, bsb_out, err)) {
       return false;
     }
@@ -652,7 +635,7 @@ struct MpcController::Impl final {
 
     // 7. Total Cost Reduction
     if (!backend_.compute_trajopt_cost_reduce(
-            c_out.cost, world_dist, self_dist, pose_pos_cost, pose_rot_cost,
+            c_out.cost, fk_fused.world_distances, fk_fused.self_distances, pose_pos_cost, pose_rot_cost,
             B, H, T, cartesian_, out_total_cost, err)) {
       return false;
     }

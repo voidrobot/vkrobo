@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Gate 2 & 3: Phase 3-A CUDA v0.9.0 Golden Fixture Parity Test (CPU & Vulkan).
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -384,7 +385,7 @@ int main(int argc, char** argv) {
   if (!run_suite("CPU", artifact, *cpu, golden_dir)) return 1;
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(artifact, spirv_dir, true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::fprintf(stderr, "FAIL: create_vulkan_backend: %s\n", err.c_str());
     return 1;

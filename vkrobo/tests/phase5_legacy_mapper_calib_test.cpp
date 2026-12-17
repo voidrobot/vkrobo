@@ -10,6 +10,7 @@
 //          seeded & global unseeded Hopf SO(3), non-rigid seed rejection, far no-overlap rejection)
 
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -568,7 +569,7 @@ int main(int argc, char** argv) {
   test_5c_pose_calibration_legacy("CPU", nullptr);
 
 #if VKROBO_HAS_VULKAN
-  auto vk = vkrobo::create_vulkan_backend(artifact, argv[2], true, err);
+  auto vk = vkrobo::create_vulkan_backend(artifact, argv[2], vkrobo_test::enable_vulkan_validation(), err);
   require(vk != nullptr, "create_vulkan_backend failed: " + err);
   test_5a_mesh_collision_legacy("Vulkan", *vk, artifact);
   test_5b_filter_depth_legacy("Vulkan", *vk);

@@ -5,16 +5,172 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace vkrobo {
 namespace {
+
+// Lightweight persistent thread pool for batch-parallel CPU reference kernels (zero external deps).
+class CpuThreadPool {
+ public:
+  CpuThreadPool() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned total = std::min(8u, std::max(1u, hw));
+    num_workers_ = (total > 1u) ? (total - 1u) : 0u;
+    workers_.reserve(num_workers_);
+    for (unsigned w = 0; w < num_workers_; ++w) {
+      workers_.emplace_back([this, w]() { worker_loop(w); });
+    }
+  }
+
+  ~CpuThreadPool() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      ++generation_;
+    }
+    cv_start_.notify_all();
+    for (auto& t : workers_) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+  template <typename Fn>
+  void parallel_for(int count, int min_parallel, Fn&& fn) {
+    if (count <= 0) return;
+    if (num_workers_ == 0u || count < min_parallel) {
+      fn(0, count);
+      return;
+    }
+    bool expected = false;
+    if (!in_use_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+      fn(0, count);
+      return;
+    }
+
+    const int n_threads = std::min(static_cast<int>(num_workers_ + 1u), count);
+    const int n_workers_active = n_threads - 1;
+    std::function<void(int, int)> task = [&](int s, int e) { fn(s, e); };
+    std::exception_ptr worker_exc = nullptr;
+    std::mutex exc_mu;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      current_task_ = &task;
+      current_exc_ = &worker_exc;
+      current_exc_mu_ = &exc_mu;
+      current_count_ = count;
+      current_threads_ = n_threads;
+      remaining_workers_.store(n_workers_active, std::memory_order_relaxed);
+      ++generation_;
+    }
+
+    // RAII guard ensures all workers finish before stack-local `task` is destroyed
+    // and `in_use_` is always released even if the caller slice throws.
+    struct ScopeGuard {
+      CpuThreadPool* pool;
+      ~ScopeGuard() {
+        if (pool->remaining_workers_.load(std::memory_order_acquire) > 0) {
+          std::unique_lock<std::mutex> lk(pool->done_mu_);
+          pool->cv_done_.wait(lk, [&]() {
+            return pool->remaining_workers_.load(std::memory_order_acquire) == 0;
+          });
+        }
+        {
+          std::lock_guard<std::mutex> lk(pool->mu_);
+          pool->current_task_ = nullptr;
+          pool->current_exc_ = nullptr;
+          pool->current_exc_mu_ = nullptr;
+        }
+        pool->in_use_.store(false, std::memory_order_release);
+      }
+    } guard{this};
+
+    cv_start_.notify_all();
+
+    const int c_begin = (count * n_workers_active) / n_threads;
+    fn(c_begin, count);
+
+    if (remaining_workers_.load(std::memory_order_acquire) > 0) {
+      std::unique_lock<std::mutex> lk(done_mu_);
+      cv_done_.wait(lk, [&]() { return remaining_workers_.load(std::memory_order_acquire) == 0; });
+    }
+    if (worker_exc) std::rethrow_exception(worker_exc);
+  }
+
+ private:
+  void worker_loop(unsigned worker_idx) {
+    std::uint64_t seen_gen = 0;
+    for (;;) {
+      std::function<void(int, int)>* task = nullptr;
+      std::exception_ptr* exc_slot = nullptr;
+      std::mutex* exc_mu = nullptr;
+      int count = 0;
+      int n_threads = 1;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_start_.wait(lk, [&]() { return generation_ != seen_gen; });
+        seen_gen = generation_;
+        if (stop_) return;
+        task = current_task_;
+        exc_slot = current_exc_;
+        exc_mu = current_exc_mu_;
+        count = current_count_;
+        n_threads = current_threads_;
+      }
+      if (task != nullptr && static_cast<int>(worker_idx) < n_threads - 1) {
+        const int begin = (count * static_cast<int>(worker_idx)) / n_threads;
+        const int end = (count * static_cast<int>(worker_idx + 1u)) / n_threads;
+        if (begin < end) {
+          try {
+            (*task)(begin, end);
+          } catch (...) {
+            if (exc_slot != nullptr && exc_mu != nullptr) {
+              std::lock_guard<std::mutex> elk(*exc_mu);
+              if (!*exc_slot) *exc_slot = std::current_exception();
+            }
+          }
+        }
+        if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lk(done_mu_);
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  unsigned num_workers_ = 0u;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_start_;
+  std::mutex done_mu_;
+  std::condition_variable cv_done_;
+  std::uint64_t generation_ = 0;
+  bool stop_ = false;
+  std::function<void(int, int)>* current_task_ = nullptr;
+  std::exception_ptr* current_exc_ = nullptr;
+  std::mutex* current_exc_mu_ = nullptr;
+  int current_count_ = 0;
+  int current_threads_ = 1;
+  std::atomic<int> remaining_workers_{0};
+  std::atomic<bool> in_use_{false};
+};
+
+inline CpuThreadPool& cpu_thread_pool() {
+  static CpuThreadPool pool;
+  return pool;
+}
 
 constexpr float kSdfEps = 1.0e-6f;
 
@@ -441,9 +597,9 @@ class CpuBackend final : public ComputeBackend {
     out.robot_spheres.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u, 0.0f);
     out.cumul_transforms.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) * 12u, 0.0f);
 
-    float local_m[12];
-
-    for (int b = 0; b < batch_size; ++b) {
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      float local_m[12];
+      for (int b = b_begin; b < b_end; ++b) {
       const float* q = q_batch.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
       float* cumul = out.cumul_transforms.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
 
@@ -576,7 +732,8 @@ class CpuBackend final : public ComputeBackend {
         out.robot_spheres[out_idx + 2] = lm[8] * lx + lm[9] * ly + lm[10] * lz + lm[11];
         out.robot_spheres[out_idx + 3] = lr;
       }
-    }
+      }
+    });
     return true;
   }
 
@@ -603,10 +760,10 @@ class CpuBackend final : public ComputeBackend {
     }
 
     out.grad_q.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D), 0.0f);
-    std::vector<Vec3> link_moment(static_cast<std::size_t>(L));
-    std::vector<Vec3> link_force(static_cast<std::size_t>(L));
-
-    for (int b = 0; b < batch_size; ++b) {
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      std::vector<Vec3> link_moment(static_cast<std::size_t>(L));
+      std::vector<Vec3> link_force(static_cast<std::size_t>(L));
+      for (int b = b_begin; b < b_end; ++b) {
       const float* cumul = cumul_transforms.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
       std::fill(link_moment.begin(), link_moment.end(), Vec3{0.0f, 0.0f, 0.0f});
       std::fill(link_force.begin(), link_force.end(), Vec3{0.0f, 0.0f, 0.0f});
@@ -712,7 +869,8 @@ class CpuBackend final : public ComputeBackend {
         }
         out.grad_q[static_cast<std::size_t>(b) * static_cast<std::size_t>(D) + static_cast<std::size_t>(j)] = gq;
       }
-    }
+      }
+    });
     return true;
   }
 
@@ -734,11 +892,11 @@ class CpuBackend final : public ComputeBackend {
     out.distances.assign(static_cast<std::size_t>(batch_size), 0.0f);
     out.sphere_gradients.assign(static_cast<std::size_t>(batch_size * S * 4), 0.0f);
 
-    std::vector<Vec4> padded(static_cast<std::size_t>(S));
-    std::vector<float> best_d(static_cast<std::size_t>(S));
-    std::vector<int> best_partner(static_cast<std::size_t>(S));
-
-    for (int b = 0; b < batch_size; ++b) {
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      std::vector<Vec4> padded(static_cast<std::size_t>(S));
+      std::vector<float> best_d(static_cast<std::size_t>(S));
+      std::vector<int> best_partner(static_cast<std::size_t>(S));
+      for (int b = b_begin; b < b_end; ++b) {
       const float* sph_in = robot_spheres.data() + static_cast<std::size_t>(b * S * 4);
       float* grad_out = out.sphere_gradients.data() + static_cast<std::size_t>(b * S * 4);
       for (int s = 0; s < S; ++s) {
@@ -864,7 +1022,8 @@ class CpuBackend final : public ComputeBackend {
         }
         out.distances[static_cast<std::size_t>(b)] = 0.5f * weight * sum_d;
       }
-    }
+      }
+    });
     return true;
   }
 
@@ -917,8 +1076,9 @@ class CpuBackend final : public ComputeBackend {
       return false;
     }
 
-    for (int b = 0; b < batch_size; ++b) {
-      float state_cost_sum = 0.0f;
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      for (int b = b_begin; b < b_end; ++b) {
+        float state_cost_sum = 0.0f;
       for (int s = 0; s < S; ++s) {
         const std::size_t idx = static_cast<std::size_t>(b) * static_cast<std::size_t>(S) + static_cast<std::size_t>(s);
         const float r = robot_spheres[idx * 4u + 3u];
@@ -1004,7 +1164,8 @@ class CpuBackend final : public ComputeBackend {
         out.distances[static_cast<std::size_t>(b)] =
             options.accumulate ? (out.distances[static_cast<std::size_t>(b)] + state_cost_sum) : state_cost_sum;
       }
-    }
+      }
+    });
     return true;
   }
 
@@ -1141,9 +1302,12 @@ class CpuBackend final : public ComputeBackend {
 
     const float speed_dt0 = options.enable_speed_metric ? std::max(options.speed_dt[0], 1.0e-6f) : 1.0f;
 
-    for (int b = 0; b < batch_size; ++b) {
-      for (int h = 0; h < horizon; ++h) {
-        const std::size_t state_idx = static_cast<std::size_t>(b) * static_cast<std::size_t>(horizon) + static_cast<std::size_t>(h);
+    const int total_states_i = static_cast<int>(total_states);
+    cpu_thread_pool().parallel_for(total_states_i, 2048, [&](int s_begin, int s_end) {
+      for (int si = s_begin; si < s_end; ++si) {
+        const int b = si / horizon;
+        const int h = si - b * horizon;
+        const std::size_t state_idx = static_cast<std::size_t>(si);
         const bool has_prev = (h > 0);
         const bool has_next = (h < horizon - 1);
         float state_cost_sum = 0.0f;
@@ -1305,7 +1469,7 @@ class CpuBackend final : public ComputeBackend {
               options.accumulate ? (out.distances[state_idx] + state_cost_sum) : state_cost_sum;
         }
       }
-    }
+    });
     return true;
   }
 

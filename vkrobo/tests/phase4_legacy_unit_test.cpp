@@ -6,6 +6,7 @@
 //   Suite 3: test_mpc_weights.py (C++ binary/policy checks)
 //   Suite 4: mpc_test.cpp (all 8 test groups + FakeQuinticController closed-loop)
 #include <algorithm>
+#include "test_vulkan_env.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -1022,7 +1023,7 @@ int main(int argc, char** argv) {
   if (!run_suite1_continuation(*cpu, art)) return 1;
   if (!run_suite4_mpc_e2e(*cpu, art, "CPU")) return 1;
 
-  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, true, err);
+  auto vk = vkrobo::create_vulkan_backend(art, spirv_dir, vkrobo_test::enable_vulkan_validation(), err);
   if (!vk) {
     std::cerr << "create_vulkan_backend failed: " << err << "\n";
     return 1;
