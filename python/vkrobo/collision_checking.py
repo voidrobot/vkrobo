@@ -21,7 +21,7 @@ class RobotCollisionCheckerCfg:
     robot_config: str | Path | Any = ""
     scene_model: Optional[str | Path | Dict[str, Any] | Scene] = None
     device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
-    collision_activation_distance: float = 0.02
+    collision_activation_distance: float = 0.2
     self_collision_activation_distance: float = 0.0
 
     @classmethod
@@ -30,7 +30,7 @@ class RobotCollisionCheckerCfg:
         robot_config: str | Path,
         scene_model: Optional[str | Path | Dict[str, Any] | Scene] = None,
         device_cfg: Optional[DeviceCfg] = None,
-        collision_activation_distance: float = 0.02,
+        collision_activation_distance: float = 0.2,
         self_collision_activation_distance: float = 0.0,
         **kwargs,
     ) -> "RobotCollisionCheckerCfg":

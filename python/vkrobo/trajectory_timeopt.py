@@ -24,7 +24,7 @@ class TrajectoryTimeOptCfg:
     max_iterations: int = 10
     limit_scale: float = 0.95
     jerk_limit_scale: float = 0.95
-    reference_timing: bool = True
+    reference_timing: bool = False
     gravity: Tuple[float, float, float] = (0.0, 0.0, -9.81)
     use_cuda_graph: bool = False
 
@@ -91,8 +91,6 @@ class TrajectoryTimeOpt:
         dt_arr = None
         if knot_dt is not None:
             dt_arr = as_f32(knot_dt).reshape(-1)
-        elif self.config.reference_timing:
-            dt_arr = np.full((c.shape[0],), 0.1, dtype=np.float32)
 
         raw = self._native.solve(c, s, g, dt_arr)
         js = JointState(

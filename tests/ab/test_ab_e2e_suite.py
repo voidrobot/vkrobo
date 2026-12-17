@@ -304,7 +304,8 @@ def test_ab_03_collision_all_modalities_and_dynamic_update() -> None:
     t0 = time.perf_counter()
     wb, sb = cc_b.get_scene_self_collision_distance_from_joints(q_np)
     t_b = (time.perf_counter() - t0) * 1000.0
-    assert np.allclose(_to_np(wa).reshape(-1), wb.reshape(-1), atol=5e-4)
+    wa_cmp = _to_np(wa).sum(axis=-1).reshape(-1) if _is_curobo_mode() else _to_np(wa).reshape(-1)
+    assert np.allclose(wa_cmp, wb.reshape(-1), atol=5e-4)
     assert np.allclose(_to_np(sa).reshape(-1), sb.reshape(-1), atol=5e-4)
 
     # All obstacle modalities: Cuboid, Sphere, Capsule, Cylinder, Mesh (BVH), VoxelGrid (ESDF)
@@ -345,9 +346,10 @@ def test_ab_03_collision_all_modalities_and_dynamic_update() -> None:
     _sync_a()
     wb2, _ = cc_b.get_scene_self_collision_distance_from_joints(q_np)
     assert float(_to_np(wa2).reshape(-1)[0]) > 0.0 and float(wb2.reshape(-1)[0]) > 0.0
-    assert np.allclose(_to_np(wa2).reshape(-1), wb2.reshape(-1), atol=5e-4)
+    wa2_cmp = _to_np(wa2).sum(axis=-1).reshape(-1) if _is_curobo_mode() else _to_np(wa2).reshape(-1)
+    assert np.allclose(wa2_cmp, wb2.reshape(-1), atol=5e-4)
     assert cc_b.backend.validation_error_count == 0
-    _record("03_Collision", f"all6_modalities_err={float(np.max(np.abs(_to_np(wa2).reshape(-1)-wb2.reshape(-1)))):.2e}", t_a, t_b)
+    _record("03_Collision", f"all6_modalities_err={float(np.max(np.abs(wa2_cmp - wb2.reshape(-1)))):.2e}", t_a, t_b)
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +367,7 @@ def test_ab_04_inverse_kinematics_batch_goalset_criteria_sample() -> None:
         max_batch_size=4, max_goalset=2, device_cfg=DeviceCfg("vulkan")
     ))
     q0_b = ik_b.default_joint_state
-    q0_a = ik_a.default_joint_state
+    q0_a = tm_a.JointState.from_position(_arr_a(q0_b.position), joint_names=ik_a.joint_names)
     q0_b4 = JointState.from_position(np.repeat(q0_b.position, 4, axis=0), joint_names=ik_b.joint_names)
     q0_a4 = tm_a.JointState.from_position(_arr_a(np.repeat(q0_b.position, 4, axis=0)), joint_names=ik_a.joint_names)
 
@@ -434,11 +436,14 @@ def test_ab_05_trajectory_optimizer_cspace_and_pose() -> None:
     assert bool(_to_bool(ra_c.success).item()) and bool(rb_c.success.item())
     assert float(_to_np(ra_c.motion_time()).item()) > 0.0 and float(rb_c.motion_time().item()) > 0.0
 
-    # Pose trajectory optimization
+    # Pose trajectory optimization (fresh solver for Side A so cspace solve state does not carry over)
+    to_a_pose = to_mod_a.TrajectoryOptimizer(to_mod_a.TrajectoryOptimizerCfg.create(
+        robot="franka.yml", scene_model="collision_table.yml", num_seeds=4, device_cfg=_device_a()
+    )) if _is_curobo_mode() else to_a
     fk_b = to_b.compute_kinematics(q1_b).tool_poses
     goal_b = fk_b.as_goal()
-    goal_a = tm_a.GoalToolPose(to_a.tool_frames, _arr_a(goal_b.position), _arr_a(goal_b.quaternion))
-    ra_p = to_a.solve_pose(goal_a, q0_a)
+    goal_a = tm_a.GoalToolPose(to_a_pose.tool_frames, _arr_a(goal_b.position), _arr_a(goal_b.quaternion))
+    ra_p = to_a_pose.solve_pose(goal_a, q0_a)
     _sync_a()
     rb_p = to_b.solve_pose(goal_b, q0_b)
     assert bool(_to_bool(ra_p.success).item()) and bool(rb_p.success.item())
@@ -668,11 +673,12 @@ def test_ab_10_mpc_closed_loop_cspace_reset_and_servo() -> None:
 
     # C-space update_goal_state + optimize_next_action + reset_robot
     q_goal_np = mpc_b.default_joint_state.position + np.array([[0.15, 0, 0, 0, 0, 0, 0]], dtype=np.float32)
-    mpc_a.reset_robot(mpc_a.default_joint_state)
+    q0_mpc_a = tm_a.JointState.from_position(_arr_a(mpc_b.default_joint_state.position), joint_names=mpc_a.joint_names)
+    mpc_a.reset_robot(q0_mpc_a)
     mpc_b.reset_robot(mpc_b.default_joint_state)
     mpc_a.update_goal_state(tm_a.JointState.from_position(_arr_a(q_goal_np), joint_names=mpc_a.joint_names))
     mpc_b.update_goal_state(JointState.from_position(q_goal_np, joint_names=mpc_b.joint_names))
-    ra_n = mpc_a.optimize_next_action(mpc_a.default_joint_state)
+    ra_n = mpc_a.optimize_next_action(q0_mpc_a)
     _sync_a()
     rb_n = mpc_b.optimize_next_action(mpc_b.default_joint_state)
     assert np.all(np.isfinite(_to_np(ra_n.next_action.position))) and np.all(np.isfinite(rb_n.next_action.position))
@@ -724,7 +730,13 @@ def test_ab_11_motion_retargeter_dual_arm() -> None:
     if getattr(ra, "feasible", None) is not None:
         assert bool(np.all(_to_bool(ra.feasible)))
     assert bool(np.all(rb.feasible))
-    fk_check_a = rt_b.kinematics.compute_kinematics(q_a).tool_poses.position[:, 0, :, :]
+    if _is_curobo_mode():
+        # Reorder Side A joints from rt_a.joint_names to rt_b.joint_names before FK comparison
+        idx_map = [list(rt_a.joint_names).index(jn) for jn in rt_b.joint_names]
+        q_a_aligned = q_a[:, idx_map]
+    else:
+        q_a_aligned = q_a
+    fk_check_a = rt_b.kinematics.compute_kinematics(q_a_aligned).tool_poses.position[:, 0, :, :]
     fk_check_b = rt_b.kinematics.compute_kinematics(q_b).tool_poses.position[:, 0, :, :]
     retarget_err_a = float(np.max(np.linalg.norm(fk_check_a - pos_seq_3d, axis=-1)))
     retarget_err_b = float(np.max(np.linalg.norm(fk_check_b - pos_seq_3d, axis=-1)))
@@ -916,6 +928,10 @@ def test_ab_14_robot_segmenter_depth_and_pointcloud() -> None:
     pm_a = _mod_a("perception")
     tm_a = _mod_a("types")
     sa = pm_a.RobotSegmenter.from_robot_file("franka.yml", distance_threshold=0.05, device_cfg=_device_a())
+    if _is_curobo_mode():
+        import torch  # type: ignore
+        if getattr(sa, "_ops_dtype", None) == torch.bfloat16:
+            sa._ops_dtype = torch.float32
     sb = RobotSegmenter.from_robot_file("franka.yml", distance_threshold=0.05, device_cfg=DeviceCfg("vulkan"))
     kin = Kinematics(KinematicsCfg.from_robot_yaml_file("franka.yml"))
     q = kin.default_joint_position

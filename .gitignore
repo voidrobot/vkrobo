@@ -162,6 +162,7 @@ docker/pkgs/*
 *.json
 !cpp_runtime/mapper/configs/small_mapper.json
 !tests/golden/**/*.json
+!assets/artifacts/**/*.json
 *.SLDPRT
 *.xacro
 *.gazebo
