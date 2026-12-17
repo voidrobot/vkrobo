@@ -139,13 +139,16 @@ python/
 └── vkrobo_py.py      # Minimal ctypes C ABI wrapper
 examples/             # 14 ported official cuRobo examples (getting_started, guides, reference)
 tests/
-├── golden/           # Immutable cuRobo v0.9.0 reference golden fixtures
+├── ab/               # 15-domain Python live A/B E2E suite (curobo CUDA vs vkrobo Vulkan / CPU vs Vulkan)
+├── golden/           # Optional offline cuRobo v0.9.0 golden fixtures (gated by -DVKROBO_BUILD_GOLDEN_TESTS=ON)
 └── python/           # 9 pytest suites (93 tests covering all 14 examples & CPU/Vulkan parity)
-assets/               # Robot descriptions, YAML/XRDF robot configs, and scene configs
+assets/               # Robot descriptions, bundled artifacts (assets/artifacts/), YAML/XRDF & scene configs
 docker/               # ROS 2 Jazzy / Isaac Sim Dockerfiles, compose.yaml, FastDDS configs
 ros2_bridge/          # ROS 2 Jazzy E2E and showcase nodes
 tools/                # CUDA-free offline robot artifact exporter (export_vkrobo_artifact.py)
 ```
+
+> **Note on verification directories (`tests/golden/`, `tests/ab/`)**: Product builds (`libvkrobo`, `_vkrobo_native`, `python/vkrobo/`, and 12 C++ unit tests) resolve robot artifacts solely from `assets/artifacts/` and have zero dependency on `tests/golden/` or `tests/ab/`. For clean release builds without parity fixtures, remove `tests/golden/` and `tests/ab/` and configure with `-DVKROBO_BUILD_GOLDEN_TESTS=OFF`.
 
 ---
 

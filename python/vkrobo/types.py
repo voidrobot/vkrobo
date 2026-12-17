@@ -783,6 +783,7 @@ class CameraObservation:
     feature_grid: Optional[np.ndarray] = None
     instance_image: Optional[np.ndarray] = None
     image_segmentation: Optional[np.ndarray] = None
+    depth_to_meter: float = 1.0
 
     def __post_init__(self) -> None:
         self.depth_image = as_f32(self.depth_image)

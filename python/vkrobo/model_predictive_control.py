@@ -196,7 +196,9 @@ class ModelPredictiveControl:
             else:
                 q_seed = self.default_joint_state.position.reshape(-1)[: self.action_dim]
             seed = np.tile(q_seed[None, :], (self.action_horizon, 1)).astype(np.float32)
-            self._native.reset_cartesian(gp.reshape(-1), gq.reshape(-1), seed)
+            ccfg = native.MpcCartesianConfig()
+            ccfg.constrain_path = False
+            self._native.reset_cartesian(gp.reshape(-1), gq.reshape(-1), seed, ccfg)
             self._initialized = True
             self._cartesian_initialized = True
         else:
@@ -230,7 +232,10 @@ class ModelPredictiveControl:
         seq_v = raw.get("velocity", np.zeros_like(seq_p))
         seq_a = raw.get("acceleration", np.zeros_like(seq_p))
         seq_j = raw.get("jerk", np.zeros_like(seq_p))
-        k_steps = min(self.interpolation_steps + 1, int(seq_p.shape[0]))
+        H = int(seq_p.shape[0])
+        knot_stride = max(1, (H - 1) // max(self.action_horizon, 1))
+        next_idx = min(knot_stride + max(0, self.interpolation_steps), H - 1)
+        k_steps = min(next_idx + 1, H)
         act_seq = JointState(
             position=seq_p[None, :k_steps, :],
             velocity=seq_v[None, :k_steps, :],
@@ -239,7 +244,6 @@ class ModelPredictiveControl:
             joint_names=self.joint_names,
             dt=np.array([float(raw["trajectory_dt"])], dtype=np.float32),
         )
-        next_idx = min(1, seq_p.shape[0] - 1)
         next_act = JointState(
             position=seq_p[None, next_idx, :],
             velocity=seq_v[None, next_idx, :],

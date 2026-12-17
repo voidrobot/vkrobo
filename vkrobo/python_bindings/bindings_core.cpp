@@ -318,7 +318,8 @@ void bind_core(py::module_& m) {
         return res;
       }, py::arg("robot_spheres"), py::arg("scene"), py::arg("weight") = 1.0f,
          py::arg("activation_distance") = 0.0f, py::arg("sum_distance") = false)
-      .def("compute_rnea_forward", [](PyBackend& h, const ArrayF32& q, const ArrayF32& qd, const ArrayF32& qdd) {
+      .def("compute_rnea_forward", [](PyBackend& h, const ArrayF32& q, const ArrayF32& qd, const ArrayF32& qdd,
+                                      bool save_for_backward) {
         if (!h.artifact || !h.backend) throw std::runtime_error("backend/artifact is null");
         const int D = h.artifact->num_dof;
         const auto q_sz = q.request().size;
@@ -333,14 +334,52 @@ void bind_core(py::module_& m) {
         auto qdv = to_f32_vec(qd);
         auto qddv = to_f32_vec(qdd);
         vkrobo::RneaOutput rnea_out;
+        std::vector<float> fwd_cache;
         std::string err;
         bool ok = false;
         {
           py::gil_scoped_release release;
-          ok = h.backend->compute_rnea_forward(qv, qdv, qddv, B, false, nullptr, rnea_out, err);
+          ok = h.backend->compute_rnea_forward(
+              qv, qdv, qddv, B, save_for_backward, save_for_backward ? &fwd_cache : nullptr, rnea_out, err);
         }
         if (!ok) throw std::runtime_error("compute_rnea_forward failed: " + err);
-        return vec_to_np(rnea_out.tau, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)});
+        if (save_for_backward) {
+          return py::object(py::make_tuple(
+              vec_to_np(rnea_out.tau, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}),
+              vec_to_np(fwd_cache, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(h.artifact->num_links), 20})));
+        }
+        return py::object(vec_to_np(rnea_out.tau, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}));
+      }, py::arg("q"), py::arg("qd"), py::arg("qdd"), py::arg("save_for_backward") = false)
+      .def("compute_rnea_backward", [](PyBackend& h, const ArrayF32& q, const ArrayF32& qd,
+                                       const ArrayF32& forward_cache, const ArrayF32& grad_tau) {
+        if (!h.artifact || !h.backend) throw std::runtime_error("backend/artifact is null");
+        const int D = h.artifact->num_dof;
+        const int L = h.artifact->num_links;
+        const auto q_sz = q.request().size;
+        if (D <= 0 || L <= 0 || q_sz <= 0 || (q_sz % D) != 0) {
+          throw std::invalid_argument("compute_rnea_backward: invalid q size");
+        }
+        const auto B = static_cast<std::int32_t>(q_sz / D);
+        if (qd.request().size != q_sz || grad_tau.request().size != q_sz ||
+            forward_cache.request().size != static_cast<py::ssize_t>(B) * L * 20) {
+          throw std::invalid_argument("compute_rnea_backward: input size mismatch");
+        }
+        auto qv = to_f32_vec(q);
+        auto qdv = to_f32_vec(qd);
+        auto fcv = to_f32_vec(forward_cache);
+        auto gtv = to_f32_vec(grad_tau);
+        std::vector<float> gq, gqd, gqdd;
+        std::string err;
+        bool ok = false;
+        {
+          py::gil_scoped_release release;
+          ok = h.backend->compute_rnea_backward(qv, qdv, fcv, gtv, B, gq, gqd, gqdd, err);
+        }
+        if (!ok) throw std::runtime_error("compute_rnea_backward failed: " + err);
+        return py::make_tuple(
+            vec_to_np(gq, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}),
+            vec_to_np(gqd, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}),
+            vec_to_np(gqdd, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)}));
       })
       .def("compute_crba_forward", [](PyBackend& h, const ArrayF32& q) {
         if (!h.artifact || !h.backend) throw std::runtime_error("backend/artifact is null");
@@ -360,6 +399,29 @@ void bind_core(py::module_& m) {
         }
         if (!ok) throw std::runtime_error("compute_crba_forward failed: " + err);
         return vec_to_np(M, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D), static_cast<py::ssize_t>(D)});
+      })
+      .def("compute_crba_backward", [](PyBackend& h, const ArrayF32& q, const ArrayF32& grad_M) {
+        if (!h.artifact || !h.backend) throw std::runtime_error("backend/artifact is null");
+        const int D = h.artifact->num_dof;
+        const auto q_sz = q.request().size;
+        if (D <= 0 || q_sz <= 0 || (q_sz % D) != 0) {
+          throw std::invalid_argument("compute_crba_backward: invalid q size");
+        }
+        const auto B = static_cast<std::int32_t>(q_sz / D);
+        if (grad_M.request().size != static_cast<py::ssize_t>(B) * D * D) {
+          throw std::invalid_argument("compute_crba_backward: grad_M size mismatch");
+        }
+        auto qv = to_f32_vec(q);
+        auto gmv = to_f32_vec(grad_M);
+        std::vector<float> gq;
+        std::string err;
+        bool ok = false;
+        {
+          py::gil_scoped_release release;
+          ok = h.backend->compute_crba_backward(qv, gmv, B, gq, err);
+        }
+        if (!ok) throw std::runtime_error("compute_crba_backward failed: " + err);
+        return vec_to_np(gq, {static_cast<py::ssize_t>(B), static_cast<py::ssize_t>(D)});
       })
       .def("compute_filter_depth", [](PyBackend& h, const ArrayF32& depth_in,
                                       const vkrobo::FilterDepthParams& params) {

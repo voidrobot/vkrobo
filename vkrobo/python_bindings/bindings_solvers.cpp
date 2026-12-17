@@ -1024,6 +1024,65 @@ void bind_solvers(py::module_& m) {
         d["jerk"] = vec_to_np(out.jerk, {D});
         return d;
       }, py::arg("position"), py::arg("velocity") = py::none(), py::arg("acceleration") = py::none());
+
+  py::class_<vkrobo::TrajectoryExecutionManager>(m, "TrajectoryExecutionManager")
+      .def(py::init<std::uint32_t, std::uint32_t, std::uint32_t>(),
+           py::arg("interpolation_steps"), py::arg("command_start_idx") = 0u, py::arg("command_end_idx") = 0u)
+      .def("update_state_action_buffers", [](vkrobo::TrajectoryExecutionManager& mgr,
+                                             std::uint32_t dof,
+                                             std::uint32_t state_horizon,
+                                             const ArrayF32& state_pos,
+                                             std::uint32_t action_horizon,
+                                             const ArrayF32& action_traj) {
+        auto sp = to_f32_vec(state_pos);
+        auto at = to_f32_vec(action_traj);
+        if (dof == 0u || state_horizon == 0u || action_horizon == 0u) {
+          throw std::invalid_argument("update_state_action_buffers: dof/horizons must be positive");
+        }
+        if (sp.size() != static_cast<std::size_t>(dof) * state_horizon ||
+            at.size() != static_cast<std::size_t>(dof) * action_horizon) {
+          throw std::invalid_argument("update_state_action_buffers: buffer size mismatch");
+        }
+        mgr.update_state_action_buffers(dof, state_horizon, sp, action_horizon, at);
+      })
+      .def("has_valid_next_command", &vkrobo::TrajectoryExecutionManager::has_valid_next_command)
+      .def("get_next_command", [](vkrobo::TrajectoryExecutionManager& mgr) {
+        auto out = mgr.get_next_command();
+        const auto D = static_cast<py::ssize_t>(out.position.size());
+        py::dict d;
+        d["position"] = vec_to_np(out.position, {D});
+        return d;
+      });
+
+  py::class_<vkrobo::SafeDecelerationConfig>(m, "SafeDecelerationConfig")
+      .def(py::init<>())
+      .def_readwrite("action_horizon", &vkrobo::SafeDecelerationConfig::action_horizon)
+      .def_readwrite("dt", &vkrobo::SafeDecelerationConfig::dt)
+      .def_readwrite("max_deceleration", &vkrobo::SafeDecelerationConfig::max_deceleration)
+      .def_readwrite("deceleration_time", &vkrobo::SafeDecelerationConfig::deceleration_time);
+
+  m.def("prepare_safe_deceleration_trajectory", [](const ArrayF32& pos, const ArrayF32& vel,
+                                                   const vkrobo::SafeDecelerationConfig& cfg) {
+    if (cfg.action_horizon == 0u) {
+      throw std::invalid_argument("prepare_safe_deceleration_trajectory: action_horizon must be positive");
+    }
+    vkrobo::FilteredJointState st;
+    st.position = to_f32_vec(pos);
+    st.velocity = to_f32_vec(vel);
+    const int D = static_cast<int>(st.position.size());
+    if (D <= 0 || static_cast<int>(st.velocity.size()) != D) {
+      throw std::invalid_argument("prepare_safe_deceleration_trajectory: pos/vel size mismatch");
+    }
+    st.acceleration.assign(D, 0.0f);
+    st.jerk.assign(D, 0.0f);
+    auto r = vkrobo::prepare_safe_deceleration_trajectory(st, cfg);
+    const auto H = static_cast<py::ssize_t>(cfg.action_horizon);
+    py::dict d;
+    d["used_deceleration"] = r.used_deceleration;
+    d["positions"] = vec_to_np(r.positions, {H, static_cast<py::ssize_t>(D)});
+    d["velocities"] = vec_to_np(r.velocities, {H, static_cast<py::ssize_t>(D)});
+    return d;
+  });
 }
 
 }  // namespace vkrobo_py

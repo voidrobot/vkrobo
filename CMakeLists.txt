@@ -12,7 +12,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(VKROBO_ENABLE_VULKAN "Enable Vulkan Compute backend" ON)
 option(VKROBO_COMPILE_SHADERS "Compile compute shaders to SPIR-V offline" ON)
-option(VKROBO_BUILD_TESTS "Build vkrobo C++ unit and golden tests" ON)
+option(VKROBO_BUILD_TESTS "Build vkrobo C++ unit tests" ON)
+option(VKROBO_BUILD_GOLDEN_TESTS "Build offline cuRobo v0.9.0 golden-fixture C++ tests (requires tests/golden/)" ON)
 option(VKROBO_BUILD_PYTHON "Build pybind11 Python native extension (_vkrobo_native)" ON)
 
 set(VKROBO_SPIRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
@@ -207,49 +208,23 @@ if(VKROBO_COMPILE_SHADERS)
 endif()
 
 # ---------------------------------------------------------------------------
-# Unit & Golden Tests
+# Product C++ Unit Tests (zero dependency on tests/golden/)
 # ---------------------------------------------------------------------------
 include(CTest)
 if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
+  set(VKROBO_FRANKA_ARTIFACT "${CMAKE_CURRENT_SOURCE_DIR}/assets/artifacts/franka")
+  set(VKROBO_DUAL_UR10E_ARTIFACT "${CMAKE_CURRENT_SOURCE_DIR}/assets/artifacts/dual_ur10e")
+
   add_executable(vkrobo_smoke_test vkrobo/tests/smoke_test.cpp)
   target_link_libraries(vkrobo_smoke_test PRIVATE vkrobo::vkrobo)
   add_test(NAME vkrobo_smoke_test COMMAND vkrobo_smoke_test)
-
-  add_executable(vkrobo_phase1_golden_test vkrobo/tests/phase1_golden_test.cpp)
-  target_link_libraries(vkrobo_phase1_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase1_golden_test
-    COMMAND vkrobo_phase1_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase2_golden_test vkrobo/tests/phase2_golden_test.cpp)
-  target_link_libraries(vkrobo_phase2_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase2_golden_test
-    COMMAND vkrobo_phase2_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase2_ik_franka_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
 
   add_executable(vkrobo_legacy_unit_test vkrobo/tests/legacy_unit_test.cpp)
   target_link_libraries(vkrobo_legacy_unit_test PRIVATE vkrobo::vkrobo)
   add_test(
     NAME vkrobo_legacy_unit_test
     COMMAND vkrobo_legacy_unit_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase3a_golden_test vkrobo/tests/phase3a_golden_test.cpp)
-  target_link_libraries(vkrobo_phase3a_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase3a_golden_test
-    COMMAND vkrobo_phase3a_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -258,39 +233,8 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase3a_legacy_unit_test
     COMMAND vkrobo_phase3a_legacy_unit_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase3b_legacy_unit_test vkrobo/tests/phase3b_legacy_unit_test.cpp)
-  target_link_libraries(vkrobo_phase3b_legacy_unit_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase3b_legacy_unit_test
-    COMMAND vkrobo_phase3b_legacy_unit_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase4_golden_test vkrobo/tests/phase4_golden_test.cpp)
-  target_link_libraries(vkrobo_phase4_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase4_golden_test
-    COMMAND vkrobo_phase4_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase4_mpc_franka_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase4_legacy_unit_test vkrobo/tests/phase4_legacy_unit_test.cpp)
-  target_link_libraries(vkrobo_phase4_legacy_unit_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase4_legacy_unit_test
-    COMMAND vkrobo_phase4_legacy_unit_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase4_mpc_franka_v090"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -299,29 +243,9 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase4b_utilities_dualarm_test
     COMMAND vkrobo_phase4b_utilities_dualarm_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase5a_golden_test vkrobo/tests/phase5a_golden_test.cpp)
-  target_link_libraries(vkrobo_phase5a_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase5a_golden_test
-    COMMAND vkrobo_phase5a_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5a_mesh_v090"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase5b_golden_test vkrobo/tests/phase5b_golden_test.cpp)
-  target_link_libraries(vkrobo_phase5b_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase5b_golden_test
-    COMMAND vkrobo_phase5b_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5b_mapper_v090"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_DUAL_UR10E_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -330,19 +254,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5c_golden_test
     COMMAND vkrobo_phase5c_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${VKROBO_SPIRV_DIR}"
-  )
-
-  add_executable(vkrobo_phase5d_golden_test vkrobo/tests/phase5d_golden_test.cpp)
-  target_link_libraries(vkrobo_phase5d_golden_test PRIVATE vkrobo::vkrobo)
-  add_test(
-    NAME vkrobo_phase5d_golden_test
-    COMMAND vkrobo_phase5d_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5d_dynamics_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -351,7 +263,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5e_golden_test
     COMMAND vkrobo_phase5e_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -360,7 +272,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5f_golden_test
     COMMAND vkrobo_phase5f_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -369,7 +281,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5g_golden_test
     COMMAND vkrobo_phase5g_golden_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -378,7 +290,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5_legacy_mapper_calib_test
     COMMAND vkrobo_phase5_legacy_mapper_calib_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -387,9 +299,9 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5_legacy_dyn_opt_test
     COMMAND vkrobo_phase5_legacy_dyn_opt_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_DUAL_UR10E_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -398,7 +310,7 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_phase5_legacy_cost_ctrl_test
     COMMAND vkrobo_phase5_legacy_cost_ctrl_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
@@ -407,13 +319,111 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
   add_test(
     NAME vkrobo_config_overrides_test
     COMMAND vkrobo_config_overrides_test
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_FRANKA_ARTIFACT}"
             "${VKROBO_SPIRV_DIR}"
   )
 
   add_executable(vkrobo_ab_bench vkrobo/tools/vkrobo_ab_bench.cpp)
   target_link_libraries(vkrobo_ab_bench PRIVATE vkrobo::vkrobo)
+
+  # -------------------------------------------------------------------------
+  # Offline cuRobo v0.9.0 Golden-Fixture Tests (isolated under tests/golden/)
+  # Disable with -DVKROBO_BUILD_GOLDEN_TESTS=OFF when removing tests/golden/.
+  # -------------------------------------------------------------------------
+  if(VKROBO_BUILD_GOLDEN_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden")
+    add_executable(vkrobo_phase1_golden_test vkrobo/tests/phase1_golden_test.cpp)
+    target_link_libraries(vkrobo_phase1_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase1_golden_test
+      COMMAND vkrobo_phase1_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase2_golden_test vkrobo/tests/phase2_golden_test.cpp)
+    target_link_libraries(vkrobo_phase2_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase2_golden_test
+      COMMAND vkrobo_phase2_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase2_ik_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase3a_golden_test vkrobo/tests/phase3a_golden_test.cpp)
+    target_link_libraries(vkrobo_phase3a_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase3a_golden_test
+      COMMAND vkrobo_phase3a_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase3b_legacy_unit_test vkrobo/tests/phase3b_legacy_unit_test.cpp)
+    target_link_libraries(vkrobo_phase3b_legacy_unit_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase3b_legacy_unit_test
+      COMMAND vkrobo_phase3b_legacy_unit_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase4_golden_test vkrobo/tests/phase4_golden_test.cpp)
+    target_link_libraries(vkrobo_phase4_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase4_golden_test
+      COMMAND vkrobo_phase4_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase4_mpc_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase4_legacy_unit_test vkrobo/tests/phase4_legacy_unit_test.cpp)
+    target_link_libraries(vkrobo_phase4_legacy_unit_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase4_legacy_unit_test
+      COMMAND vkrobo_phase4_legacy_unit_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase4_mpc_franka_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase5a_golden_test vkrobo/tests/phase5a_golden_test.cpp)
+    target_link_libraries(vkrobo_phase5a_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase5a_golden_test
+      COMMAND vkrobo_phase5a_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5a_mesh_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase5b_golden_test vkrobo/tests/phase5b_golden_test.cpp)
+    target_link_libraries(vkrobo_phase5b_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase5b_golden_test
+      COMMAND vkrobo_phase5b_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5b_mapper_v090"
+              "${VKROBO_SPIRV_DIR}"
+    )
+
+    add_executable(vkrobo_phase5d_golden_test vkrobo/tests/phase5d_golden_test.cpp)
+    target_link_libraries(vkrobo_phase5d_golden_test PRIVATE vkrobo::vkrobo)
+    add_test(
+      NAME vkrobo_phase5d_golden_test
+      COMMAND vkrobo_phase5d_golden_test
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5d_dynamics_v090"
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+              "${VKROBO_SPIRV_DIR}"
+    )
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------

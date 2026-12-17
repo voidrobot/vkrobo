@@ -104,21 +104,19 @@ def load_robot_artifact_auto(
     if urdf_path is None and key in _ARTIFACT_CACHE:
         return _ARTIFACT_CACHE[key]
 
-    # Prefer bundled golden artifact for franka.yml / dual_ur10e.yml when no custom tool_frames/urdf given
+    # Prefer bundled product artifacts under assets/artifacts/ (zero dependency on tests/golden/)
     robot_name = Path(str(robot)).name
     if urdf_path is None and not tool_frames:
-        golden_root = _REPO_ROOT / "tests" / "golden"
+        art_root = _REPO_ROOT / "assets" / "artifacts"
         if robot_name == "franka.yml":
-            franka_art = golden_root / "phase1_franka_v090" / "robot_artifact"
-            franka_dyn = golden_root / "phase3a_trajopt_franka_v090"
+            franka_art = art_root / "franka"
             if (franka_art / "robot_data_manifest.json").is_file():
                 art = native.load_robot_artifact(str(franka_art))
-                if franka_dyn.is_dir():
-                    native.load_robot_dynamics_extension(str(franka_dyn), art)
+                native.load_robot_dynamics_extension(str(franka_art), art)
                 _ARTIFACT_CACHE[key] = art
                 return art
         elif robot_name == "dual_ur10e.yml":
-            dual_art = golden_root / "dual_ur10e_artifact"
+            dual_art = art_root / "dual_ur10e"
             if (dual_art / "robot_data_manifest.json").is_file():
                 art = native.load_robot_artifact(str(dual_art))
                 _ARTIFACT_CACHE[key] = art
