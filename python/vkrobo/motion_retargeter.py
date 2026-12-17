@@ -25,7 +25,7 @@ class RetargetResult:
 
 @dataclass
 class MotionRetargeterCfg:
-    robot: Any = "dual_ur10e.yml"
+    robot: Any = None
     tool_pose_criteria: Dict[str, ToolPoseCriteria] = field(default_factory=dict)
     num_envs: int = 1
     use_mpc: bool = False

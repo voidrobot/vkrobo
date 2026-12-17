@@ -91,6 +91,13 @@ def resolve_scene_config_path(scene: str | Path) -> Path:
     raise FileNotFoundError(f"Scene config not found: {scene}")
 
 
+def _load_artifact_dir(art_dir: Path) -> Any:
+    art = native.load_robot_artifact(str(art_dir))
+    if (art_dir / "link_masses_com.bin").is_file() and (art_dir / "link_inertias.bin").is_file():
+        native.load_robot_dynamics_extension(str(art_dir), art)
+    return art
+
+
 def load_robot_artifact_auto(
     robot: str | Path | Any,
     tool_frames: Optional[list[str]] = None,
@@ -99,32 +106,26 @@ def load_robot_artifact_auto(
     """Load a RobotArtifact from pre-exported artifact dir, URDF, or cuRobo robot YAML."""
     if isinstance(robot, native.RobotArtifact):
         return robot
+    if not robot:
+        raise ValueError("robot must be a non-empty config name, file path, artifact dir, or RobotArtifact")
 
     key = (str(robot), tuple(tool_frames or ()))
     if urdf_path is None and key in _ARTIFACT_CACHE:
         return _ARTIFACT_CACHE[key]
 
-    # Prefer bundled product artifacts under assets/artifacts/ (zero dependency on tests/golden/)
-    robot_name = Path(str(robot)).name
-    if urdf_path is None and not tool_frames:
-        art_root = _REPO_ROOT / "assets" / "artifacts"
-        if robot_name == "franka.yml":
-            franka_art = art_root / "franka"
-            if (franka_art / "robot_data_manifest.json").is_file():
-                art = native.load_robot_artifact(str(franka_art))
-                native.load_robot_dynamics_extension(str(franka_art), art)
-                _ARTIFACT_CACHE[key] = art
-                return art
-        elif robot_name == "dual_ur10e.yml":
-            dual_art = art_root / "dual_ur10e"
-            if (dual_art / "robot_data_manifest.json").is_file():
-                art = native.load_robot_artifact(str(dual_art))
-                _ARTIFACT_CACHE[key] = art
-                return art
+    # For built-in config names (not explicit local file paths), check convention-based
+    # pre-exported artifact directory: assets/artifacts/<config_stem>/robot_data_manifest.json
+    raw_path = Path(str(robot))
+    if urdf_path is None and not tool_frames and not raw_path.is_file() and raw_path.parent == Path("."):
+        bundled = _REPO_ROOT / "assets" / "artifacts" / raw_path.stem
+        if (bundled / "robot_data_manifest.json").is_file():
+            art = _load_artifact_dir(bundled)
+            _ARTIFACT_CACHE[key] = art
+            return art
 
     p = resolve_robot_config_path(robot)
     if p.is_dir() and (p / "robot_data_manifest.json").is_file():
-        art = native.load_robot_artifact(str(p))
+        art = _load_artifact_dir(p)
         _ARTIFACT_CACHE[key] = art
         return art
 

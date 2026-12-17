@@ -79,8 +79,7 @@ class FilterDepth:
         self.params.bilateral_kernel_size = int(bilateral_kernel_size)
         self.params.enable_flying_pixel = bool(enable_flying_pixel)
         self.params.enable_bilateral = bool(enable_bilateral)
-        art = load_robot_artifact_auto("franka.yml")
-        self._backend = create_backend(art, (device_cfg or DeviceCfg()).backend)
+        self._backend = create_backend(native.RobotArtifact(), (device_cfg or DeviceCfg()).backend)
 
     def __call__(self, depth_image: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
         return self._backend.compute_filter_depth(as_f32(depth_image), self.params)
@@ -129,8 +128,7 @@ class Mapper:
         self._esdf_shape = (nx, ny, nz)
         self._esdf_vs = esdf_vs
         self._origin = list(ncfg.origin)
-        art = load_robot_artifact_auto("franka.yml")
-        self._backend = create_backend(art, config.device_cfg.backend)
+        self._backend = create_backend(native.RobotArtifact(), config.device_cfg.backend)
         self._native = native.Mapper3D(ncfg, self._backend)
         self._feature_store: List[Tuple[np.ndarray, np.ndarray]] = []  # (points [N,3], features [N,D])
 
@@ -452,7 +450,7 @@ class SDFPoseDetector(PoseDetector):
 class RobotSegmenter:
     """Segments robot points and depth pixels out of observations using ComputeBackend FK."""
 
-    def __init__(self, robot: str | Path | Any = "franka.yml", distance_threshold: float = 0.05,
+    def __init__(self, robot: str | Path | Any, distance_threshold: float = 0.05,
                  device_cfg: Optional[DeviceCfg] = None) -> None:
         self.artifact = load_robot_artifact_auto(robot)
         self.backend = create_backend(self.artifact, (device_cfg or DeviceCfg()).backend)
@@ -462,7 +460,7 @@ class RobotSegmenter:
     @classmethod
     def from_robot_file(
         cls,
-        robot_file: str | Path = "franka.yml",
+        robot_file: str | Path,
         distance_threshold: float = 0.05,
         device_cfg: Optional[DeviceCfg] = None,
         **kwargs,

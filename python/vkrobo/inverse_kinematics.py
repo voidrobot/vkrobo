@@ -53,7 +53,7 @@ class InverseKinematicsResult:
 
 @dataclass
 class InverseKinematicsCfg:
-    robot: Any = "franka.yml"
+    robot: Any = None
     scene_model: Optional[Any] = None
     self_collision_check: bool = True
     device_cfg: DeviceCfg = field(default_factory=DeviceCfg)
@@ -72,7 +72,7 @@ class InverseKinematicsCfg:
     @classmethod
     def create(
         cls,
-        robot: str | Path | Any = "franka.yml",
+        robot: str | Path | Any,
         scene_model: Optional[Any] = None,
         self_collision_check: bool = True,
         device_cfg: Optional[DeviceCfg] = None,
