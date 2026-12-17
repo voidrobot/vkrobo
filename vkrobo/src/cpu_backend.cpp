@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -967,6 +968,19 @@ class CpuBackend final : public ComputeBackend {
             if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
             accumulate_obs(hdr.inv_pose, voxel_local_sdf(hdr, scene.voxel_esdf_data, to_local(hdr.inv_pose)));
           }
+          for (const auto& hdr : scene.meshes) {
+            if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
+            const Vec3 lp = to_local(hdr.inv_pose);
+            const float max_dist = std::max(hdr.max_distance, r + activation_distance);
+            const MeshSdfQueryResult q = query_mesh_bvh_raw(
+                scene.mesh_bvh_nodes.data(), hdr.bvh_node_offset, hdr.bvh_node_count,
+                scene.mesh_triangles.data(), scene.mesh_tri_normals.data(), hdr.tri_offset,
+                {lp.x, lp.y, lp.z}, max_dist);
+            const Vec4 sdf_inward = q.hit
+                ? Vec4{q.signed_distance, -q.grad_outward[0], -q.grad_outward[1], -q.grad_outward[2]}
+                : Vec4{max_dist, 0.0f, 0.0f, 0.0f};
+            accumulate_obs(hdr.inv_pose, sdf_inward);
+          }
         }
 
         const float w_cost = weight * cost_sum;
@@ -1177,6 +1191,58 @@ class CpuBackend final : public ComputeBackend {
               if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
               add_v4(eval_swept_obs(hdr.inv_pose, [&](const Vec3& p) { return voxel_local_sdf(hdr, scene.voxel_esdf_data, p); },
                                     cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+            }
+            if (!scene.meshes.empty()) {
+              Vec3 sweep_min = cur_w;
+              Vec3 sweep_max = cur_w;
+              if (has_prev) {
+                const Vec3 mp{0.5f * (cur_w.x + prev_w.x), 0.5f * (cur_w.y + prev_w.y), 0.5f * (cur_w.z + prev_w.z)};
+                sweep_min.x = std::min(sweep_min.x, mp.x); sweep_max.x = std::max(sweep_max.x, mp.x);
+                sweep_min.y = std::min(sweep_min.y, mp.y); sweep_max.y = std::max(sweep_max.y, mp.y);
+                sweep_min.z = std::min(sweep_min.z, mp.z); sweep_max.z = std::max(sweep_max.z, mp.z);
+              }
+              if (has_next) {
+                const Vec3 mn{0.5f * (cur_w.x + next_w.x), 0.5f * (cur_w.y + next_w.y), 0.5f * (cur_w.z + next_w.z)};
+                sweep_min.x = std::min(sweep_min.x, mn.x); sweep_max.x = std::max(sweep_max.x, mn.x);
+                sweep_min.y = std::min(sweep_min.y, mn.y); sweep_max.y = std::max(sweep_max.y, mn.y);
+                sweep_min.z = std::min(sweep_min.z, mn.z); sweep_max.z = std::max(sweep_max.z, mn.z);
+              }
+              for (const auto& hdr : scene.meshes) {
+                if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
+                float lb = 0.0f;
+                if (sweep_max.x < hdr.world_center_x - hdr.world_extent_x) lb = (hdr.world_center_x - hdr.world_extent_x) - sweep_max.x;
+                else if (sweep_min.x > hdr.world_center_x + hdr.world_extent_x) lb = sweep_min.x - (hdr.world_center_x + hdr.world_extent_x);
+                else if (sweep_max.y < hdr.world_center_y - hdr.world_extent_y) lb = (hdr.world_center_y - hdr.world_extent_y) - sweep_max.y;
+                else if (sweep_min.y > hdr.world_center_y + hdr.world_extent_y) lb = sweep_min.y - (hdr.world_center_y + hdr.world_extent_y);
+                else if (sweep_max.z < hdr.world_center_z - hdr.world_extent_z) lb = (hdr.world_center_z - hdr.world_extent_z) - sweep_max.z;
+                else if (sweep_min.z > hdr.world_center_z + hdr.world_extent_z) lb = sweep_min.z - (hdr.world_center_z + hdr.world_extent_z);
+                if (lb >= r_adj) continue;
+                float sweep_reach = r_adj;
+                if (has_prev) {
+                  const Vec3 dp{cur_w.x - prev_w.x, cur_w.y - prev_w.y, cur_w.z - prev_w.z};
+                  sweep_reach = std::max(sweep_reach, r_adj + 0.5f * std::sqrt(dp.x * dp.x + dp.y * dp.y + dp.z * dp.z));
+                }
+                if (has_next) {
+                  const Vec3 dn{next_w.x - cur_w.x, next_w.y - cur_w.y, next_w.z - cur_w.z};
+                  sweep_reach = std::max(sweep_reach, r_adj + 0.5f * std::sqrt(dn.x * dn.x + dn.y * dn.y + dn.z * dn.z));
+                }
+                const float max_dist = std::max(hdr.max_distance, sweep_reach + 0.5f * std::sqrt(
+                    hdr.world_extent_x * hdr.world_extent_x +
+                    hdr.world_extent_y * hdr.world_extent_y +
+                    hdr.world_extent_z * hdr.world_extent_z));
+                add_v4(eval_swept_obs(
+                    hdr.inv_pose,
+                    [&](const Vec3& p) {
+                      const MeshSdfQueryResult q = query_mesh_bvh_raw(
+                          scene.mesh_bvh_nodes.data(), hdr.bvh_node_offset, hdr.bvh_node_count,
+                          scene.mesh_triangles.data(), scene.mesh_tri_normals.data(), hdr.tri_offset,
+                          {p.x, p.y, p.z}, max_dist);
+                      return q.hit
+                          ? Vec4{q.signed_distance, -q.grad_outward[0], -q.grad_outward[1], -q.grad_outward[2]}
+                          : Vec4{max_dist, 0.0f, 0.0f, 0.0f};
+                    },
+                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+              }
             }
           }
 
@@ -2864,6 +2930,873 @@ class CpuBackend final : public ComputeBackend {
         }
       }
       out_total_cost[b] = sum;
+    }
+    return true;
+  }
+
+  bool compute_mesh_sdf(
+      const MeshBvh& bvh,
+      const std::vector<float>& query_points_xyz,
+      float max_distance,
+      MeshSdfBatchOutput& out,
+      std::string& error_out) override {
+    if (bvh.empty()) {
+      error_out = "compute_mesh_sdf: MeshBvh is empty";
+      return false;
+    }
+    if ((query_points_xyz.size() % 3u) != 0u) {
+      error_out = "compute_mesh_sdf: query_points_xyz size must be divisible by 3";
+      return false;
+    }
+    if (!std::isfinite(max_distance) || !(max_distance > 0.0f)) {
+      error_out = "compute_mesh_sdf: max_distance must be finite and > 0";
+      return false;
+    }
+    const std::size_t n = query_points_xyz.size() / 3u;
+    out.signed_distances.resize(n);
+    out.closest_points.resize(n * 3u);
+    out.grad_outward.resize(n * 3u);
+    for (std::size_t i = 0; i < n; ++i) {
+      const MeshSdfQueryResult q = bvh.query_point_sdf(
+          {query_points_xyz[i * 3u + 0u], query_points_xyz[i * 3u + 1u], query_points_xyz[i * 3u + 2u]},
+          max_distance);
+      out.signed_distances[i] = q.signed_distance;
+      out.closest_points[i * 3u + 0u] = q.closest_point[0];
+      out.closest_points[i * 3u + 1u] = q.closest_point[1];
+      out.closest_points[i * 3u + 2u] = q.closest_point[2];
+      out.grad_outward[i * 3u + 0u] = q.grad_outward[0];
+      out.grad_outward[i * 3u + 1u] = q.grad_outward[1];
+      out.grad_outward[i * 3u + 2u] = q.grad_outward[2];
+    }
+    return true;
+  }
+
+  bool compute_pba3d(
+      const std::vector<std::uint32_t>& occupancy,
+      std::int32_t nx,
+      std::int32_t ny,
+      std::int32_t nz,
+      float voxel_size,
+      std::vector<std::int32_t>& out_nearest_flat,
+      std::vector<float>& out_dist,
+      std::string& error_out) override {
+    if (nx <= 0 || ny <= 0 || nz <= 0 || nx > 1023 || ny > 1023 || nz > 1023 ||
+        !(voxel_size > 0.0f) || !std::isfinite(voxel_size)) {
+      error_out = "compute_pba3d: grid dims must be in [1, 1023] and voxel_size > 0";
+      return false;
+    }
+    const std::size_t total = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
+    if (occupancy.size() != total) {
+      error_out = "compute_pba3d: occupancy size mismatch";
+      return false;
+    }
+
+    constexpr std::int32_t kMask = 0x3FF;
+    auto encode = [](std::int32_t x, std::int32_t y, std::int32_t z, int empty, int st) noexcept -> std::int32_t {
+      return static_cast<std::int32_t>(
+          (static_cast<std::uint32_t>(x & kMask) << 20u) |
+          (static_cast<std::uint32_t>(y & kMask) << 10u) |
+          static_cast<std::uint32_t>(z & kMask) |
+          (static_cast<std::uint32_t>(empty & 1) << 31u) |
+          (static_cast<std::uint32_t>(st & 1) << 30u));
+    };
+    auto is_empty = [](std::int32_t p) noexcept -> bool { return ((static_cast<std::uint32_t>(p) >> 31u) & 1u) != 0u; };
+    auto has_below = [](std::int32_t p) noexcept -> bool { return ((static_cast<std::uint32_t>(p) >> 30u) & 1u) != 0u; };
+    auto dec_x = [](std::int32_t p) noexcept { return (p >> 20) & kMask; };
+    auto dec_y = [](std::int32_t p) noexcept { return (p >> 10) & kMask; };
+    auto dec_z = [](std::int32_t p) noexcept { return p & kMask; };
+    auto vidx = [](int x, int y, int z, int sx, int sy) noexcept -> std::size_t {
+      return (static_cast<std::size_t>(z) * static_cast<std::size_t>(sy) + static_cast<std::size_t>(y)) *
+                 static_cast<std::size_t>(sx) +
+             static_cast<std::size_t>(x);
+    };
+    auto dominated = [](long long ax, long long ay, long long az,
+                        long long bx, long long by, long long bz,
+                        long long cx, long long cy, long long cz,
+                        long long qx, long long qz) noexcept -> bool {
+      const long long dy_ab = by - ay;
+      const long long dy_bc = cy - by;
+      const long long lhs =
+          ((ay + by) * dy_ab + (bx - ax) * (ax + bx - (qx << 1)) + (bz - az) * (az + bz - (qz << 1))) * dy_bc;
+      const long long rhs =
+          ((by + cy) * dy_bc + (cx - bx) * (bx + cx - (qx << 1)) + (cz - bz) * (bz + cz - (qz << 1))) * dy_ab;
+      return lhs > rhs;
+    };
+
+    const int sx = nz, sy = ny, sz = nx;
+    std::vector<std::int32_t> buf_a(total, encode(0, 0, 0, 1, 0));
+    std::vector<std::int32_t> buf_b(total, encode(0, 0, 0, 1, 0));
+
+    for (int x = 0; x < nx; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+          const std::size_t flat = vidx(z, y, x, sx, sy);
+          if (occupancy[flat] != 0u) {
+            buf_a[flat] = encode(z, y, x, 0, 0);
+          }
+        }
+      }
+    }
+
+    // Pass 1: Z-flood (in kernel coords: along sz = nx)
+    for (int cx = 0; cx < sx; ++cx) {
+      for (int cy = 0; cy < sy; ++cy) {
+        std::int32_t prop = encode(0, 0, 0, 1, 0);
+        for (int cz = 0; cz < sz; ++cz) {
+          const std::size_t idx = vidx(cx, cy, cz, sx, sy);
+          if (!is_empty(buf_a[idx])) prop = buf_a[idx];
+          buf_b[idx] = prop;
+        }
+        for (int cz = sz - 2; cz >= 0; --cz) {
+          const std::size_t idx = vidx(cx, cy, cz, sx, sy);
+          const int bz = is_empty(prop) ? 2147483647 : dec_z(prop);
+          const std::int32_t fe = buf_b[idx];
+          const int fz = is_empty(fe) ? 2147483647 : dec_z(fe);
+          if (std::abs(fz - cz) < std::abs(bz - cz)) prop = fe;
+          buf_b[idx] = prop;
+        }
+      }
+    }
+
+    auto maurer_and_color = [&](const std::vector<std::int32_t>& in_g,
+                                std::vector<std::int32_t>& out_g,
+                                int cur_sx, int cur_sy, int cur_sz) {
+      std::vector<std::int32_t> st(total, encode(0, 0, 0, 1, 0));
+      for (int cx = 0; cx < cur_sx; ++cx) {
+        for (int cz = 0; cz < cur_sz; ++cz) {
+          int top_row = 0;
+          std::int32_t top_e = encode(0, 0, 0, 1, 0);
+          std::int32_t bel_e = encode(0, 0, 0, 1, 0);
+          int has_pred = 0;
+          std::int32_t vox = encode(0, 0, 0, 1, 0);
+          for (int cy = 0; cy < cur_sy; ++cy) {
+            const std::size_t idx = vidx(cx, cy, cz, cur_sx, cur_sy);
+            vox = in_g[idx];
+            if (!is_empty(vox)) {
+              while (has_below(top_e)) {
+                if (!dominated(
+                        dec_x(bel_e), dec_y(top_e), dec_z(bel_e),
+                        dec_x(top_e), top_row, dec_z(top_e),
+                        dec_x(vox), cy, dec_z(vox),
+                        cx, cz)) {
+                  break;
+                }
+                top_row = dec_y(top_e);
+                top_e = bel_e;
+                if (has_below(top_e)) {
+                  bel_e = st[vidx(cx, dec_y(bel_e), cz, cur_sx, cur_sy)];
+                }
+              }
+              bel_e = top_e;
+              top_e = encode(dec_x(vox), top_row, dec_z(vox), 0, has_pred);
+              top_row = cy;
+              st[idx] = top_e;
+              has_pred = 1;
+            }
+          }
+          if (is_empty(vox)) {
+            st[vidx(cx, cur_sy - 1, cz, cur_sx, cur_sy)] = encode(0, top_row, 0, 1, has_pred);
+          }
+
+          // Color & transpose (cx, cy, cz) -> (cy, cx, cz)
+          int cr = cur_sy - 1;
+          std::int32_t ce = st[vidx(cx, cr, cz, cur_sx, cur_sy)];
+          if (is_empty(ce)) {
+            cr = dec_y(ce);
+            if (has_below(ce)) ce = st[vidx(cx, cr, cz, cur_sx, cur_sy)];
+          }
+          std::int32_t be = has_below(ce) ? st[vidx(cx, dec_y(ce), cz, cur_sx, cur_sy)] : encode(0, 0, 0, 1, 0);
+          for (int cy = cur_sy - 1; cy >= 0; --cy) {
+            long long dx = dec_x(ce) - cx;
+            long long dy = cr - cy;
+            long long dz = dec_z(ce) - cz;
+            long long min_d2 = dx * dx + dy * dy + dz * dz;
+            while (has_below(ce)) {
+              const long long bdx = dec_x(be) - cx;
+              const long long bdy = dec_y(ce) - cy;
+              const long long bdz = dec_z(be) - cz;
+              const long long cand = bdx * bdx + bdy * bdy + bdz * bdz;
+              if (cand > min_d2) break;
+              min_d2 = cand;
+              cr = dec_y(ce);
+              ce = be;
+              if (has_below(ce)) be = st[vidx(cx, dec_y(ce), cz, cur_sx, cur_sy)];
+            }
+            out_g[vidx(cy, cx, cz, cur_sy, cur_sx)] =
+                encode(cr, dec_x(ce), dec_z(ce), is_empty(ce) ? 1 : 0, 0);
+          }
+        }
+      }
+    };
+
+    maurer_and_color(buf_b, buf_a, sx, sy, sz);
+    maurer_and_color(buf_a, buf_b, sy, sx, sz);
+
+    out_nearest_flat.resize(total);
+    out_dist.resize(total);
+    for (int x = 0; x < nx; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+          const std::size_t flat = vidx(z, y, x, sx, sy);
+          const std::int32_t p = buf_b[flat];
+          if (is_empty(p)) {
+            out_nearest_flat[flat] = -1;
+            out_dist[flat] = std::numeric_limits<float>::infinity();
+          } else {
+            const int sz_s = dec_x(p);
+            const int sy_s = dec_y(p);
+            const int sx_s = dec_z(p);
+            out_nearest_flat[flat] = (sx_s * ny + sy_s) * nz + sz_s;
+            const float dx = static_cast<float>(x - sx_s);
+            const float dy = static_cast<float>(y - sy_s);
+            const float dz = static_cast<float>(z - sz_s);
+            out_dist[flat] = voxel_size * std::sqrt(dx * dx + dy * dy + dz * dz);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_filter_depth(
+      const std::vector<float>& depth_in,
+      std::int32_t batch_size,
+      std::int32_t height,
+      std::int32_t width,
+      const FilterDepthParams& params,
+      std::vector<float>& depth_out,
+      std::vector<std::uint32_t>& valid_mask_out,
+      std::string& error_out) override {
+    if (batch_size <= 0 || height <= 0 || width <= 0) {
+      error_out = "compute_filter_depth: invalid image dimensions";
+      return false;
+    }
+    const std::size_t plane = static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+    const std::size_t total = static_cast<std::size_t>(batch_size) * plane;
+    if (depth_in.size() != total) {
+      error_out = "compute_filter_depth: depth_in size mismatch";
+      return false;
+    }
+    if (params.enable_bilateral && (params.bilateral_kernel_size < 1 || (params.bilateral_kernel_size % 2) == 0)) {
+      error_out = "compute_filter_depth: bilateral_kernel_size must be odd >= 1";
+      return false;
+    }
+    if (params.enable_bilateral && (params.bilateral_sigma_spatial <= 0.0f || params.bilateral_sigma_depth <= 0.0f)) {
+      error_out = "compute_filter_depth: bilateral sigma parameters must be positive";
+      return false;
+    }
+    const float fly_tol = params.enable_flying_pixel
+        ? (0.08f * std::pow(0.005f / 0.08f, params.flying_pixel_threshold))
+        : 0.0f;
+    const int radius = params.enable_bilateral ? (params.bilateral_kernel_size / 2) : 0;
+    const float sig_s2 = 2.0f * params.bilateral_sigma_spatial * params.bilateral_sigma_spatial;
+    const float sig_d2 = 2.0f * params.bilateral_sigma_depth * params.bilateral_sigma_depth;
+
+    depth_out.assign(total, 0.0f);
+    valid_mask_out.assign(total, 0u);
+
+    for (int b = 0; b < batch_size; ++b) {
+      const std::size_t base = static_cast<std::size_t>(b) * plane;
+      for (int i = 0; i < height; ++i) {
+        for (int j = 0; j < width; ++j) {
+          const std::size_t idx = base + static_cast<std::size_t>(i * width + j);
+          const float dc = depth_in[idx];
+          if (!std::isfinite(dc) || dc < params.depth_minimum_distance || dc > params.depth_maximum_distance) {
+            continue;
+          }
+          if (params.enable_flying_pixel) {
+            auto fetch = [&](int r, int c) {
+              const float v = depth_in[base + static_cast<std::size_t>(r * width + c)];
+              return (!std::isfinite(v) || v < params.depth_minimum_distance || v > params.depth_maximum_distance)
+                         ? dc
+                         : v;
+            };
+            const float dl = fetch(i, std::max(j - 1, 0));
+            const float dr = fetch(i, std::min(j + 1, width - 1));
+            const float du = fetch(std::max(i - 1, 0), j);
+            const float dd = fetch(std::min(i + 1, height - 1), j);
+            const float md = std::max(
+                std::max(std::fabs(dc - dl), std::fabs(dc - dr)),
+                std::max(std::fabs(dc - du), std::fabs(dc - dd)));
+            if (md > fly_tol * dc) {
+              continue;
+            }
+          }
+          float out_v = dc;
+          if (params.enable_bilateral) {
+            float sv = 0.0f, sw = 0.0f;
+            for (int di = -radius; di <= radius; ++di) {
+              const int ni = i + di;
+              if (ni < 0 || ni >= height) continue;
+              for (int dj = -radius; dj <= radius; ++dj) {
+                const int nj = j + dj;
+                if (nj < 0 || nj >= width) continue;
+                const float dn = depth_in[base + static_cast<std::size_t>(ni * width + nj)];
+                if (!std::isfinite(dn) || dn < params.depth_minimum_distance || dn > params.depth_maximum_distance) {
+                  continue;
+                }
+                const float sp2 = static_cast<float>(di * di + dj * dj);
+                const float dd = dn - dc;
+                const float w = std::exp(-sp2 / sig_s2) * std::exp(-(dd * dd) / sig_d2);
+                sv += dn * w;
+                sw += w;
+              }
+            }
+            if (sw > 1.0e-8f) out_v = sv / sw;
+          }
+          depth_out[idx] = out_v;
+          valid_mask_out[idx] = 1u;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_crba_forward(
+      const std::vector<float>& q,
+      std::int32_t batch_size,
+      std::vector<float>& out_mass_matrix,
+      std::string& error_out) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    if (batch_size <= 0 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      error_out = "compute_crba_forward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+
+    auto get_s_idx = [](int jt) noexcept { return (jt >= 3) ? (jt - 3) : (3 + jt); };
+    auto compute_Rp = [&](int k, int jt, float ang, float R[9], float p[3]) noexcept {
+      const float* ft = &artifact_.fixed_transforms[static_cast<std::size_t>(k) * 12u];
+      const float Rf[9] = {ft[0], ft[1], ft[2], ft[4], ft[5], ft[6], ft[8], ft[9], ft[10]};
+      p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
+      if (jt < 0) { std::memcpy(R, Rf, sizeof(Rf)); return; }
+      if (jt >= 3) {
+        const float s = std::sin(ang), c = std::cos(ang);
+        float Rj[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const int ax = jt - 3;
+        if (ax == 0) { Rj[4] = c; Rj[5] = -s; Rj[7] = s; Rj[8] = c; }
+        else if (ax == 1) { Rj[0] = c; Rj[2] = s; Rj[6] = -s; Rj[8] = c; }
+        else { Rj[0] = c; Rj[1] = -s; Rj[3] = s; Rj[4] = c; }
+        for (int r = 0; r < 3; ++r)
+          for (int cc = 0; cc < 3; ++cc)
+            R[r * 3 + cc] = Rf[r * 3 + 0] * Rj[cc] + Rf[r * 3 + 1] * Rj[3 + cc] + Rf[r * 3 + 2] * Rj[6 + cc];
+      } else {
+        std::memcpy(R, Rf, sizeof(Rf));
+        p[0] += Rf[0 * 3 + jt] * ang;
+        p[1] += Rf[1 * 3 + jt] * ang;
+        p[2] += Rf[2 * 3 + jt] * ang;
+      }
+    };
+    auto sp_Xv = [](const float R[9], const float p[3], const float v[6], float o[6]) noexcept {
+      const float u0 = v[3] + (v[1] * p[2] - v[2] * p[1]);
+      const float u1 = v[4] + (v[2] * p[0] - v[0] * p[2]);
+      const float u2 = v[5] + (v[0] * p[1] - v[1] * p[0]);
+      for (int i = 0; i < 3; ++i) {
+        o[i]     = R[0 * 3 + i] * v[0] + R[1 * 3 + i] * v[1] + R[2 * 3 + i] * v[2];
+        o[3 + i] = R[0 * 3 + i] * u0   + R[1 * 3 + i] * u1   + R[2 * 3 + i] * u2;
+      }
+    };
+    auto sp_XTf = [](const float R[9], const float p[3], const float f[6], float o[6]) noexcept {
+      float Rf[3];
+      for (int i = 0; i < 3; ++i) Rf[i] = R[i * 3 + 0] * f[3] + R[i * 3 + 1] * f[4] + R[i * 3 + 2] * f[5];
+      for (int i = 0; i < 3; ++i) o[3 + i] = Rf[i];
+      o[0] = (R[0] * f[0] + R[1] * f[1] + R[2] * f[2]) + (p[1] * Rf[2] - p[2] * Rf[1]);
+      o[1] = (R[3] * f[0] + R[4] * f[1] + R[5] * f[2]) + (p[2] * Rf[0] - p[0] * Rf[2]);
+      o[2] = (R[6] * f[0] + R[7] * f[1] + R[8] * f[2]) + (p[0] * Rf[1] - p[1] * Rf[0]);
+    };
+
+    out_mass_matrix.assign(static_cast<std::size_t>(batch_size) * D * D, 0.0f);
+    std::vector<std::array<float, 9>> sR(static_cast<std::size_t>(L));
+    std::vector<std::array<float, 3>> sp(static_cast<std::size_t>(L));
+    std::vector<std::array<float, 36>> Ic(static_cast<std::size_t>(L));
+
+    for (int b = 0; b < batch_size; ++b) {
+      const std::size_t qb = static_cast<std::size_t>(b) * D;
+      const std::size_t mb = static_cast<std::size_t>(b) * D * D;
+      for (int k = 0; k < L; ++k) {
+        const int jt = artifact_.joint_map_type[k];
+        const int ji = artifact_.joint_map[k];
+        float q_eff = 0.0f;
+        if (jt >= 0 && ji >= 0) {
+          q_eff = artifact_.joint_offset_map[k * 2] * q[qb + ji] + artifact_.joint_offset_map[k * 2 + 1];
+        }
+        compute_Rp(k, jt, q_eff, sR[k].data(), sp[k].data());
+        const float cx = artifact_.link_masses_com[k * 4 + 0];
+        const float cy = artifact_.link_masses_com[k * 4 + 1];
+        const float cz = artifact_.link_masses_com[k * 4 + 2];
+        const float m  = artifact_.link_masses_com[k * 4 + 3];
+        const float ixx = artifact_.link_inertias[k * 8 + 0];
+        const float iyy = artifact_.link_inertias[k * 8 + 1];
+        const float izz = artifact_.link_inertias[k * 8 + 2];
+        const float ixy = artifact_.link_inertias[k * 8 + 3];
+        const float ixz = artifact_.link_inertias[k * 8 + 4];
+        const float iyz = artifact_.link_inertias[k * 8 + 5];
+        auto& I = Ic[k];
+        I.fill(0.0f);
+        I[0] = ixx + m * (cy * cy + cz * cz);
+        I[1] = ixy - m * cx * cy; I[2] = ixz - m * cx * cz;
+        I[6] = I[1]; I[7] = iyy + m * (cx * cx + cz * cz); I[8] = iyz - m * cy * cz;
+        I[12] = I[2]; I[13] = I[8]; I[14] = izz + m * (cx * cx + cy * cy);
+        I[4] = -m * cz; I[5] = m * cy;
+        I[9] = m * cz; I[11] = -m * cx;
+        I[15] = -m * cy; I[16] = m * cx;
+        I[19] = m * cz; I[20] = -m * cy;
+        I[24] = -m * cz; I[26] = m * cx;
+        I[30] = m * cy; I[31] = -m * cx;
+        I[21] = m; I[28] = m; I[35] = m;
+      }
+
+      for (int k = L - 1; k >= 0; --k) {
+        const int p = artifact_.link_map[k];
+        if (p < 0 || p == k || p >= L) continue;
+        for (int col = 0; col < 6; ++col) {
+          float basis[6] = {}, xcol[6], fcol[6], pcol[6];
+          basis[col] = 1.0f;
+          sp_Xv(sR[k].data(), sp[k].data(), basis, xcol);
+          for (int r = 0; r < 6; ++r) {
+            float s = 0.0f;
+            for (int c = 0; c < 6; ++c) s += Ic[k][r * 6 + c] * xcol[c];
+            fcol[r] = s;
+          }
+          sp_XTf(sR[k].data(), sp[k].data(), fcol, pcol);
+          for (int r = 0; r < 6; ++r) Ic[p][r * 6 + col] += pcol[r];
+        }
+      }
+
+      for (int k = 0; k < L; ++k) {
+        const int jt = artifact_.joint_map_type[k];
+        const int ji = artifact_.joint_map[k];
+        if (jt < 0 || ji < 0) continue;
+        const float mult = artifact_.joint_offset_map[k * 2];
+        const int si = get_s_idx(jt);
+        float f[6];
+        for (int r = 0; r < 6; ++r) f[r] = mult * Ic[k][r * 6 + si];
+        out_mass_matrix[mb + ji * D + ji] += mult * f[si];
+        int cur = k;
+        while (true) {
+          const int p = artifact_.link_map[cur];
+          if (p < 0 || p == cur || p >= L) break;
+          float pf[6];
+          sp_XTf(sR[cur].data(), sp[cur].data(), f, pf);
+          std::memcpy(f, pf, sizeof(f));
+          cur = p;
+          const int pt = artifact_.joint_map_type[p];
+          const int pi = artifact_.joint_map[p];
+          if (pt >= 0 && pi >= 0) {
+            const float contrib = artifact_.joint_offset_map[p * 2] * f[get_s_idx(pt)];
+            if (ji == pi) {
+              out_mass_matrix[mb + ji * D + ji] += 2.0f * contrib;
+            } else {
+              out_mass_matrix[mb + ji * D + pi] += contrib;
+              out_mass_matrix[mb + pi * D + ji] += contrib;
+            }
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_crba_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& grad_mass_matrix,
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,
+      std::string& error_out) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    if (batch_size <= 0 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        grad_mass_matrix.size() != static_cast<std::size_t>(batch_size) * D * D ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      error_out = "compute_crba_backward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+
+    auto get_s_idx = [](int jt) noexcept { return (jt >= 3) ? (jt - 3) : (3 + jt); };
+    auto compute_Rp = [&](int k, int jt, float ang, float R[9], float p[3]) noexcept {
+      const float* ft = &artifact_.fixed_transforms[static_cast<std::size_t>(k) * 12u];
+      const float Rf[9] = {ft[0], ft[1], ft[2], ft[4], ft[5], ft[6], ft[8], ft[9], ft[10]};
+      p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
+      if (jt < 0) { std::memcpy(R, Rf, sizeof(Rf)); return; }
+      if (jt >= 3) {
+        const float s = std::sin(ang), c = std::cos(ang);
+        float Rj[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const int ax = jt - 3;
+        if (ax == 0) { Rj[4] = c; Rj[5] = -s; Rj[7] = s; Rj[8] = c; }
+        else if (ax == 1) { Rj[0] = c; Rj[2] = s; Rj[6] = -s; Rj[8] = c; }
+        else { Rj[0] = c; Rj[1] = -s; Rj[3] = s; Rj[4] = c; }
+        for (int r = 0; r < 3; ++r)
+          for (int cc = 0; cc < 3; ++cc)
+            R[r * 3 + cc] = Rf[r * 3 + 0] * Rj[cc] + Rf[r * 3 + 1] * Rj[3 + cc] + Rf[r * 3 + 2] * Rj[6 + cc];
+      } else {
+        std::memcpy(R, Rf, sizeof(Rf));
+        p[0] += Rf[0 * 3 + jt] * ang; p[1] += Rf[1 * 3 + jt] * ang; p[2] += Rf[2 * 3 + jt] * ang;
+      }
+    };
+    auto sp_Xv = [](const float R[9], const float p[3], const float v[6], float o[6]) noexcept {
+      const float u0 = v[3] + (v[1] * p[2] - v[2] * p[1]);
+      const float u1 = v[4] + (v[2] * p[0] - v[0] * p[2]);
+      const float u2 = v[5] + (v[0] * p[1] - v[1] * p[0]);
+      for (int i = 0; i < 3; ++i) {
+        o[i]     = R[0 * 3 + i] * v[0] + R[1 * 3 + i] * v[1] + R[2 * 3 + i] * v[2];
+        o[3 + i] = R[0 * 3 + i] * u0   + R[1 * 3 + i] * u1   + R[2 * 3 + i] * u2;
+      }
+    };
+    auto sp_XTf = [](const float R[9], const float p[3], const float f[6], float o[6]) noexcept {
+      float Rf[3];
+      for (int i = 0; i < 3; ++i) Rf[i] = R[i * 3 + 0] * f[3] + R[i * 3 + 1] * f[4] + R[i * 3 + 2] * f[5];
+      for (int i = 0; i < 3; ++i) o[3 + i] = Rf[i];
+      o[0] = (R[0] * f[0] + R[1] * f[1] + R[2] * f[2]) + (p[1] * Rf[2] - p[2] * Rf[1]);
+      o[1] = (R[3] * f[0] + R[4] * f[1] + R[5] * f[2]) + (p[2] * Rf[0] - p[0] * Rf[2]);
+      o[2] = (R[6] * f[0] + R[7] * f[1] + R[8] * f[2]) + (p[0] * Rf[1] - p[1] * Rf[0]);
+    };
+    auto dot_crf_S = [](const float a[6], const float b[6], int s) noexcept -> float {
+      switch (s) {
+        case 0: return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+        case 1: return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+        case 2: return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+        case 3: return -a[1]*b[5] + a[2]*b[4];
+        case 4: return  a[0]*b[5] - a[2]*b[3];
+        default: return -a[0]*b[4] + a[1]*b[3];
+      }
+    };
+    auto dot_crm_S = [](const float a[6], const float b[6], int s) noexcept -> float {
+      switch (s) {
+        case 0: return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+        case 1: return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+        case 2: return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+        case 3: return -a[4]*b[2] + a[5]*b[1];
+        case 4: return  a[3]*b[2] - a[5]*b[0];
+        default: return -a[3]*b[1] + a[4]*b[0];
+      }
+    };
+
+    out_grad_q.assign(static_cast<std::size_t>(batch_size) * D, 0.0f);
+    std::vector<std::array<float, 9>> sR(static_cast<std::size_t>(L));
+    std::vector<std::array<float, 3>> sp(static_cast<std::size_t>(L));
+    std::vector<std::array<float, 36>> Ic(static_cast<std::size_t>(L));
+    std::vector<std::array<float, 36>> Ic_bar(static_cast<std::size_t>(L));
+
+    for (int b = 0; b < batch_size; ++b) {
+      const std::size_t qb = static_cast<std::size_t>(b) * D;
+      const std::size_t mb = static_cast<std::size_t>(b) * D * D;
+      for (int k = 0; k < L; ++k) {
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k];
+        float q_eff = (jt >= 0 && ji >= 0)
+                          ? (artifact_.joint_offset_map[k * 2] * q[qb + ji] + artifact_.joint_offset_map[k * 2 + 1])
+                          : 0.0f;
+        compute_Rp(k, jt, q_eff, sR[k].data(), sp[k].data());
+        const float cx = artifact_.link_masses_com[k * 4 + 0], cy = artifact_.link_masses_com[k * 4 + 1];
+        const float cz = artifact_.link_masses_com[k * 4 + 2], m  = artifact_.link_masses_com[k * 4 + 3];
+        const float ixx = artifact_.link_inertias[k * 8 + 0], iyy = artifact_.link_inertias[k * 8 + 1];
+        const float izz = artifact_.link_inertias[k * 8 + 2], ixy = artifact_.link_inertias[k * 8 + 3];
+        const float ixz = artifact_.link_inertias[k * 8 + 4], iyz = artifact_.link_inertias[k * 8 + 5];
+        auto& I = Ic[k]; I.fill(0.0f); Ic_bar[k].fill(0.0f);
+        I[0] = ixx + m * (cy * cy + cz * cz); I[1] = ixy - m * cx * cy; I[2] = ixz - m * cx * cz;
+        I[6] = I[1]; I[7] = iyy + m * (cx * cx + cz * cz); I[8] = iyz - m * cy * cz;
+        I[12] = I[2]; I[13] = I[8]; I[14] = izz + m * (cx * cx + cy * cy);
+        I[4] = -m * cz; I[5] = m * cy; I[9] = m * cz; I[11] = -m * cx;
+        I[15] = -m * cy; I[16] = m * cx; I[19] = m * cz; I[20] = -m * cy;
+        I[24] = -m * cz; I[26] = m * cx; I[30] = m * cy; I[31] = -m * cx;
+        I[21] = m; I[28] = m; I[35] = m;
+      }
+      for (int k = L - 1; k >= 0; --k) {
+        const int p = artifact_.link_map[k];
+        if (p < 0 || p == k || p >= L) continue;
+        for (int col = 0; col < 6; ++col) {
+          float basis[6] = {}, xcol[6], fcol[6], pcol[6];
+          basis[col] = 1.0f;
+          sp_Xv(sR[k].data(), sp[k].data(), basis, xcol);
+          for (int r = 0; r < 6; ++r) {
+            float s = 0.0f; for (int c = 0; c < 6; ++c) s += Ic[k][r * 6 + c] * xcol[c]; fcol[r] = s;
+          }
+          sp_XTf(sR[k].data(), sp[k].data(), fcol, pcol);
+          for (int r = 0; r < 6; ++r) Ic[p][r * 6 + col] += pcol[r];
+        }
+      }
+      for (int k = 0; k < L; ++k) {
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k];
+        if (jt < 0 || ji < 0) continue;
+        const float mult = artifact_.joint_offset_map[k * 2];
+        const int si = get_s_idx(jt);
+        std::vector<int> chain;
+        std::vector<std::array<float, 6>> f_chain;
+        std::array<float, 6> f{};
+        for (int r = 0; r < 6; ++r) f[r] = mult * Ic[k][r * 6 + si];
+        chain.push_back(k); f_chain.push_back(f);
+        int cur = k;
+        while (true) {
+          const int p = artifact_.link_map[cur];
+          if (p < 0 || p == cur || p >= L) break;
+          std::array<float, 6> pf{};
+          sp_XTf(sR[cur].data(), sp[cur].data(), f.data(), pf.data());
+          f = pf; cur = p; chain.push_back(cur); f_chain.push_back(f);
+        }
+        float fbar[6] = {};
+        for (int ci = static_cast<int>(chain.size()) - 1; ci >= 0; --ci) {
+          const int cl = chain[ci];
+          const int ct = artifact_.joint_map_type[cl], cidx = artifact_.joint_map[cl];
+          if (ct >= 0 && cidx >= 0) {
+            float w = 0.0f;
+            if (cl == k) w = grad_mass_matrix[mb + ji * D + ji];
+            else if (cidx == ji) w = 2.0f * grad_mass_matrix[mb + ji * D + ji];
+            else w = grad_mass_matrix[mb + ji * D + cidx] + grad_mass_matrix[mb + cidx * D + ji];
+            fbar[get_s_idx(ct)] += w * artifact_.joint_offset_map[cl * 2];
+          }
+          if (ci > 0) {
+            const int ch = chain[ci - 1];
+            float xfbar[6];
+            sp_Xv(sR[ch].data(), sp[ch].data(), fbar, xfbar);
+            const int cht = artifact_.joint_map_type[ch], chi = artifact_.joint_map[ch];
+            if (cht >= 0 && chi >= 0) {
+              out_grad_q[qb + chi] += artifact_.joint_offset_map[ch * 2] * dot_crf_S(xfbar, f_chain[ci - 1].data(), get_s_idx(cht));
+            }
+            std::memcpy(fbar, xfbar, sizeof(fbar));
+          }
+        }
+        for (int r = 0; r < 6; ++r) Ic_bar[k][r * 6 + si] += mult * fbar[r];
+      }
+      for (int k = 0; k < L; ++k) {
+        const int p = artifact_.link_map[k];
+        if (p < 0 || p == k || p >= L) continue;
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k];
+        const bool movable = (jt >= 0 && ji >= 0);
+        const int si = movable ? get_s_idx(jt) : 0;
+        float pos_grad = 0.0f;
+        for (int col = 0; col < 6; ++col) {
+          float basis[6] = {}, cm[6], cf[6], pfa[6], cfa[6], cma[6];
+          basis[col] = 1.0f;
+          sp_Xv(sR[k].data(), sp[k].data(), basis, cm);
+          for (int r = 0; r < 6; ++r) {
+            float s = 0.0f; for (int c = 0; c < 6; ++c) s += Ic[k][r * 6 + c] * cm[c]; cf[r] = s;
+          }
+          for (int r = 0; r < 6; ++r) pfa[r] = Ic_bar[p][r * 6 + col];
+          sp_Xv(sR[k].data(), sp[k].data(), pfa, cfa);
+          if (movable) pos_grad += dot_crf_S(cfa, cf, si);
+          for (int cc = 0; cc < 6; ++cc) {
+            float s = 0.0f; for (int r = 0; r < 6; ++r) s += Ic[k][r * 6 + cc] * cfa[r]; cma[cc] = s;
+          }
+          if (movable) pos_grad -= dot_crm_S(cma, cm, si);
+          for (int r = 0; r < 6; ++r)
+            for (int cc = 0; cc < 6; ++cc) Ic_bar[k][r * 6 + cc] += cfa[r] * cm[cc];
+        }
+        if (movable) out_grad_q[qb + ji] += artifact_.joint_offset_map[k * 2] * pos_grad;
+      }
+    }
+    return true;
+  }
+
+  bool compute_rnea_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& forward_cache,
+      const std::vector<float>& grad_tau,
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,
+      std::vector<float>& out_grad_qd,
+      std::vector<float>& out_grad_qdd,
+      std::string& error_out) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    if (batch_size <= 0 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        qd.size() != static_cast<std::size_t>(batch_size) * D ||
+        grad_tau.size() != static_cast<std::size_t>(batch_size) * D ||
+        forward_cache.size() != static_cast<std::size_t>(batch_size) * L * 20u ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      error_out = "compute_rnea_backward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+
+    auto get_s_idx = [](int jt) noexcept { return (jt >= 3) ? (jt - 3) : (3 + jt); };
+    auto compute_Rp = [&](int k, int jt, float ang, float R[9], float p[3]) noexcept {
+      const float* ft = &artifact_.fixed_transforms[static_cast<std::size_t>(k) * 12u];
+      const float Rf[9] = {ft[0], ft[1], ft[2], ft[4], ft[5], ft[6], ft[8], ft[9], ft[10]};
+      p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
+      if (jt < 0) { std::memcpy(R, Rf, sizeof(Rf)); return; }
+      if (jt >= 3) {
+        const float s = std::sin(ang), c = std::cos(ang);
+        float Rj[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+        const int ax = jt - 3;
+        if (ax == 0) { Rj[4] = c; Rj[5] = -s; Rj[7] = s; Rj[8] = c; }
+        else if (ax == 1) { Rj[0] = c; Rj[2] = s; Rj[6] = -s; Rj[8] = c; }
+        else { Rj[0] = c; Rj[1] = -s; Rj[3] = s; Rj[4] = c; }
+        for (int r = 0; r < 3; ++r)
+          for (int cc = 0; cc < 3; ++cc)
+            R[r * 3 + cc] = Rf[r * 3 + 0] * Rj[cc] + Rf[r * 3 + 1] * Rj[3 + cc] + Rf[r * 3 + 2] * Rj[6 + cc];
+      } else {
+        std::memcpy(R, Rf, sizeof(Rf));
+        p[0] += Rf[0 * 3 + jt] * ang; p[1] += Rf[1 * 3 + jt] * ang; p[2] += Rf[2 * 3 + jt] * ang;
+      }
+    };
+    auto sp_Xv = [](const float R[9], const float p[3], const float v[6], float o[6]) noexcept {
+      const float u0 = v[3] + (v[1] * p[2] - v[2] * p[1]);
+      const float u1 = v[4] + (v[2] * p[0] - v[0] * p[2]);
+      const float u2 = v[5] + (v[0] * p[1] - v[1] * p[0]);
+      for (int i = 0; i < 3; ++i) {
+        o[i]     = R[0 * 3 + i] * v[0] + R[1 * 3 + i] * v[1] + R[2 * 3 + i] * v[2];
+        o[3 + i] = R[0 * 3 + i] * u0   + R[1 * 3 + i] * u1   + R[2 * 3 + i] * u2;
+      }
+    };
+    auto sp_XTf = [](const float R[9], const float p[3], const float f[6], float o[6]) noexcept {
+      float Rf[3];
+      for (int i = 0; i < 3; ++i) Rf[i] = R[i * 3 + 0] * f[3] + R[i * 3 + 1] * f[4] + R[i * 3 + 2] * f[5];
+      for (int i = 0; i < 3; ++i) o[3 + i] = Rf[i];
+      o[0] = (R[0] * f[0] + R[1] * f[1] + R[2] * f[2]) + (p[1] * Rf[2] - p[2] * Rf[1]);
+      o[1] = (R[3] * f[0] + R[4] * f[1] + R[5] * f[2]) + (p[2] * Rf[0] - p[0] * Rf[2]);
+      o[2] = (R[6] * f[0] + R[7] * f[1] + R[8] * f[2]) + (p[0] * Rf[1] - p[1] * Rf[0]);
+    };
+    auto sp_Ia = [&](int k, const float u[6], float o[6]) noexcept {
+      const float cx = artifact_.link_masses_com[k * 4 + 0], cy = artifact_.link_masses_com[k * 4 + 1];
+      const float cz = artifact_.link_masses_com[k * 4 + 2], m  = artifact_.link_masses_com[k * 4 + 3];
+      const float ixx = artifact_.link_inertias[k * 8 + 0], iyy = artifact_.link_inertias[k * 8 + 1];
+      const float izz = artifact_.link_inertias[k * 8 + 2], ixy = artifact_.link_inertias[k * 8 + 3];
+      const float ixz = artifact_.link_inertias[k * 8 + 4], iyz = artifact_.link_inertias[k * 8 + 5];
+      const float h0 = u[3] + u[1] * cz - u[2] * cy;
+      const float h1 = u[4] + u[2] * cx - u[0] * cz;
+      const float h2 = u[5] + u[0] * cy - u[1] * cx;
+      o[3] = m * h0; o[4] = m * h1; o[5] = m * h2;
+      o[0] = (ixx * u[0] + ixy * u[1] + ixz * u[2]) + m * (cy * h2 - cz * h1);
+      o[1] = (ixy * u[0] + iyy * u[1] + iyz * u[2]) + m * (cz * h0 - cx * h2);
+      o[2] = (ixz * u[0] + iyz * u[1] + izz * u[2]) + m * (cx * h1 - cy * h0);
+    };
+    auto crm = [](const float a[6], const float b[6], float o[6]) noexcept {
+      o[0] = a[1]*b[2] - a[2]*b[1]; o[1] = a[2]*b[0] - a[0]*b[2]; o[2] = a[0]*b[1] - a[1]*b[0];
+      o[3] = (a[1]*b[5] - a[2]*b[4]) + (a[4]*b[2] - a[5]*b[1]);
+      o[4] = (a[2]*b[3] - a[0]*b[5]) + (a[5]*b[0] - a[3]*b[2]);
+      o[5] = (a[0]*b[4] - a[1]*b[3]) + (a[3]*b[1] - a[4]*b[0]);
+    };
+    auto crf = [](const float v[6], const float f[6], float o[6]) noexcept {
+      o[0] = -v[2]*f[1] + v[1]*f[2] - v[5]*f[4] + v[4]*f[5];
+      o[1] =  v[2]*f[0] - v[0]*f[2] + v[5]*f[3] - v[3]*f[5];
+      o[2] = -v[1]*f[0] + v[0]*f[1] - v[4]*f[3] + v[3]*f[4];
+      o[3] = -v[2]*f[4] + v[1]*f[5];
+      o[4] =  v[2]*f[3] - v[0]*f[5];
+      o[5] = -v[1]*f[3] + v[0]*f[4];
+    };
+    auto dot_crf_S = [](const float a[6], const float b[6], int s) noexcept -> float {
+      switch (s) {
+        case 0: return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+        case 1: return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+        case 2: return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+        case 3: return -a[1]*b[5] + a[2]*b[4];
+        case 4: return  a[0]*b[5] - a[2]*b[3];
+        default: return -a[0]*b[4] + a[1]*b[3];
+      }
+    };
+    auto dot_crm_S = [](const float a[6], const float b[6], int s) noexcept -> float {
+      switch (s) {
+        case 0: return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+        case 1: return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+        case 2: return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+        case 3: return -a[4]*b[2] + a[5]*b[1];
+        case 4: return  a[3]*b[2] - a[5]*b[0];
+        default: return -a[3]*b[1] + a[4]*b[0];
+      }
+    };
+
+    out_grad_q.assign(static_cast<std::size_t>(batch_size) * D, 0.0f);
+    out_grad_qd.assign(static_cast<std::size_t>(batch_size) * D, 0.0f);
+    out_grad_qdd.assign(static_cast<std::size_t>(batch_size) * D, 0.0f);
+    std::vector<std::array<float, 6>> sv(L), sa(L), sf(L), sa_bar(L), sv_bar(L);
+    std::vector<std::array<float, 9>> sR(L);
+    std::vector<std::array<float, 3>> sp(L);
+    float grav[6] = {0, 0, 0, 0, 0, 9.81f};
+    if (artifact_.gravity.size() >= 6u) {
+      for (int i = 0; i < 6; ++i) grav[i] = artifact_.gravity[i];
+    }
+
+    for (int b = 0; b < batch_size; ++b) {
+      const std::size_t qb = static_cast<std::size_t>(b) * D;
+      for (int k = 0; k < L; ++k) {
+        const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u;
+        for (int i = 0; i < 6; ++i) {
+          sv[k][i] = forward_cache[cb + i];
+          sa[k][i] = forward_cache[cb + 6 + i];
+          sf[k][i] = forward_cache[cb + 12 + i];
+          sa_bar[k][i] = 0.0f;
+          sv_bar[k][i] = 0.0f;
+        }
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k];
+        float q_eff = (jt >= 0 && ji >= 0)
+                          ? (artifact_.joint_offset_map[k * 2] * q[qb + ji] + artifact_.joint_offset_map[k * 2 + 1])
+                          : 0.0f;
+        compute_Rp(k, jt, q_eff, sR[k].data(), sp[k].data());
+      }
+      // Pass 1 (root -> leaf)
+      for (int k = 0; k < L; ++k) {
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k], p = artifact_.link_map[k];
+        const bool is_root = (p < 0 || p == k || p >= L);
+        const auto fk = sf[k];
+        std::array<float, 6> fbar{};
+        float mult = 1.0f;
+        if (jt >= 0 && ji >= 0) {
+          mult = artifact_.joint_offset_map[k * 2];
+          fbar[get_s_idx(jt)] += mult * grad_tau[qb + ji];
+        }
+        if (!is_root) {
+          float xf[6];
+          sp_Xv(sR[k].data(), sp[k].data(), sf[p].data(), xf);
+          for (int i = 0; i < 6; ++i) fbar[i] += xf[i];
+          if (jt >= 0 && ji >= 0) {
+            out_grad_q[qb + ji] += mult * dot_crf_S(xf, fk.data(), get_s_idx(jt));
+          }
+        }
+        sf[k] = fbar;
+      }
+      // Pass 2 (leaf -> root)
+      for (int k = L - 1; k >= 0; --k) {
+        const int jt = artifact_.joint_map_type[k], ji = artifact_.joint_map[k], p = artifact_.link_map[k];
+        const bool is_root = (p < 0 || p == k || p >= L);
+        auto ab = sa_bar[k], vb = sv_bar[k], fb = sf[k];
+        float t1[6], t2[6];
+        sp_Ia(k, fb.data(), t1);
+        for (int i = 0; i < 6; ++i) ab[i] += t1[i];
+        sp_Ia(k, sv[k].data(), t1);
+        crf(fb.data(), t1, t2);
+        for (int i = 0; i < 6; ++i) vb[i] -= t2[i];
+        crm(sv[k].data(), fb.data(), t1);
+        sp_Ia(k, t1, t2);
+        for (int i = 0; i < 6; ++i) vb[i] -= t2[i];
+
+        float mult = 1.0f;
+        if (jt >= 0 && ji >= 0) {
+          mult = artifact_.joint_offset_map[k * 2];
+          const int si = get_s_idx(jt);
+          const float qd_k = mult * qd[qb + ji];
+          out_grad_qdd[qb + ji] += mult * ab[si];
+          float crf_va[6]; crf(sv[k].data(), ab.data(), crf_va);
+          out_grad_qd[qb + ji] -= mult * crf_va[si];
+          float sqd[6] = {}; sqd[si] = qd_k;
+          float crf_sa[6]; crf(sqd, ab.data(), crf_sa);
+          for (int i = 0; i < 6; ++i) vb[i] += crf_sa[i];
+        }
+        if (!is_root) {
+          float xta[6]; sp_XTf(sR[k].data(), sp[k].data(), ab.data(), xta);
+          for (int i = 0; i < 6; ++i) sa_bar[p][i] += xta[i];
+          if (jt >= 0 && ji >= 0) {
+            float xap[6]; sp_Xv(sR[k].data(), sp[k].data(), sa[p].data(), xap);
+            out_grad_q[qb + ji] -= mult * dot_crm_S(ab.data(), xap, get_s_idx(jt));
+          }
+        } else if (jt >= 0 && ji >= 0) {
+          float xag[6]; sp_Xv(sR[k].data(), sp[k].data(), grav, xag);
+          out_grad_q[qb + ji] -= mult * dot_crm_S(ab.data(), xag, get_s_idx(jt));
+        }
+        if (jt >= 0 && ji >= 0) {
+          out_grad_qd[qb + ji] += mult * vb[get_s_idx(jt)];
+        }
+        if (!is_root) {
+          float xtv[6]; sp_XTf(sR[k].data(), sp[k].data(), vb.data(), xtv);
+          for (int i = 0; i < 6; ++i) sv_bar[p][i] += xtv[i];
+          if (jt >= 0 && ji >= 0) {
+            float xvp[6]; sp_Xv(sR[k].data(), sp[k].data(), sv[p].data(), xvp);
+            out_grad_q[qb + ji] -= mult * dot_crm_S(vb.data(), xvp, get_s_idx(jt));
+          }
+        }
+      }
     }
     return true;
   }

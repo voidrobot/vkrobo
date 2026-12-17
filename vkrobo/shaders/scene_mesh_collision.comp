@@ -1,0 +1,316 @@
+#version 450
+
+// Phase 5-A: Static 3D Triangle Mesh BVH Scene Collision
+// Dedicated pass accumulated into SceneCollision output buffers when num_meshes > 0.
+// Adreno A623 constraints: local_size_x = 128, zero float atomics, zero 8-bit storage,
+// shared memory = 512 B << 32 KiB, explicit std430.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const float SDF_EPS = 1.0e-6;
+const int MAX_BVH_STACK = 64;
+
+layout(push_constant) uniform PushConstants {
+    int batch_size;
+    int num_spheres;
+    int num_meshes;
+    uint flags;  // bit 0: accumulate, bit 1: sum_distance
+    float weight;
+    float eta;
+} pc;
+
+struct InvPose {
+    vec4 t_qw;
+    vec4 qxyz_pad;
+};
+
+struct MeshObstacleHeader {
+    InvPose inv_pose;
+    vec4 bbox_max_dist;  // (bbox_x, bbox_y, bbox_z, max_distance)
+    vec4 world_center;
+    vec4 world_extent;
+    uvec4 bvh_tri;       // (bvh_node_offset, bvh_node_count, tri_offset, tri_count)
+    uvec4 flags;         // (enabled, layer_mask, pad2, pad3)
+};
+
+struct BvhNode {
+    vec3 lo;
+    int left_or_first;
+    vec3 hi;
+    int right_or_count;
+};
+
+struct MeshTriangle {
+    vec4 v0;
+    vec4 v1;
+    vec4 v2;
+};
+
+struct MeshTriNormals {
+    vec4 n_face;
+    vec4 n_v0;
+    vec4 n_v1;
+    vec4 n_v2;
+    vec4 n_e01;
+    vec4 n_e12;
+    vec4 n_e20;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RobotSpheres { vec4 data[]; } robot_spheres;
+layout(std430, set = 0, binding = 1) readonly buffer MeshHeaders { MeshObstacleHeader data[]; } meshes;
+layout(std430, set = 0, binding = 2) readonly buffer BvhNodes { BvhNode data[]; } bvh_nodes;
+layout(std430, set = 0, binding = 3) readonly buffer Triangles { MeshTriangle data[]; } triangles;
+layout(std430, set = 0, binding = 4) readonly buffer TriNormals { MeshTriNormals data[]; } tri_normals;
+layout(std430, set = 0, binding = 5) readonly buffer SphereMask { uint data[]; } sphere_mask;
+layout(std430, set = 0, binding = 6) buffer OutDistances { float data[]; } out_dist;
+layout(std430, set = 0, binding = 7) buffer OutGradients { vec4 data[]; } out_grad;
+
+shared float sh_cost[128];
+
+vec3 rotate_quat_wxyz(float qw, vec3 qxyz, vec3 v) {
+    vec3 t = 2.0 * cross(qxyz, v);
+    return v + qw * t + cross(qxyz, t);
+}
+
+vec3 to_local(InvPose inv, vec3 world_pt) {
+    return rotate_quat_wxyz(inv.t_qw.w, inv.qxyz_pad.xyz, world_pt) + inv.t_qw.xyz;
+}
+
+vec3 grad_to_world(InvPose inv, vec3 g_local) {
+    return rotate_quat_wxyz(inv.t_qw.w, -inv.qxyz_pad.xyz, g_local);
+}
+
+float point_aabb_dist_sq(vec3 p, BvhNode n) {
+    vec3 d = max(max(n.lo - p, p - n.hi), vec3(0.0));
+    return dot(d, d);
+}
+
+vec3 closest_point_on_triangle(vec3 p, vec3 a, vec3 b, vec3 c, out int feature_out) {
+    vec3 ab = b - a;
+    vec3 ac = c - a;
+    vec3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { feature_out = 1; return a; }
+
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { feature_out = 2; return b; }
+
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float denom = d1 - d3;
+        float v = (denom > 0.0) ? (d1 / denom) : 0.0;
+        feature_out = 4;
+        return a + ab * v;
+    }
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { feature_out = 3; return c; }
+
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float denom = d2 - d6;
+        float w = (denom > 0.0) ? (d2 / denom) : 0.0;
+        feature_out = 6;
+        return a + ac * w;
+    }
+
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float denom = (d4 - d3) + (d5 - d6);
+        float w = (denom > 0.0) ? ((d4 - d3) / denom) : 0.0;
+        feature_out = 5;
+        return b + (c - b) * w;
+    }
+
+    float denom = va + vb + vc;
+    if (abs(denom) <= 1.0e-20) { feature_out = 1; return a; }
+    float inv_denom = 1.0 / denom;
+    feature_out = 0;
+    return a + ab * (vb * inv_denom) + ac * (vc * inv_denom);
+}
+
+vec3 fetch_feature_normal(uint tri_idx, int feature) {
+    MeshTriNormals tn = tri_normals.data[tri_idx];
+    if (feature == 1) return tn.n_v0.xyz;
+    if (feature == 2) return tn.n_v1.xyz;
+    if (feature == 3) return tn.n_v2.xyz;
+    if (feature == 4) return tn.n_e01.xyz;
+    if (feature == 5) return tn.n_e12.xyz;
+    if (feature == 6) return tn.n_e20.xyz;
+    return tn.n_face.xyz;
+}
+
+// Returns vec4(signed_dist, grad_local_inward) where grad_local_inward = -grad(SDF).
+vec4 mesh_local_sdf(MeshObstacleHeader hdr, vec3 p, float query_distance) {
+    uint node_off = hdr.bvh_tri.x;
+    uint node_cnt = hdr.bvh_tri.y;
+    uint tri_off = hdr.bvh_tri.z;
+    float max_dist = max(hdr.bbox_max_dist.w, query_distance);
+    if (node_cnt == 0u || !(max_dist > 0.0)) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    float best_dist_sq = max_dist * max_dist;
+    vec3 best_pt = p;
+    int best_tri = -1;
+    int best_feature = 0;
+
+    if (point_aabb_dist_sq(p, bvh_nodes.data[node_off]) > best_dist_sq) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    int stack[MAX_BVH_STACK];
+    int sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+        int nid = stack[--sp];
+        BvhNode node = bvh_nodes.data[node_off + uint(nid)];
+        if (point_aabb_dist_sq(p, node) > best_dist_sq) {
+            continue;
+        }
+        if (node.left_or_first < 0) {
+            uint first = uint(-(node.left_or_first + 1));
+            uint cnt = uint(node.right_or_count);
+            for (uint i = 0u; i < cnt; ++i) {
+                uint ti = tri_off + first + i;
+                MeshTriangle tri = triangles.data[ti];
+                int feat = 0;
+                vec3 cl = closest_point_on_triangle(p, tri.v0.xyz, tri.v1.xyz, tri.v2.xyz, feat);
+                vec3 diff = p - cl;
+                float d2 = dot(diff, diff);
+                if (d2 < best_dist_sq) {
+                    best_dist_sq = d2;
+                    best_pt = cl;
+                    best_tri = int(ti);
+                    best_feature = feat;
+                }
+            }
+        } else {
+            int left = node.left_or_first;
+            int right = node.right_or_count;
+            float dl = point_aabb_dist_sq(p, bvh_nodes.data[node_off + uint(left)]);
+            float dr = point_aabb_dist_sq(p, bvh_nodes.data[node_off + uint(right)]);
+            if (dl <= dr) {
+                if (dr <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = right;
+                if (dl <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = left;
+            } else {
+                if (dl <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = left;
+                if (dr <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = right;
+            }
+        }
+    }
+
+    if (best_tri < 0) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    vec3 delta = best_pt - p;
+    float dist = sqrt(best_dist_sq);
+    vec3 n_pseudo = fetch_feature_normal(uint(best_tri), best_feature);
+    // p - best_pt = -delta
+    float sgn = (dot(-delta, n_pseudo) >= 0.0) ? 1.0 : -1.0;
+    float signed_dist = dist * sgn;
+    // Inward gradient (-grad SDF): matches cuboid/capsule/cylinder/voxel convention.
+    vec3 g_inward = (dist > SDF_EPS) ? (delta * (sgn / dist)) : (-n_pseudo);
+    return vec4(signed_dist, g_inward);
+}
+
+void accumulate_activated(InvPose inv, vec4 sdf_res, float radius, inout float cost_sum, inout vec3 grad_sum) {
+    float pen = -sdf_res.x + (radius + pc.eta);
+    if (!(pen > 0.0)) {
+        return;
+    }
+    float c;
+    float grad_scale;
+    if (pen > pc.eta) {
+        c = pen - 0.5 * pc.eta;
+        grad_scale = 1.0;
+    } else {
+        c = 0.5 * pen * pen / pc.eta;
+        grad_scale = pen / pc.eta;
+    }
+    vec3 g_local = grad_scale * sdf_res.yzw;
+    cost_sum += c;
+    grad_sum += grad_to_world(inv, g_local);
+}
+
+void main() {
+    int b = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    if (b >= pc.batch_size) {
+        return;
+    }
+
+    bool accumulate = (pc.flags & 1u) != 0u;
+    bool sum_distance = (pc.flags & 2u) != 0u;
+    float lane_cost = 0.0;
+
+    for (int s = lane; s < pc.num_spheres; s += 128) {
+        int sph_idx = b * pc.num_spheres + s;
+        vec4 sph = robot_spheres.data[sph_idx];
+        float r = sph.w;
+        float cost_sum = 0.0;
+        vec3 grad_sum = vec3(0.0);
+
+        if (r >= 0.0) {
+            uint smask = sphere_mask.data[s];
+            float r_adj = r + pc.eta;
+            for (int i = 0; i < pc.num_meshes; ++i) {
+                MeshObstacleHeader hdr = meshes.data[i];
+                if (hdr.flags.x == 0u || (hdr.flags.y & smask) == 0u) {
+                    continue;
+                }
+                vec3 lp = to_local(hdr.inv_pose, sph.xyz);
+                vec4 res = mesh_local_sdf(hdr, lp, r_adj);
+                accumulate_activated(hdr.inv_pose, res, r, cost_sum, grad_sum);
+            }
+        }
+
+        float w_cost = pc.weight * cost_sum;
+        vec3 w_grad = pc.weight * grad_sum;
+
+        if (sum_distance) {
+            lane_cost += w_cost;
+        } else {
+            if (accumulate) {
+                if (w_cost > 0.0) {
+                    out_dist.data[sph_idx] += w_cost;
+                }
+            } else {
+                out_dist.data[sph_idx] = w_cost;
+            }
+        }
+
+        if (accumulate) {
+            if (w_cost > 0.0) {
+                vec4 prev = out_grad.data[sph_idx];
+                out_grad.data[sph_idx] = vec4(prev.xyz + w_grad, prev.w);
+            }
+        } else {
+            out_grad.data[sph_idx] = vec4(w_grad, 0.0);
+        }
+    }
+
+    if (sum_distance) {
+        sh_cost[lane] = lane_cost;
+        barrier();
+        for (int stride = 64; stride > 0; stride >>= 1) {
+            if (lane < stride) {
+                sh_cost[lane] += sh_cost[lane + stride];
+            }
+            barrier();
+        }
+        if (lane == 0) {
+            if (accumulate) {
+                out_dist.data[b] += sh_cost[0];
+            } else {
+                out_dist.data[b] = sh_cost[0];
+            }
+        }
+    }
+}

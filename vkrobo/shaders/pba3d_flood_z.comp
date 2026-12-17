@@ -1,0 +1,69 @@
+#version 450
+
+// Phase 5-B: PBA3D Phase 1 — Bidirectional Z-Flood (1:1 port of pba3d_kernel.cuh:65-104)
+// Adreno A623 constraints: local_size = (32, 4, 1) = 128 threads, 0 B shared mem, zero float atomics.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+const int COORD_MASK = 0x3FF;
+const int MAX_COORD_DIST = 2147483647;
+
+layout(push_constant) uniform PushConstants {
+    int sx;
+    int sy;
+    int sz;
+    int pad0;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InGrid { int data[]; } in_grid;
+layout(std430, set = 0, binding = 1) buffer OutGrid { int data[]; } out_grid;
+
+int encode_site(int x, int y, int z, int empty_flag, int stack_flag) {
+    return (x << 20) | (y << 10) | z | (empty_flag << 31) | (stack_flag << 30);
+}
+
+bool is_empty_voxel(int packed) {
+    return ((uint(packed) >> 31u) & 1u) != 0u;
+}
+
+int safe_z(int packed) {
+    return is_empty_voxel(packed) ? MAX_COORD_DIST : (packed & COORD_MASK);
+}
+
+int voxel_index(int x, int y, int z, int stride_x, int stride_y) {
+    return (z * stride_y + y) * stride_x + x;
+}
+
+void main() {
+    int col_x = int(gl_GlobalInvocationID.x);
+    int col_y = int(gl_GlobalInvocationID.y);
+    if (col_x >= pc.sx || col_y >= pc.sy) {
+        return;
+    }
+
+    int z_stride = pc.sx * pc.sy;
+    int idx = voxel_index(col_x, col_y, 0, pc.sx, pc.sy);
+
+    int propagated = encode_site(0, 0, 0, 1, 0);
+    for (int z = 0; z < pc.sz; ++z, idx += z_stride) {
+        int current = in_grid.data[idx];
+        if (!is_empty_voxel(current)) {
+            propagated = current;
+        }
+        out_grid.data[idx] = propagated;
+    }
+
+    idx -= z_stride + z_stride;
+    for (int z = pc.sz - 2; z >= 0; --z, idx -= z_stride) {
+        int back_z = safe_z(propagated);
+        int dist_back = abs(back_z - z);
+
+        int fwd_entry = out_grid.data[idx];
+        int fwd_z = safe_z(fwd_entry);
+        int dist_fwd = abs(fwd_z - z);
+
+        if (dist_fwd < dist_back) {
+            propagated = fwd_entry;
+        }
+        out_grid.data[idx] = propagated;
+    }
+}

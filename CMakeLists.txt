@@ -107,21 +107,38 @@ vkrobo_add_compute_shader(vkrobo_shader_bspline_dt vkrobo/shaders/bspline_time_s
 vkrobo_add_compute_shader(vkrobo_shader_cspace_cost vkrobo/shaders/cspace_state_cost.comp)
 vkrobo_add_compute_shader(vkrobo_shader_rnea_fwd vkrobo/shaders/rnea_forward.comp)
 vkrobo_add_compute_shader(vkrobo_shader_cost_reduce vkrobo/shaders/trajopt_cost_reduce.comp)
+vkrobo_add_compute_shader(vkrobo_shader_mesh_sdf vkrobo/shaders/mesh_sdf_query.comp)
+vkrobo_add_compute_shader(vkrobo_shader_scene_mesh_collision vkrobo/shaders/scene_mesh_collision.comp)
+vkrobo_add_compute_shader(vkrobo_shader_scene_mesh_collision_swept vkrobo/shaders/scene_mesh_collision_swept.comp)
+vkrobo_add_compute_shader(vkrobo_shader_pba3d_flood_z vkrobo/shaders/pba3d_flood_z.comp)
+vkrobo_add_compute_shader(vkrobo_shader_pba3d_maurer vkrobo/shaders/pba3d_maurer_axis.comp)
+vkrobo_add_compute_shader(vkrobo_shader_pba3d_color vkrobo/shaders/pba3d_color_axis.comp)
+vkrobo_add_compute_shader(vkrobo_shader_filter_depth vkrobo/shaders/filter_depth.comp)
+vkrobo_add_compute_shader(vkrobo_shader_crba_fwd vkrobo/shaders/crba_forward.comp)
+vkrobo_add_compute_shader(vkrobo_shader_crba_bwd vkrobo/shaders/crba_backward.comp)
+vkrobo_add_compute_shader(vkrobo_shader_rnea_bwd vkrobo/shaders/rnea_backward.comp)
 
 # ---------------------------------------------------------------------------
 # Core library target: libvkrobo
 # ---------------------------------------------------------------------------
 add_library(vkrobo SHARED
+  vkrobo/src/advanced_costs_planners.cpp
   vkrobo/src/artifact.cpp
   vkrobo/src/attachment.cpp
   vkrobo/src/c_api.cpp
+  vkrobo/src/control_utilities.cpp
   vkrobo/src/cpu_backend.cpp
+  vkrobo/src/extended_optimizers.cpp
   vkrobo/src/grasp_collision.cpp
   vkrobo/src/inverse_kinematics.cpp
   vkrobo/src/joint_target_servo.cpp
+  vkrobo/src/mapper3d.cpp
+  vkrobo/src/mesh_bvh.cpp
   vkrobo/src/motion_planner.cpp
   vkrobo/src/motion_retargeter.cpp
   vkrobo/src/mpc.cpp
+  vkrobo/src/pose_calibration.cpp
+  vkrobo/src/robot_loader.cpp
   vkrobo/src/robot_segmenter.cpp
   vkrobo/src/rrt.cpp
   vkrobo/src/sphere_fit.cpp
@@ -175,6 +192,16 @@ if(VKROBO_COMPILE_SHADERS)
     vkrobo_shader_cspace_cost
     vkrobo_shader_rnea_fwd
     vkrobo_shader_cost_reduce
+    vkrobo_shader_mesh_sdf
+    vkrobo_shader_scene_mesh_collision
+    vkrobo_shader_scene_mesh_collision_swept
+    vkrobo_shader_pba3d_flood_z
+    vkrobo_shader_pba3d_maurer
+    vkrobo_shader_pba3d_color
+    vkrobo_shader_filter_depth
+    vkrobo_shader_crba_fwd
+    vkrobo_shader_crba_bwd
+    vkrobo_shader_rnea_bwd
   )
 endif()
 
@@ -274,6 +301,103 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5a_golden_test vkrobo/tests/phase5a_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5a_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5a_golden_test
+    COMMAND vkrobo_phase5a_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5a_mesh_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5b_golden_test vkrobo/tests/phase5b_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5b_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5b_golden_test
+    COMMAND vkrobo_phase5b_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5b_mapper_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5c_golden_test vkrobo/tests/phase5c_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5c_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5c_golden_test
+    COMMAND vkrobo_phase5c_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5d_golden_test vkrobo/tests/phase5d_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5d_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5d_golden_test
+    COMMAND vkrobo_phase5d_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase5d_dynamics_v090"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5e_golden_test vkrobo/tests/phase5e_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5e_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5e_golden_test
+    COMMAND vkrobo_phase5e_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5f_golden_test vkrobo/tests/phase5f_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5f_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5f_golden_test
+    COMMAND vkrobo_phase5f_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5g_golden_test vkrobo/tests/phase5g_golden_test.cpp)
+  target_link_libraries(vkrobo_phase5g_golden_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5g_golden_test
+    COMMAND vkrobo_phase5g_golden_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5_legacy_mapper_calib_test vkrobo/tests/phase5_legacy_mapper_calib_test.cpp)
+  target_link_libraries(vkrobo_phase5_legacy_mapper_calib_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5_legacy_mapper_calib_test
+    COMMAND vkrobo_phase5_legacy_mapper_calib_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5_legacy_dyn_opt_test vkrobo/tests/phase5_legacy_dyn_opt_test.cpp)
+  target_link_libraries(vkrobo_phase5_legacy_dyn_opt_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5_legacy_dyn_opt_test
+    COMMAND vkrobo_phase5_legacy_dyn_opt_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
+  add_executable(vkrobo_phase5_legacy_cost_ctrl_test vkrobo/tests/phase5_legacy_cost_ctrl_test.cpp)
+  target_link_libraries(vkrobo_phase5_legacy_cost_ctrl_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_phase5_legacy_cost_ctrl_test
+    COMMAND vkrobo_phase5_legacy_cost_ctrl_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
             "${VKROBO_SPIRV_DIR}"
   )
 

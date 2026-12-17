@@ -1,0 +1,106 @@
+#version 450
+
+// Phase 5-B: PBA3D Phase 2a/3a — Maurer Axis Stack Construction (pba3d_kernel.cuh:118-220)
+// Uses GLSL 450 core imulExtended() for exact 64-bit signed Voronoi dominance test (zero int64 ext).
+// Adreno A623 constraints: local_size = (32, 4, 1) = 128 threads, 0 B shared mem.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+const int COORD_MASK = 0x3FF;
+
+layout(push_constant) uniform PushConstants {
+    int sx;
+    int sy;
+    int sz;
+    int pad0;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer InGrid { int data[]; } in_grid;
+layout(std430, set = 0, binding = 1) buffer StackGrid { int data[]; } stack_grid;
+
+int encode_site(int x, int y, int z, int empty_flag, int stack_flag) {
+    return (x << 20) | (y << 10) | z | (empty_flag << 31) | (stack_flag << 30);
+}
+
+ivec3 decode_site(int packed) {
+    return ivec3((packed >> 20) & COORD_MASK, (packed >> 10) & COORD_MASK, packed & COORD_MASK);
+}
+
+bool is_empty_voxel(int packed) {
+    return ((uint(packed) >> 31u) & 1u) != 0u;
+}
+
+bool has_stack_below(int packed) {
+    return ((uint(packed) >> 30u) & 1u) != 0u;
+}
+
+int voxel_index(int x, int y, int z, int stride_x, int stride_y) {
+    return (z * stride_y + y) * stride_x + x;
+}
+
+bool is_voronoi_dominated(
+    int ax, int ay, int az,
+    int bx, int by, int bz,
+    int cx, int cy, int cz,
+    int qx, int qz) {
+    int dy_ab = by - ay;
+    int dy_bc = cy - by;
+
+    // For coords in [0, 1023], inner terms are bounded by |term| <= 6.3e6 << INT32_MAX.
+    int term_l = (ay + by) * dy_ab + (bx - ax) * (ax + bx - (qx << 1)) + (bz - az) * (az + bz - (qz << 1));
+    int term_r = (by + cy) * dy_bc + (cx - bx) * (bx + cx - (qx << 1)) + (cz - bz) * (bz + cz - (qz << 1));
+
+    int lhs_hi, lhs_lo;
+    int rhs_hi, rhs_lo;
+    imulExtended(term_l, dy_bc, lhs_hi, lhs_lo);
+    imulExtended(term_r, dy_ab, rhs_hi, rhs_lo);
+    return (lhs_hi > rhs_hi) || (lhs_hi == rhs_hi && uint(lhs_lo) > uint(rhs_lo));
+}
+
+void main() {
+    int col_x = int(gl_GlobalInvocationID.x);
+    int col_z = int(gl_GlobalInvocationID.y);
+    if (col_x >= pc.sx || col_z >= pc.sz) {
+        return;
+    }
+
+    int idx = voxel_index(col_x, 0, col_z, pc.sx, pc.sy);
+    int top_row = 0;
+    int top_entry = encode_site(0, 0, 0, 1, 0);
+    int below_entry = encode_site(0, 0, 0, 1, 0);
+    int has_pred = 0;
+    int voxel = encode_site(0, 0, 0, 1, 0);
+
+    for (int y = 0; y < pc.sy; ++y, idx += pc.sx) {
+        voxel = in_grid.data[idx];
+        if (!is_empty_voxel(voxel)) {
+            while (has_stack_below(top_entry)) {
+                ivec3 below = decode_site(below_entry);
+                ivec3 top = decode_site(top_entry);
+                ivec3 site = decode_site(voxel);
+                if (!is_voronoi_dominated(
+                        below.x, top.y, below.z,
+                        top.x, top_row, top.z,
+                        site.x, y, site.z,
+                        col_x, col_z)) {
+                    break;
+                }
+                top_row = top.y;
+                top_entry = below_entry;
+                if (has_stack_below(top_entry)) {
+                    below_entry = stack_grid.data[voxel_index(col_x, below.y, col_z, pc.sx, pc.sy)];
+                }
+            }
+            ivec3 site = decode_site(voxel);
+            below_entry = top_entry;
+            top_entry = encode_site(site.x, top_row, site.z, 0, has_pred);
+            top_row = y;
+            stack_grid.data[idx] = top_entry;
+            has_pred = 1;
+        }
+    }
+
+    if (is_empty_voxel(voxel)) {
+        stack_grid.data[voxel_index(col_x, pc.sy - 1, col_z, pc.sx, pc.sy)] =
+            encode_site(0, top_row, 0, 1, has_pred);
+    }
+}

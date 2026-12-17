@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "vkrobo/mesh_bvh.h"
+
 namespace vkrobo {
 
 // World-to-local inverse pose in std430-friendly 8-float layout:
@@ -91,6 +93,31 @@ struct alignas(16) VoxelGridHeader {
 };
 static_assert(sizeof(VoxelGridHeader) == 64u);
 
+struct alignas(16) MeshObstacleHeader {
+  InvPose inv_pose;
+  float bbox_size_x = 0.0f;
+  float bbox_size_y = 0.0f;
+  float bbox_size_z = 0.0f;
+  float max_distance = 0.0f;  // 0.5 * length(bbox_size)
+  float world_center_x = 0.0f;
+  float world_center_y = 0.0f;
+  float world_center_z = 0.0f;
+  float pad0 = 0.0f;
+  float world_extent_x = 0.0f;
+  float world_extent_y = 0.0f;
+  float world_extent_z = 0.0f;
+  float pad1 = 0.0f;
+  std::uint32_t bvh_node_offset = 0u;
+  std::uint32_t bvh_node_count = 0u;
+  std::uint32_t tri_offset = 0u;
+  std::uint32_t tri_count = 0u;
+  std::uint32_t enabled = 1u;
+  std::uint32_t layer_mask = 1u;
+  std::uint32_t pad2 = 0u;
+  std::uint32_t pad3 = 0u;
+};
+static_assert(sizeof(MeshObstacleHeader) == 112u);
+
 struct SceneData {
   std::vector<CuboidObstacle> cuboids;
   std::vector<CapsuleObstacle> capsules;
@@ -98,6 +125,10 @@ struct SceneData {
   std::vector<VoxelGridHeader> voxel_grids;
   // Flat C-order ESDF values (x * ny * nz + y * nz + z) concatenated across voxel_grids.
   std::vector<float> voxel_esdf_data;
+  std::vector<MeshObstacleHeader> meshes;
+  std::vector<BvhNode> mesh_bvh_nodes;
+  std::vector<MeshTriangle> mesh_triangles;
+  std::vector<MeshTriNormals> mesh_tri_normals;
 };
 
 enum class ObstacleKind : std::uint32_t {
@@ -105,6 +136,7 @@ enum class ObstacleKind : std::uint32_t {
   kCapsule = 1u,
   kCylinder = 2u,
   kVoxelGrid = 3u,
+  kMesh = 4u,
 };
 
 struct ObstacleHandle {
@@ -118,6 +150,7 @@ struct SceneConfig {
   std::uint32_t max_capsules = 64u;
   std::uint32_t max_cylinders = 32u;
   std::uint32_t max_voxel_grids = 4u;
+  std::uint32_t max_meshes = 32u;
   float max_esdf_distance = 100.0f;
 };
 
@@ -168,6 +201,19 @@ class SceneRuntime {
       const std::vector<float>& esdf_values,
       std::uint32_t layer_mask = 1u);
 
+  ObstacleHandle add_mesh(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      const std::vector<float>& vertices,
+      const std::vector<std::int32_t>& triangles,
+      std::uint32_t layer_mask = 1u);
+
+  ObstacleHandle add_mesh(
+      const std::array<float, 3>& position,
+      const std::array<float, 4>& quat_wxyz,
+      const MeshBvh& bvh,
+      std::uint32_t layer_mask = 1u);
+
   bool update_pose(
       const ObstacleHandle& handle,
       const std::array<float, 3>& position,
@@ -185,6 +231,7 @@ class SceneRuntime {
  private:
   SceneConfig cfg_;
   SceneData data_;
+  std::vector<std::array<float, 6>> mesh_local_bounds_;
   std::uint64_t id_ = 0u;
   std::uint64_t version_ = 1u;
 };

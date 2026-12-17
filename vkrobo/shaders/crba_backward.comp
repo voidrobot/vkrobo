@@ -1,0 +1,284 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
+// SPDX-License-Identifier: Apache-2.0
+// Phase 5-D: CRBA Backward (VJP of mass matrix w.r.t. q) — 1:1 port of crba_backward_kernel.cuh.
+// Adreno A623 compliant: local_size_x = 128, 0 B shared mem, 0 float atomics, 0 8-bit SSBOs.
+#version 450
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf { float q_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer GradMassBuf { float grad_mass[]; };
+layout(std430, set = 0, binding = 2) readonly buffer FixedTransformsBuf { float fixed_transforms[]; };
+layout(std430, set = 0, binding = 3) readonly buffer LinkMassComBuf { vec4 link_masses_com[]; };
+layout(std430, set = 0, binding = 4) readonly buffer LinkInertiasBuf { vec4 link_inertias[]; };
+layout(std430, set = 0, binding = 5) readonly buffer JointMapTypeBuf { int joint_map_type[]; };
+layout(std430, set = 0, binding = 6) readonly buffer JointMapBuf { int joint_map[]; };
+layout(std430, set = 0, binding = 7) readonly buffer LinkMapBuf { int link_map[]; };
+layout(std430, set = 0, binding = 8) readonly buffer JointOffsetMapBuf { vec2 joint_offset_map[]; };
+layout(std430, set = 0, binding = 9) buffer OutGradQBuf { float grad_q_out[]; };
+
+layout(push_constant) uniform PushConstants {
+  int batch_size;
+  int num_links;
+  int num_dof;
+  int pad0;
+} pc;
+
+const int MAX_LINKS = 32;
+
+int get_s_index(int j_type) {
+  return (j_type >= 3) ? (j_type - 3) : (3 + j_type);
+}
+
+void compute_local_Rp(int k, int j_type, float angle, out mat3 R_out, out vec3 p_out) {
+  int base = k * 12;
+  vec3 r0 = vec3(fixed_transforms[base + 0], fixed_transforms[base + 1], fixed_transforms[base + 2]);
+  vec3 r1 = vec3(fixed_transforms[base + 4], fixed_transforms[base + 5], fixed_transforms[base + 6]);
+  vec3 r2 = vec3(fixed_transforms[base + 8], fixed_transforms[base + 9], fixed_transforms[base + 10]);
+  p_out = vec3(fixed_transforms[base + 3], fixed_transforms[base + 7], fixed_transforms[base + 11]);
+  mat3 Rf = mat3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z));
+  if (j_type < 0) { R_out = Rf; return; }
+  if (j_type >= 3) {
+    float s = sin(angle), c = cos(angle);
+    int axis = j_type - 3;
+    mat3 Rj;
+    if (axis == 0)      Rj = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, c, s), vec3(0.0, -s, c));
+    else if (axis == 1) Rj = mat3(vec3(c, 0.0, -s), vec3(0.0, 1.0, 0.0), vec3(s, 0.0, c));
+    else                Rj = mat3(vec3(c, s, 0.0), vec3(-s, c, 0.0), vec3(0.0, 0.0, 1.0));
+    R_out = Rf * Rj;
+  } else {
+    R_out = Rf;
+    if (j_type == 0) p_out += Rf[0] * angle;
+    else if (j_type == 1) p_out += Rf[1] * angle;
+    else p_out += Rf[2] * angle;
+  }
+}
+
+void spatial_Xv_arr(mat3 R, vec3 p, float v_in[6], out float v_out[6]) {
+  vec3 w = vec3(v_in[0], v_in[1], v_in[2]);
+  vec3 vl = vec3(v_in[3], v_in[4], v_in[5]);
+  mat3 Rt = transpose(R);
+  vec3 wo = Rt * w;
+  vec3 vo = Rt * (vl + cross(w, p));
+  v_out[0] = wo.x; v_out[1] = wo.y; v_out[2] = wo.z;
+  v_out[3] = vo.x; v_out[4] = vo.y; v_out[5] = vo.z;
+}
+
+void spatial_XTf_arr(mat3 R, vec3 p, float f_in[6], out float f_out[6]) {
+  vec3 n = vec3(f_in[0], f_in[1], f_in[2]);
+  vec3 f = vec3(f_in[3], f_in[4], f_in[5]);
+  vec3 Rf = R * f;
+  vec3 no = R * n + cross(p, Rf);
+  f_out[0] = no.x; f_out[1] = no.y; f_out[2] = no.z;
+  f_out[3] = Rf.x; f_out[4] = Rf.y; f_out[5] = Rf.z;
+}
+
+float dot_crf_S(float a[6], float b[6], int s_idx) {
+  if (s_idx == 0) return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+  if (s_idx == 1) return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+  if (s_idx == 2) return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+  if (s_idx == 3) return -a[1]*b[5] + a[2]*b[4];
+  if (s_idx == 4) return  a[0]*b[5] - a[2]*b[3];
+  return -a[0]*b[4] + a[1]*b[3];
+}
+
+float dot_crm_S(float a[6], float b[6], int s_idx) {
+  if (s_idx == 0) return -a[1]*b[2] + a[2]*b[1] - a[4]*b[5] + a[5]*b[4];
+  if (s_idx == 1) return  a[0]*b[2] - a[2]*b[0] + a[3]*b[5] - a[5]*b[3];
+  if (s_idx == 2) return -a[0]*b[1] + a[1]*b[0] - a[3]*b[4] + a[4]*b[3];
+  if (s_idx == 3) return -a[4]*b[2] + a[5]*b[1];
+  if (s_idx == 4) return  a[3]*b[2] - a[5]*b[0];
+  return -a[3]*b[1] + a[4]*b[0];
+}
+
+void main() {
+  int b = int(gl_GlobalInvocationID.x);
+  if (b >= pc.batch_size || pc.num_links > MAX_LINKS) return;
+
+  int q_base = b * pc.num_dof;
+  int m_base = b * pc.num_dof * pc.num_dof;
+  for (int j = 0; j < pc.num_dof; ++j) grad_q_out[q_base + j] = 0.0;
+
+  mat3 sR[MAX_LINKS];
+  vec3 sp[MAX_LINKS];
+  float Ic[MAX_LINKS][36];
+  float Ic_bar[MAX_LINKS][36];
+
+  for (int k = 0; k < pc.num_links; ++k) {
+    int j_type = joint_map_type[k];
+    int j_idx = joint_map[k];
+    float q_eff = 0.0;
+    if (j_type >= 0 && j_idx >= 0) {
+      vec2 jo = joint_offset_map[k];
+      q_eff = jo.x * q_in[q_base + j_idx] + jo.y;
+    }
+    compute_local_Rp(k, j_type, q_eff, sR[k], sp[k]);
+
+    vec4 mc = link_masses_com[k];
+    float cx = mc.x, cy = mc.y, cz = mc.z, m = mc.w;
+    vec4 in0 = link_inertias[k * 2 + 0];
+    vec4 in1 = link_inertias[k * 2 + 1];
+    float ixx = in0.x, iyy = in0.y, izz = in0.z, ixy = in0.w;
+    float ixz = in1.x, iyz = in1.y;
+
+    for (int i = 0; i < 36; ++i) { Ic[k][i] = 0.0; Ic_bar[k][i] = 0.0; }
+    Ic[k][0] = ixx + m * (cy * cy + cz * cz);
+    Ic[k][1] = ixy - m * cx * cy;
+    Ic[k][2] = ixz - m * cx * cz;
+    Ic[k][6] = Ic[k][1];
+    Ic[k][7] = iyy + m * (cx * cx + cz * cz);
+    Ic[k][8] = iyz - m * cy * cz;
+    Ic[k][12] = Ic[k][2];
+    Ic[k][13] = Ic[k][8];
+    Ic[k][14] = izz + m * (cx * cx + cy * cy);
+    Ic[k][4] = -m * cz; Ic[k][5] =  m * cy;
+    Ic[k][9] =  m * cz; Ic[k][11] = -m * cx;
+    Ic[k][15] = -m * cy; Ic[k][16] =  m * cx;
+    Ic[k][19] =  m * cz; Ic[k][20] = -m * cy;
+    Ic[k][24] = -m * cz; Ic[k][26] =  m * cx;
+    Ic[k][30] =  m * cy; Ic[k][31] = -m * cx;
+    Ic[k][21] = m; Ic[k][28] = m; Ic[k][35] = m;
+  }
+
+  // Forward composite inertia pass (leaf -> root)
+  for (int k = pc.num_links - 1; k >= 0; --k) {
+    int parent = link_map[k];
+    if (parent < 0 || parent == k || parent >= pc.num_links) continue;
+    for (int col = 0; col < 6; ++col) {
+      float basis[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+      basis[col] = 1.0;
+      float xcol[6], fcol[6], pcol[6];
+      spatial_Xv_arr(sR[k], sp[k], basis, xcol);
+      for (int r = 0; r < 6; ++r) {
+        float s = 0.0;
+        for (int c = 0; c < 6; ++c) s += Ic[k][r * 6 + c] * xcol[c];
+        fcol[r] = s;
+      }
+      spatial_XTf_arr(sR[k], sp[k], fcol, pcol);
+      for (int r = 0; r < 6; ++r) Ic[parent][r * 6 + col] += pcol[r];
+    }
+  }
+
+  // Adjoint of M(q) extraction: for each movable link k, reverse force propagation along its ancestor chain
+  for (int k = 0; k < pc.num_links; ++k) {
+    int j_type = joint_map_type[k];
+    int j_idx = joint_map[k];
+    if (j_type < 0 || j_idx < 0) continue;
+    float mult = joint_offset_map[k].x;
+    int s_idx = get_s_index(j_type);
+
+    // Record ancestor chain from k up to root, along with forward propagated forces
+    int chain[MAX_LINKS];
+    float f_chain[MAX_LINKS][6];
+    int len = 0;
+    float f[6];
+    for (int r = 0; r < 6; ++r) f[r] = mult * Ic[k][r * 6 + s_idx];
+    chain[len] = k;
+    for (int r = 0; r < 6; ++r) f_chain[len][r] = f[r];
+    ++len;
+
+    int cur = k;
+    while (true) {
+      int parent = link_map[cur];
+      if (parent < 0 || parent == cur || parent >= pc.num_links) break;
+      float pf[6];
+      spatial_XTf_arr(sR[cur], sp[cur], f, pf);
+      for (int r = 0; r < 6; ++r) f[r] = pf[r];
+      cur = parent;
+      chain[len] = cur;
+      for (int r = 0; r < 6; ++r) f_chain[len][r] = f[r];
+      ++len;
+    }
+
+    // Reverse walk from top ancestor down to k
+    float fbar[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    for (int ci = len - 1; ci >= 0; --ci) {
+      int clink = chain[ci];
+      int c_type = joint_map_type[clink];
+      int c_idx = joint_map[clink];
+      if (c_type >= 0 && c_idx >= 0) {
+        float w = 0.0;
+        if (clink == k) {
+          w = grad_mass[m_base + j_idx * pc.num_dof + j_idx];
+        } else if (c_idx == j_idx) {
+          w = 2.0 * grad_mass[m_base + j_idx * pc.num_dof + j_idx];
+        } else {
+          w = grad_mass[m_base + j_idx * pc.num_dof + c_idx] +
+              grad_mass[m_base + c_idx * pc.num_dof + j_idx];
+        }
+        float cmult = joint_offset_map[clink].x;
+        int cs_idx = get_s_index(c_type);
+        fbar[cs_idx] += w * cmult;
+      }
+
+      if (ci > 0) {
+        int child = chain[ci - 1];
+        float xfbar[6];
+        spatial_Xv_arr(sR[child], sp[child], fbar, xfbar);
+        int ch_type = joint_map_type[child];
+        int ch_idx = joint_map[child];
+        if (ch_type >= 0 && ch_idx >= 0) {
+          float ch_mult = joint_offset_map[child].x;
+          int ch_s = get_s_index(ch_type);
+          grad_q_out[q_base + ch_idx] += ch_mult * dot_crf_S(xfbar, f_chain[ci - 1], ch_s);
+        }
+        for (int r = 0; r < 6; ++r) fbar[r] = xfbar[r];
+      }
+    }
+
+    // Accumulate Ic_bar[k][:, s_idx] += mult * fbar
+    for (int r = 0; r < 6; ++r) {
+      Ic_bar[k][r * 6 + s_idx] += mult * fbar[r];
+    }
+  }
+
+  // Adjoint of composite inertia pass (root -> leaf): spatial_transform_inertia_vjp
+  for (int k = 0; k < pc.num_links; ++k) {
+    int parent = link_map[k];
+    if (parent < 0 || parent == k || parent >= pc.num_links) continue;
+    int j_type = joint_map_type[k];
+    int j_idx = joint_map[k];
+    bool movable = (j_type >= 0 && j_idx >= 0);
+    int s_idx = movable ? get_s_index(j_type) : 0;
+    float mult = movable ? joint_offset_map[k].x : 0.0;
+    float pos_grad = 0.0;
+
+    for (int col = 0; col < 6; ++col) {
+      float basis[6] = float[6](0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+      basis[col] = 1.0;
+      float child_motion[6], child_force[6];
+      spatial_Xv_arr(sR[k], sp[k], basis, child_motion);
+      for (int r = 0; r < 6; ++r) {
+        float s = 0.0;
+        for (int c = 0; c < 6; ++c) s += Ic[k][r * 6 + c] * child_motion[c];
+        child_force[r] = s;
+      }
+
+      float pfa[6], cfa[6];
+      for (int r = 0; r < 6; ++r) pfa[r] = Ic_bar[parent][r * 6 + col];
+      spatial_Xv_arr(sR[k], sp[k], pfa, cfa);
+      if (movable) {
+        pos_grad += dot_crf_S(cfa, child_force, s_idx);
+      }
+
+      float cma[6];
+      for (int cc = 0; cc < 6; ++cc) {
+        float s = 0.0;
+        for (int r = 0; r < 6; ++r) s += Ic[k][r * 6 + cc] * cfa[r];
+        cma[cc] = s;
+      }
+      if (movable) {
+        pos_grad -= dot_crm_S(cma, child_motion, s_idx);
+      }
+
+      for (int r = 0; r < 6; ++r) {
+        for (int cc = 0; cc < 6; ++cc) {
+          Ic_bar[k][r * 6 + cc] += cfa[r] * child_motion[cc];
+        }
+      }
+    }
+    if (movable) {
+      grad_q_out[q_base + j_idx] += mult * pos_grad;
+    }
+  }
+}

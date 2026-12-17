@@ -1,0 +1,87 @@
+{
+  "version": "v0.9.0",
+  "tensors": {
+    "pba3d_occ": {
+      "file": "pba3d_occ.bin",
+      "dtype": "uint32",
+      "shape": [
+        24,
+        28,
+        20
+      ],
+      "bytes": 53760,
+      "sha256": "a5957d1ffe38dff96b642f01d5f6d828143775e06078f74709b8e6f3a0c50a2d"
+    },
+    "pba3d_nearest_flat": {
+      "file": "pba3d_nearest_flat.bin",
+      "dtype": "int32",
+      "shape": [
+        24,
+        28,
+        20
+      ],
+      "bytes": 53760,
+      "sha256": "ea705c89e555c68815d8339455f5f2f0453c54ae7bc55a84fc7330ae2298d038"
+    },
+    "pba3d_dist_vox": {
+      "file": "pba3d_dist_vox.bin",
+      "dtype": "float32",
+      "shape": [
+        24,
+        28,
+        20
+      ],
+      "bytes": 53760,
+      "sha256": "c0fd8727e81d8e9552581387c7d39e1198095a3106a258a8e93f8657b9c866bc"
+    },
+    "fd_depth_in": {
+      "file": "fd_depth_in.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        48,
+        64
+      ],
+      "bytes": 24576,
+      "sha256": "9ff4703503fd01ec8eaddc49198ccc38e3d970fa5c99b2095f841d89fe3361ef"
+    },
+    "fd_depth_out": {
+      "file": "fd_depth_out.bin",
+      "dtype": "float32",
+      "shape": [
+        2,
+        48,
+        64
+      ],
+      "bytes": 24576,
+      "sha256": "150b7a12c4f8484c5c1a34bc299c1af56b737c5331a34e0a76ce0b9a63f64e48"
+    },
+    "fd_valid_out": {
+      "file": "fd_valid_out.bin",
+      "dtype": "uint32",
+      "shape": [
+        2,
+        48,
+        64
+      ],
+      "bytes": 24576,
+      "sha256": "5b5d10d867e1463e788aa5c3b05fad930e57648cb277406453228992d0ea7eeb"
+    }
+  },
+  "pba3d_meta": {
+    "nx": 24,
+    "ny": 28,
+    "nz": 20
+  },
+  "fd_meta": {
+    "B": 2,
+    "H": 48,
+    "W": 64,
+    "depth_min": 0.1,
+    "depth_max": 5.0,
+    "flying_pixel_threshold": 0.5,
+    "bilateral_kernel_size": 5,
+    "bilateral_sigma_spatial": 2.0,
+    "bilateral_sigma_depth": 0.05
+  }
+}

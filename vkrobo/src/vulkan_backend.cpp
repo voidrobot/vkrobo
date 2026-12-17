@@ -104,6 +104,66 @@ struct SceneCollisionSweptPushConstants {
 };
 static_assert(sizeof(SceneCollisionSweptPushConstants) == 40u);
 
+struct MeshSdfQueryPushConstants {
+  std::int32_t num_points;
+  std::int32_t node_count;
+  float max_distance;
+  std::uint32_t pad0;
+};
+static_assert(sizeof(MeshSdfQueryPushConstants) == 16u);
+
+struct SceneMeshCollisionPushConstants {
+  std::int32_t batch_size;
+  std::int32_t num_spheres;
+  std::int32_t num_meshes;
+  std::uint32_t flags;
+  float weight;
+  float eta;
+};
+static_assert(sizeof(SceneMeshCollisionPushConstants) == 24u);
+
+struct SceneMeshCollisionSweptPushConstants {
+  std::int32_t batch_size;
+  std::int32_t horizon;
+  std::int32_t num_spheres;
+  std::int32_t num_meshes;
+  std::uint32_t flags;
+  float weight;
+  float eta;
+};
+static_assert(sizeof(SceneMeshCollisionSweptPushConstants) == 28u);
+
+struct Pba3dPushConstants {
+  std::int32_t sx;
+  std::int32_t sy;
+  std::int32_t sz;
+  std::int32_t pad0;
+};
+static_assert(sizeof(Pba3dPushConstants) == 16u);
+
+struct FilterDepthPushConstants {
+  std::int32_t batch_size;
+  std::int32_t height;
+  std::int32_t width;
+  std::int32_t enable_flying;
+  std::int32_t enable_bilateral;
+  std::int32_t bilateral_radius;
+  float depth_min;
+  float depth_max;
+  float flying_tolerance;
+  float sigma_spatial_sq2;
+  float sigma_depth_sq2;
+};
+static_assert(sizeof(FilterDepthPushConstants) == 44u);
+
+struct DynamicsPushConstants {
+  std::int32_t batch_size;
+  std::int32_t num_links;
+  std::int32_t num_dof;
+  std::int32_t pad0;
+};
+static_assert(sizeof(DynamicsPushConstants) == 16u);
+
 struct PoseCostPushConstants {
   std::int32_t num_problems;
   std::int32_t num_tool_frames;
@@ -330,6 +390,16 @@ class VulkanBackend final : public ComputeBackend {
     if (!create_pipeline(spirv_dir + "/self_collision.comp.spv", 5u, sizeof(SelfCollisionPushConstants), sc_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/scene_collision.comp.spv", 9u, sizeof(SceneCollisionPushConstants), scene_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/scene_collision_swept.comp.spv", 10u, sizeof(SceneCollisionSweptPushConstants), scene_swept_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/mesh_sdf_query.comp.spv", 7u, sizeof(MeshSdfQueryPushConstants), mesh_sdf_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/scene_mesh_collision.comp.spv", 8u, sizeof(SceneMeshCollisionPushConstants), scene_mesh_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/scene_mesh_collision_swept.comp.spv", 9u, sizeof(SceneMeshCollisionSweptPushConstants), scene_mesh_swept_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/pba3d_flood_z.comp.spv", 2u, sizeof(Pba3dPushConstants), pba3d_flood_z_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/pba3d_maurer_axis.comp.spv", 2u, sizeof(Pba3dPushConstants), pba3d_maurer_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/pba3d_color_axis.comp.spv", 2u, sizeof(Pba3dPushConstants), pba3d_color_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/filter_depth.comp.spv", 3u, sizeof(FilterDepthPushConstants), filter_depth_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/crba_forward.comp.spv", 9u, sizeof(DynamicsPushConstants), crba_fwd_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/crba_backward.comp.spv", 10u, sizeof(DynamicsPushConstants), crba_bwd_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/rnea_backward.comp.spv", 15u, sizeof(DynamicsPushConstants), rnea_bwd_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/pose_cost.comp.spv", 10u, sizeof(PoseCostPushConstants), pose_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/bound_cost.comp.spv", 9u, sizeof(BoundCostPushConstants), bound_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/lbfgs_prepare.comp.spv", 16u, sizeof(LbfgsPreparePushConstants), lbfgs_prep_pipe_, err)) return false;
@@ -344,7 +414,7 @@ class VulkanBackend final : public ComputeBackend {
     if (!create_storage_buffer(16u, nullptr, p3_dummy_, err)) return false;
     if (!upload_dynamics_buffers(err)) return false;
     // Pre-allocate minimum scene & workspace buffers so steady-state dispatches do zero allocations.
-    if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, err)) return false;
+    if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, 1u, 1u, 1u, 1u, err)) return false;
     if (!ensure_batch_workspace(1, err)) return false;
     if (!ensure_ik_workspace(1, 1, std::max(artifact_.num_dof, 1), 1, 1, err)) return false;
     return true;
@@ -545,6 +615,16 @@ class VulkanBackend final : public ComputeBackend {
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
     vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!sc.meshes.empty()) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const SceneMeshCollisionPushConstants mpc{
+          batch_size, S, static_cast<std::int32_t>(sc.meshes.size()),
+          flags | 1u, weight, activation_distance};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    }
     if (!submit_and_wait(err)) return false;
 
     out.distances.resize(dist_size);
@@ -634,6 +714,16 @@ class VulkanBackend final : public ComputeBackend {
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.layout, 0, 1, &scene_swept_pipe_.dset, 0, nullptr);
     vkCmdPushConstants(cmd_, scene_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+    if (!sc.meshes.empty()) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const SceneMeshCollisionSweptPushConstants mpc{
+          batch_size, horizon, S, static_cast<std::int32_t>(sc.meshes.size()),
+          flags | 1u, weight, activation_distance};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.layout, 0, 1, &scene_mesh_swept_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, scene_mesh_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+    }
     if (!submit_and_wait(err)) return false;
 
     out.distances.resize(dist_size);
@@ -731,6 +821,16 @@ class VulkanBackend final : public ComputeBackend {
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
     vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scene_pc), &scene_pc);
     vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    if (!sc.meshes.empty()) {
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+      const SceneMeshCollisionPushConstants mpc{
+          batch_size, artifact_.num_spheres, static_cast<std::int32_t>(sc.meshes.size()),
+          scene_pc.flags | 1u, scene_pc.weight, scene_pc.eta};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(batch_size), 1, 1);
+    }
 
     cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
 
@@ -1202,6 +1302,16 @@ class VulkanBackend final : public ComputeBackend {
       vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
       vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scene_pc), &scene_pc);
       vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
+      if (!active_scene.data().meshes.empty()) {
+        cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        const SceneMeshCollisionPushConstants mpc{
+            n_eval, artifact_.num_spheres, static_cast<std::int32_t>(active_scene.data().meshes.size()),
+            scene_pc.flags | 1u, scene_pc.weight, scene_pc.eta};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+        vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
+      }
 
       cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
 
@@ -1895,6 +2005,406 @@ class VulkanBackend final : public ComputeBackend {
     return true;
   }
 
+  bool compute_mesh_sdf(
+      const MeshBvh& bvh,
+      const std::vector<float>& query_points_xyz,
+      float max_distance,
+      MeshSdfBatchOutput& out,
+      std::string& err) override {
+    if (bvh.empty()) {
+      err = "Vulkan compute_mesh_sdf: MeshBvh is empty";
+      return false;
+    }
+    if ((query_points_xyz.size() % 3u) != 0u) {
+      err = "Vulkan compute_mesh_sdf: query_points_xyz size must be divisible by 3";
+      return false;
+    }
+    if (!std::isfinite(max_distance) || !(max_distance > 0.0f)) {
+      err = "Vulkan compute_mesh_sdf: max_distance must be finite and > 0";
+      return false;
+    }
+    const std::size_t n = query_points_xyz.size() / 3u;
+    if (n == 0u) {
+      out.signed_distances.clear();
+      out.closest_points.clear();
+      out.grad_outward.clear();
+      return true;
+    }
+    std::vector<float> pts4(n * 4u, 0.0f);
+    for (std::size_t i = 0; i < n; ++i) {
+      pts4[i * 4u + 0u] = query_points_xyz[i * 3u + 0u];
+      pts4[i * 4u + 1u] = query_points_xyz[i * 3u + 1u];
+      pts4[i * 4u + 2u] = query_points_xyz[i * 3u + 2u];
+    }
+    if (!ensure_p3_buf(0, pts4.size() * sizeof(float), err) ||
+        !ensure_p3_buf(1, bvh.nodes().size() * sizeof(BvhNode), err) ||
+        !ensure_p3_buf(2, bvh.triangles().size() * sizeof(MeshTriangle), err) ||
+        !ensure_p3_buf(3, bvh.tri_normals().size() * sizeof(MeshTriNormals), err) ||
+        !ensure_p3_buf(4, n * sizeof(float), err) ||
+        !ensure_p3_buf(5, n * 4u * sizeof(float), err) ||
+        !ensure_p3_buf(6, n * 4u * sizeof(float), err)) {
+      return false;
+    }
+    safe_memcpy(p3_buf_[0].mapped, pts4.data(), pts4.size() * sizeof(float));
+    safe_memcpy(p3_buf_[1].mapped, bvh.nodes().data(), bvh.nodes().size() * sizeof(BvhNode));
+    safe_memcpy(p3_buf_[2].mapped, bvh.triangles().data(), bvh.triangles().size() * sizeof(MeshTriangle));
+    safe_memcpy(p3_buf_[3].mapped, bvh.tri_normals().data(), bvh.tri_normals().size() * sizeof(MeshTriNormals));
+
+    update_dset(mesh_sdf_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3],
+        &p3_buf_[4], &p3_buf_[5], &p3_buf_[6],
+    });
+    const MeshSdfQueryPushConstants pc{
+        static_cast<std::int32_t>(n),
+        static_cast<std::int32_t>(bvh.node_count()),
+        max_distance,
+        0u,
+    };
+    const std::uint32_t groups = static_cast<std::uint32_t>((n + 127u) / 128u);
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_sdf_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_sdf_pipe_.layout, 0, 1, &mesh_sdf_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, mesh_sdf_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups, 1, 1);
+    if (!submit_and_wait(err)) return false;
+
+    out.signed_distances.resize(n);
+    out.closest_points.resize(n * 3u);
+    out.grad_outward.resize(n * 3u);
+    safe_memcpy(out.signed_distances.data(), p3_buf_[4].mapped, n * sizeof(float));
+    const auto* cl4 = static_cast<const float*>(p3_buf_[5].mapped);
+    const auto* gr4 = static_cast<const float*>(p3_buf_[6].mapped);
+    for (std::size_t i = 0; i < n; ++i) {
+      out.closest_points[i * 3u + 0u] = cl4[i * 4u + 0u];
+      out.closest_points[i * 3u + 1u] = cl4[i * 4u + 1u];
+      out.closest_points[i * 3u + 2u] = cl4[i * 4u + 2u];
+      out.grad_outward[i * 3u + 0u] = gr4[i * 4u + 0u];
+      out.grad_outward[i * 3u + 1u] = gr4[i * 4u + 1u];
+      out.grad_outward[i * 3u + 2u] = gr4[i * 4u + 2u];
+    }
+    return true;
+  }
+
+  bool compute_pba3d(
+      const std::vector<std::uint32_t>& occupancy,
+      std::int32_t nx,
+      std::int32_t ny,
+      std::int32_t nz,
+      float voxel_size,
+      std::vector<std::int32_t>& out_nearest_flat,
+      std::vector<float>& out_dist,
+      std::string& err) override {
+    if (nx <= 0 || ny <= 0 || nz <= 0 || nx > 1023 || ny > 1023 || nz > 1023 ||
+        !(voxel_size > 0.0f) || !std::isfinite(voxel_size)) {
+      err = "Vulkan compute_pba3d: grid dims must be in [1, 1023] and voxel_size > 0";
+      return false;
+    }
+    const std::size_t total = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny) * static_cast<std::size_t>(nz);
+    if (occupancy.size() != total) {
+      err = "Vulkan compute_pba3d: occupancy size mismatch";
+      return false;
+    }
+    const std::size_t bytes = total * sizeof(std::int32_t);
+    if (!ensure_p3_buf(0, bytes, err) ||
+        !ensure_p3_buf(1, bytes, err) ||
+        !ensure_p3_buf(2, bytes, err)) {
+      return false;
+    }
+
+    constexpr std::int32_t kMask = 0x3FF;
+    auto encode = [](std::int32_t x, std::int32_t y, std::int32_t z, int empty) noexcept -> std::int32_t {
+      return static_cast<std::int32_t>(
+          (static_cast<std::uint32_t>(x & kMask) << 20u) |
+          (static_cast<std::uint32_t>(y & kMask) << 10u) |
+          static_cast<std::uint32_t>(z & kMask) |
+          (static_cast<std::uint32_t>(empty & 1) << 31u));
+    };
+    auto* in_ptr = static_cast<std::int32_t*>(p3_buf_[0].mapped);
+    for (int x = 0; x < nx; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+          const std::size_t flat = (static_cast<std::size_t>(x) * ny + y) * nz + z;
+          in_ptr[flat] = (occupancy[flat] != 0u) ? encode(z, y, x, 0) : encode(0, 0, 0, 1);
+        }
+      }
+    }
+
+    update_dset(pba3d_flood_z_pipe_.dset, {&p3_buf_[0], &p3_buf_[1]});
+    update_dset(pba3d_maurer_pipe_.dset, {&p3_buf_[1], &p3_buf_[2]});
+    update_dset(pba3d_color_pipe_.dset, {&p3_buf_[2], &p3_buf_[1]});
+
+    const int sx = nz, sy = ny, sz = nx;
+    const Pba3dPushConstants pc_orig{sx, sy, sz, 0};
+    const Pba3dPushConstants pc_swap{sy, sx, sz, 0};
+
+    if (!begin_cmd(err)) return false;
+    // Pass 1: Z-flood
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_flood_z_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_flood_z_pipe_.layout, 0, 1, &pba3d_flood_z_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, pba3d_flood_z_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_orig), &pc_orig);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>((sx + 31) / 32), static_cast<std::uint32_t>((sy + 3) / 4), 1);
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    // Pass 2a: Maurer Y
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_maurer_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_maurer_pipe_.layout, 0, 1, &pba3d_maurer_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, pba3d_maurer_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_orig), &pc_orig);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>((sx + 31) / 32), static_cast<std::uint32_t>((sz + 3) / 4), 1);
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    // Pass 2b: Color Y + transpose (sx, sy, sz) -> (sy, sx, sz)
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_color_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_color_pipe_.layout, 0, 1, &pba3d_color_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, pba3d_color_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_orig), &pc_orig);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>((sx + 31) / 32), static_cast<std::uint32_t>(sz), 1);
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    // Pass 3a: Maurer X (on transposed (sy, sx, sz))
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_maurer_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_maurer_pipe_.layout, 0, 1, &pba3d_maurer_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, pba3d_maurer_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_swap), &pc_swap);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>((sy + 31) / 32), static_cast<std::uint32_t>((sz + 3) / 4), 1);
+    cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+    // Pass 3b: Color X + transpose back to (sx, sy, sz)
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_color_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pba3d_color_pipe_.layout, 0, 1, &pba3d_color_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, pba3d_color_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc_swap), &pc_swap);
+    vkCmdDispatch(cmd_, static_cast<std::uint32_t>((sy + 31) / 32), static_cast<std::uint32_t>(sz), 1);
+
+    if (!submit_and_wait(err)) return false;
+
+    const auto* out_ptr = static_cast<const std::int32_t*>(p3_buf_[1].mapped);
+    out_nearest_flat.resize(total);
+    out_dist.resize(total);
+    for (int x = 0; x < nx; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        for (int z = 0; z < nz; ++z) {
+          const std::size_t flat = (static_cast<std::size_t>(x) * ny + y) * nz + z;
+          const std::int32_t p = out_ptr[flat];
+          if (((static_cast<std::uint32_t>(p) >> 31u) & 1u) != 0u) {
+            out_nearest_flat[flat] = -1;
+            out_dist[flat] = std::numeric_limits<float>::infinity();
+          } else {
+            const int sz_s = (p >> 20) & kMask;
+            const int sy_s = (p >> 10) & kMask;
+            const int sx_s = p & kMask;
+            out_nearest_flat[flat] = (sx_s * ny + sy_s) * nz + sz_s;
+            const float dx = static_cast<float>(x - sx_s);
+            const float dy = static_cast<float>(y - sy_s);
+            const float dz = static_cast<float>(z - sz_s);
+            out_dist[flat] = voxel_size * std::sqrt(dx * dx + dy * dy + dz * dz);
+          }
+        }
+      }
+    }
+    return true;
+  }
+
+  bool compute_filter_depth(
+      const std::vector<float>& depth_in,
+      std::int32_t batch_size,
+      std::int32_t height,
+      std::int32_t width,
+      const FilterDepthParams& params,
+      std::vector<float>& depth_out,
+      std::vector<std::uint32_t>& valid_mask_out,
+      std::string& err) override {
+    if (batch_size <= 0 || height <= 0 || width <= 0) {
+      err = "Vulkan compute_filter_depth: invalid image dimensions";
+      return false;
+    }
+    const std::size_t total =
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+    if (depth_in.size() != total) {
+      err = "Vulkan compute_filter_depth: depth_in size mismatch";
+      return false;
+    }
+    if (params.enable_bilateral && (params.bilateral_kernel_size < 1 || (params.bilateral_kernel_size % 2) == 0)) {
+      err = "Vulkan compute_filter_depth: bilateral_kernel_size must be odd >= 1";
+      return false;
+    }
+    if (!ensure_p3_buf(0, total * sizeof(float), err) ||
+        !ensure_p3_buf(1, total * sizeof(float), err) ||
+        !ensure_p3_buf(2, total * sizeof(std::uint32_t), err)) {
+      return false;
+    }
+    safe_memcpy(p3_buf_[0].mapped, depth_in.data(), total * sizeof(float));
+    update_dset(filter_depth_pipe_.dset, {&p3_buf_[0], &p3_buf_[1], &p3_buf_[2]});
+
+    const float fly_tol = params.enable_flying_pixel
+        ? (0.08f * std::pow(0.005f / 0.08f, params.flying_pixel_threshold))
+        : 0.0f;
+    if (params.enable_bilateral && (params.bilateral_sigma_spatial <= 0.0f || params.bilateral_sigma_depth <= 0.0f)) {
+      err = "compute_filter_depth: bilateral sigma parameters must be positive";
+      return false;
+    }
+    const FilterDepthPushConstants pc{
+        batch_size,
+        height,
+        width,
+        params.enable_flying_pixel ? 1 : 0,
+        params.enable_bilateral ? 1 : 0,
+        params.enable_bilateral ? (params.bilateral_kernel_size / 2) : 0,
+        params.depth_minimum_distance,
+        params.depth_maximum_distance,
+        fly_tol,
+        2.0f * params.bilateral_sigma_spatial * params.bilateral_sigma_spatial,
+        2.0f * params.bilateral_sigma_depth * params.bilateral_sigma_depth,
+    };
+
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, filter_depth_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, filter_depth_pipe_.layout, 0, 1, &filter_depth_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, filter_depth_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(
+        cmd_,
+        static_cast<std::uint32_t>((width + 15) / 16),
+        static_cast<std::uint32_t>((height + 7) / 8),
+        static_cast<std::uint32_t>(batch_size));
+    if (!submit_and_wait(err)) return false;
+
+    depth_out.resize(total);
+    valid_mask_out.resize(total);
+    safe_memcpy(depth_out.data(), p3_buf_[1].mapped, total * sizeof(float));
+    safe_memcpy(valid_mask_out.data(), p3_buf_[2].mapped, total * sizeof(std::uint32_t));
+    return true;
+  }
+
+  bool compute_crba_forward(
+      const std::vector<float>& q,
+      std::int32_t batch_size,
+      std::vector<float>& out_mass_matrix,
+      std::string& err) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    if (batch_size <= 0 || L > 32 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      err = "Vulkan compute_crba_forward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+    const std::size_t out_sz = static_cast<std::size_t>(batch_size) * D * D;
+    if (!ensure_p3_buf(0, q.size() * sizeof(float), err) ||
+        !ensure_p3_buf(1, out_sz * sizeof(float), err)) {
+      return false;
+    }
+    safe_memcpy(p3_buf_[0].mapped, q.data(), q.size() * sizeof(float));
+    update_dset(crba_fwd_pipe_.dset, {
+        &p3_buf_[0], &buf_fixed_transforms_, &p3_link_masses_com_, &p3_link_inertias_,
+        &buf_joint_map_type_, &buf_joint_map_, &buf_link_map_, &buf_joint_offset_map_,
+        &p3_buf_[1],
+    });
+    const DynamicsPushConstants pc{batch_size, L, D, 0};
+    const std::uint32_t groups_x = static_cast<std::uint32_t>((batch_size + 127) / 128);
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, crba_fwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, crba_fwd_pipe_.layout, 0, 1, &crba_fwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, crba_fwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+    out_mass_matrix.resize(out_sz);
+    safe_memcpy(out_mass_matrix.data(), p3_buf_[1].mapped, out_sz * sizeof(float));
+    return true;
+  }
+
+  bool compute_crba_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& grad_mass_matrix,
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,
+      std::string& err) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    if (batch_size <= 0 || L > 32 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+        grad_mass_matrix.size() != static_cast<std::size_t>(batch_size) * D * D ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      err = "Vulkan compute_crba_backward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+    if (!ensure_p3_buf(0, q.size() * sizeof(float), err) ||
+        !ensure_p3_buf(1, grad_mass_matrix.size() * sizeof(float), err) ||
+        !ensure_p3_buf(2, q.size() * sizeof(float), err)) {
+      return false;
+    }
+    safe_memcpy(p3_buf_[0].mapped, q.data(), q.size() * sizeof(float));
+    safe_memcpy(p3_buf_[1].mapped, grad_mass_matrix.data(), grad_mass_matrix.size() * sizeof(float));
+    update_dset(crba_bwd_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &buf_fixed_transforms_, &p3_link_masses_com_, &p3_link_inertias_,
+        &buf_joint_map_type_, &buf_joint_map_, &buf_link_map_, &buf_joint_offset_map_,
+        &p3_buf_[2],
+    });
+    const DynamicsPushConstants pc{batch_size, L, D, 0};
+    const std::uint32_t groups_x = static_cast<std::uint32_t>((batch_size + 127) / 128);
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, crba_bwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, crba_bwd_pipe_.layout, 0, 1, &crba_bwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, crba_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+    out_grad_q.resize(q.size());
+    safe_memcpy(out_grad_q.data(), p3_buf_[2].mapped, q.size() * sizeof(float));
+    return true;
+  }
+
+  bool compute_rnea_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& forward_cache,
+      const std::vector<float>& grad_tau,
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,
+      std::vector<float>& out_grad_qd,
+      std::vector<float>& out_grad_qdd,
+      std::string& err) override {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    const std::size_t q_sz = static_cast<std::size_t>(batch_size) * D;
+    const std::size_t c_sz = static_cast<std::size_t>(batch_size) * L * 20u;
+    if (batch_size <= 0 || L > 32 || q.size() != q_sz || qd.size() != q_sz ||
+        grad_tau.size() != q_sz || forward_cache.size() != c_sz ||
+        artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
+        artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
+      err = "Vulkan compute_rnea_backward: invalid dimensions or missing dynamics extension";
+      return false;
+    }
+    if (!ensure_p3_buf(0, q_sz * sizeof(float), err) ||
+        !ensure_p3_buf(1, q_sz * sizeof(float), err) ||
+        !ensure_p3_buf(2, c_sz * sizeof(float), err) ||
+        !ensure_p3_buf(3, q_sz * sizeof(float), err) ||
+        !ensure_p3_buf(4, q_sz * sizeof(float), err) ||
+        !ensure_p3_buf(5, q_sz * sizeof(float), err) ||
+        !ensure_p3_buf(6, q_sz * sizeof(float), err)) {
+      return false;
+    }
+    safe_memcpy(p3_buf_[0].mapped, q.data(), q_sz * sizeof(float));
+    safe_memcpy(p3_buf_[1].mapped, qd.data(), q_sz * sizeof(float));
+    safe_memcpy(p3_buf_[2].mapped, forward_cache.data(), c_sz * sizeof(float));
+    safe_memcpy(p3_buf_[3].mapped, grad_tau.data(), q_sz * sizeof(float));
+    update_dset(rnea_bwd_pipe_.dset, {
+        &p3_buf_[0], &p3_buf_[1], &p3_buf_[2], &p3_buf_[3],
+        &buf_fixed_transforms_, &p3_link_masses_com_, &p3_link_inertias_,
+        &buf_joint_map_type_, &buf_joint_map_, &buf_link_map_, &buf_joint_offset_map_,
+        &p3_gravity_, &p3_buf_[4], &p3_buf_[5], &p3_buf_[6],
+    });
+    const DynamicsPushConstants pc{batch_size, L, D, 0};
+    const std::uint32_t groups_x = static_cast<std::uint32_t>((batch_size + 127) / 128);
+    if (!begin_cmd(err)) return false;
+    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rnea_bwd_pipe_.pipeline);
+    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rnea_bwd_pipe_.layout, 0, 1, &rnea_bwd_pipe_.dset, 0, nullptr);
+    vkCmdPushConstants(cmd_, rnea_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+    vkCmdDispatch(cmd_, groups_x, 1, 1);
+    if (!submit_and_wait(err)) return false;
+    out_grad_q.resize(q_sz);
+    out_grad_qd.resize(q_sz);
+    out_grad_qdd.resize(q_sz);
+    safe_memcpy(out_grad_q.data(), p3_buf_[4].mapped, q_sz * sizeof(float));
+    safe_memcpy(out_grad_qd.data(), p3_buf_[5].mapped, q_sz * sizeof(float));
+    safe_memcpy(out_grad_qdd.data(), p3_buf_[6].mapped, q_sz * sizeof(float));
+    return true;
+  }
+
  private:
   bool ensure_p3_buf(std::size_t slot, std::size_t bytes, std::string& err) {
     const std::size_t req = std::max<std::size_t>(bytes, 16u);
@@ -2282,6 +2792,14 @@ class VulkanBackend final : public ComputeBackend {
         &ws_spheres_, &sc_cuboids_, &sc_capsules_, &sc_cylinders_,
         &sc_voxel_grids_, &sc_voxel_data_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_, &ws_swept_speed_dt_,
     });
+    update_dset(scene_mesh_pipe_.dset, {
+        &ws_spheres_, &sc_meshes_, &sc_mesh_bvh_nodes_, &sc_mesh_triangles_,
+        &sc_mesh_tri_normals_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_,
+    });
+    update_dset(scene_mesh_swept_pipe_.dset, {
+        &ws_spheres_, &sc_meshes_, &sc_mesh_bvh_nodes_, &sc_mesh_triangles_,
+        &sc_mesh_tri_normals_, &ws_sphere_mask_, &ws_scene_dist_, &ws_grad_spheres_, &ws_swept_speed_dt_,
+    });
     if (ik_cap_problems_ > 0) {
       rebind_ik_descriptors();
     }
@@ -2466,7 +2984,9 @@ class VulkanBackend final : public ComputeBackend {
 
   bool ensure_scene_buffers(
       std::size_t n_cub, std::size_t n_cap, std::size_t n_cyl,
-      std::size_t n_vox, std::size_t n_vox_floats, std::string& err) {
+      std::size_t n_vox, std::size_t n_vox_floats,
+      std::size_t n_meshes, std::size_t n_bvh_nodes,
+      std::size_t n_mesh_tris, std::size_t n_mesh_norms, std::string& err) {
     bool resized = false;
     auto grow = [&](VkBufferHandle& h, std::size_t bytes) -> bool {
       const std::size_t req = (bytes == 0u) ? 16u : bytes;
@@ -2485,7 +3005,11 @@ class VulkanBackend final : public ComputeBackend {
         grow(sc_capsules_, n_cap * sizeof(CapsuleObstacle)) &&
         grow(sc_cylinders_, n_cyl * sizeof(CylinderObstacle)) &&
         grow(sc_voxel_grids_, n_vox * sizeof(VoxelGridHeader)) &&
-        grow(sc_voxel_data_, n_vox_floats * sizeof(float));
+        grow(sc_voxel_data_, n_vox_floats * sizeof(float)) &&
+        grow(sc_meshes_, n_meshes * sizeof(MeshObstacleHeader)) &&
+        grow(sc_mesh_bvh_nodes_, n_bvh_nodes * sizeof(BvhNode)) &&
+        grow(sc_mesh_triangles_, n_mesh_tris * sizeof(MeshTriangle)) &&
+        grow(sc_mesh_tri_normals_, n_mesh_norms * sizeof(MeshTriNormals));
     if (resized) {
       cached_scene_id_ = 0u;
       cached_scene_version_ = 0u;
@@ -2516,7 +3040,9 @@ class VulkanBackend final : public ComputeBackend {
     }
     if (!ensure_scene_buffers(
             sc.cuboids.size(), sc.capsules.size(), sc.cylinders.size(),
-            sc.voxel_grids.size(), sc.voxel_esdf_data.size(), err)) {
+            sc.voxel_grids.size(), sc.voxel_esdf_data.size(),
+            sc.meshes.size(), sc.mesh_bvh_nodes.size(),
+            sc.mesh_triangles.size(), sc.mesh_tri_normals.size(), err)) {
       return false;
     }
     if (!sc.cuboids.empty()) std::memcpy(sc_cuboids_.mapped, sc.cuboids.data(), sc.cuboids.size() * sizeof(CuboidObstacle));
@@ -2524,6 +3050,10 @@ class VulkanBackend final : public ComputeBackend {
     if (!sc.cylinders.empty()) std::memcpy(sc_cylinders_.mapped, sc.cylinders.data(), sc.cylinders.size() * sizeof(CylinderObstacle));
     if (!sc.voxel_grids.empty()) std::memcpy(sc_voxel_grids_.mapped, sc.voxel_grids.data(), sc.voxel_grids.size() * sizeof(VoxelGridHeader));
     if (!sc.voxel_esdf_data.empty()) std::memcpy(sc_voxel_data_.mapped, sc.voxel_esdf_data.data(), sc.voxel_esdf_data.size() * sizeof(float));
+    if (!sc.meshes.empty()) std::memcpy(sc_meshes_.mapped, sc.meshes.data(), sc.meshes.size() * sizeof(MeshObstacleHeader));
+    if (!sc.mesh_bvh_nodes.empty()) std::memcpy(sc_mesh_bvh_nodes_.mapped, sc.mesh_bvh_nodes.data(), sc.mesh_bvh_nodes.size() * sizeof(BvhNode));
+    if (!sc.mesh_triangles.empty()) std::memcpy(sc_mesh_triangles_.mapped, sc.mesh_triangles.data(), sc.mesh_triangles.size() * sizeof(MeshTriangle));
+    if (!sc.mesh_tri_normals.empty()) std::memcpy(sc_mesh_tri_normals_.mapped, sc.mesh_tri_normals.data(), sc.mesh_tri_normals.size() * sizeof(MeshTriNormals));
 
     cached_scene_id_ = scene_rt.id();
     cached_scene_version_ = scene_rt.version();
@@ -2665,6 +3195,16 @@ class VulkanBackend final : public ComputeBackend {
       destroy_pipeline(sc_pipe_);
       destroy_pipeline(scene_pipe_);
       destroy_pipeline(scene_swept_pipe_);
+      destroy_pipeline(mesh_sdf_pipe_);
+      destroy_pipeline(scene_mesh_pipe_);
+      destroy_pipeline(scene_mesh_swept_pipe_);
+      destroy_pipeline(pba3d_flood_z_pipe_);
+      destroy_pipeline(pba3d_maurer_pipe_);
+      destroy_pipeline(pba3d_color_pipe_);
+      destroy_pipeline(filter_depth_pipe_);
+      destroy_pipeline(crba_fwd_pipe_);
+      destroy_pipeline(crba_bwd_pipe_);
+      destroy_pipeline(rnea_bwd_pipe_);
       destroy_pipeline(pose_pipe_);
       destroy_pipeline(bound_pipe_);
       destroy_pipeline(lbfgs_prep_pipe_);
@@ -2685,6 +3225,10 @@ class VulkanBackend final : public ComputeBackend {
       destroy_buffer(sc_cylinders_);
       destroy_buffer(sc_voxel_grids_);
       destroy_buffer(sc_voxel_data_);
+      destroy_buffer(sc_meshes_);
+      destroy_buffer(sc_mesh_bvh_nodes_);
+      destroy_buffer(sc_mesh_triangles_);
+      destroy_buffer(sc_mesh_tri_normals_);
       destroy_buffer(ws_sphere_mask_);
       destroy_buffer(buf_fixed_transforms_);
       destroy_buffer(buf_joint_map_type_);
@@ -2739,6 +3283,16 @@ class VulkanBackend final : public ComputeBackend {
   ComputePipelineHandle sc_pipe_{};
   ComputePipelineHandle scene_pipe_{};
   ComputePipelineHandle scene_swept_pipe_{};
+  ComputePipelineHandle mesh_sdf_pipe_{};
+  ComputePipelineHandle scene_mesh_pipe_{};
+  ComputePipelineHandle scene_mesh_swept_pipe_{};
+  ComputePipelineHandle pba3d_flood_z_pipe_{};
+  ComputePipelineHandle pba3d_maurer_pipe_{};
+  ComputePipelineHandle pba3d_color_pipe_{};
+  ComputePipelineHandle filter_depth_pipe_{};
+  ComputePipelineHandle crba_fwd_pipe_{};
+  ComputePipelineHandle crba_bwd_pipe_{};
+  ComputePipelineHandle rnea_bwd_pipe_{};
   ComputePipelineHandle pose_pipe_{};
   ComputePipelineHandle bound_pipe_{};
   ComputePipelineHandle lbfgs_prep_pipe_{};
@@ -2805,6 +3359,10 @@ class VulkanBackend final : public ComputeBackend {
   VkBufferHandle sc_cylinders_{};
   VkBufferHandle sc_voxel_grids_{};
   VkBufferHandle sc_voxel_data_{};
+  VkBufferHandle sc_meshes_{};
+  VkBufferHandle sc_mesh_bvh_nodes_{};
+  VkBufferHandle sc_mesh_triangles_{};
+  VkBufferHandle sc_mesh_tri_normals_{};
 
   // Persistent pooled Phase 2 IK / L-BFGS workspace SSBOs
   std::int32_t ik_cap_problems_ = 0;

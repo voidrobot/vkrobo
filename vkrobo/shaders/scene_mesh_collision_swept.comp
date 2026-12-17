@@ -1,0 +1,428 @@
+#version 450
+
+// Phase 5-A: Swept-Sphere 3D Triangle Mesh BVH Scene Collision
+// 1:1 port of cuRobo v0.9.0 wp_sweep_collision_kernel.py + data_mesh.py broad-phase world AABB.
+// Adreno A623 constraints: local_size_x = 128, zero float atomics, zero 8-bit storage,
+// shared memory = 512 B << 32 KiB, explicit std430.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const float SDF_EPS = 1.0e-6;
+const int SWEEP_STEPS = 3;
+const int MAX_BVH_STACK = 64;
+
+layout(push_constant) uniform PushConstants {
+    int batch_size;
+    int horizon;
+    int num_spheres;
+    int num_meshes;
+    uint flags;  // bit 0: accumulate, bit 1: sum_distance, bit 2: enable_speed_metric
+    float weight;
+    float eta;
+} pc;
+
+struct InvPose {
+    vec4 t_qw;
+    vec4 qxyz_pad;
+};
+
+struct MeshObstacleHeader {
+    InvPose inv_pose;
+    vec4 bbox_max_dist;  // (bbox_x, bbox_y, bbox_z, max_distance)
+    vec4 world_center;
+    vec4 world_extent;
+    uvec4 bvh_tri;       // (bvh_node_offset, bvh_node_count, tri_offset, tri_count)
+    uvec4 flags;         // (enabled, layer_mask, pad2, pad3)
+};
+
+struct BvhNode {
+    vec3 lo;
+    int left_or_first;
+    vec3 hi;
+    int right_or_count;
+};
+
+struct MeshTriangle {
+    vec4 v0;
+    vec4 v1;
+    vec4 v2;
+};
+
+struct MeshTriNormals {
+    vec4 n_face;
+    vec4 n_v0;
+    vec4 n_v1;
+    vec4 n_v2;
+    vec4 n_e01;
+    vec4 n_e12;
+    vec4 n_e20;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer RobotSpheres { vec4 data[]; } robot_spheres;
+layout(std430, set = 0, binding = 1) readonly buffer MeshHeaders { MeshObstacleHeader data[]; } meshes;
+layout(std430, set = 0, binding = 2) readonly buffer BvhNodes { BvhNode data[]; } bvh_nodes;
+layout(std430, set = 0, binding = 3) readonly buffer Triangles { MeshTriangle data[]; } triangles;
+layout(std430, set = 0, binding = 4) readonly buffer TriNormals { MeshTriNormals data[]; } tri_normals;
+layout(std430, set = 0, binding = 5) readonly buffer SphereMask { uint data[]; } sphere_mask;
+layout(std430, set = 0, binding = 6) buffer OutDistances { float data[]; } out_dist;
+layout(std430, set = 0, binding = 7) buffer OutGradients { vec4 data[]; } out_grad;
+layout(std430, set = 0, binding = 8) readonly buffer SpeedDt { float data[]; } speed_dt;
+
+shared float sh_cost[128];
+
+vec3 rotate_quat_wxyz(float qw, vec3 qxyz, vec3 v) {
+    vec3 t = 2.0 * cross(qxyz, v);
+    return v + qw * t + cross(qxyz, t);
+}
+
+vec3 to_local(InvPose inv, vec3 world_pt) {
+    return rotate_quat_wxyz(inv.t_qw.w, inv.qxyz_pad.xyz, world_pt) + inv.t_qw.xyz;
+}
+
+vec3 grad_to_world(InvPose inv, vec3 g_local) {
+    return rotate_quat_wxyz(inv.t_qw.w, -inv.qxyz_pad.xyz, g_local);
+}
+
+vec4 activated_sdf_contrib(vec4 sdf_res, float radius_adjusted, float eta) {
+    float pen = -sdf_res.x + radius_adjusted;
+    if (!(pen > 0.0)) {
+        return vec4(0.0);
+    }
+    float c;
+    float grad_scale;
+    if (pen > eta) {
+        c = pen - 0.5 * eta;
+        grad_scale = 1.0;
+    } else {
+        c = 0.5 * pen * pen / eta;
+        grad_scale = pen / eta;
+    }
+    return vec4(c, grad_scale * sdf_res.yzw);
+}
+
+float compute_sweep_jump(float pen, float radius_adjusted) {
+    if (pen > 0.0) {
+        return pen;
+    }
+    float clearance = -pen;
+    if (clearance >= 1000.0) {
+        return radius_adjusted;
+    }
+    return max(clearance, radius_adjusted);
+}
+
+float point_aabb_dist_sq(vec3 p, BvhNode n) {
+    vec3 d = max(max(n.lo - p, p - n.hi), vec3(0.0));
+    return dot(d, d);
+}
+
+float mesh_swept_clearance_lb(MeshObstacleHeader hdr, vec3 sweep_min, vec3 sweep_max) {
+    vec3 c = hdr.world_center.xyz;
+    vec3 e = hdr.world_extent.xyz;
+    if (sweep_max.x < c.x - e.x) return (c.x - e.x) - sweep_max.x;
+    if (sweep_min.x > c.x + e.x) return sweep_min.x - (c.x + e.x);
+    if (sweep_max.y < c.y - e.y) return (c.y - e.y) - sweep_max.y;
+    if (sweep_min.y > c.y + e.y) return sweep_min.y - (c.y + e.y);
+    if (sweep_max.z < c.z - e.z) return (c.z - e.z) - sweep_max.z;
+    if (sweep_min.z > c.z + e.z) return sweep_min.z - (c.z + e.z);
+    return 0.0;
+}
+
+vec3 closest_point_on_triangle(vec3 p, vec3 a, vec3 b, vec3 c, out int feature_out) {
+    vec3 ab = b - a;
+    vec3 ac = c - a;
+    vec3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    if (d1 <= 0.0 && d2 <= 0.0) { feature_out = 1; return a; }
+
+    vec3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    if (d3 >= 0.0 && d4 <= d3) { feature_out = 2; return b; }
+
+    float vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        float denom = d1 - d3;
+        float v = (denom > 0.0) ? (d1 / denom) : 0.0;
+        feature_out = 4;
+        return a + ab * v;
+    }
+
+    vec3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    if (d6 >= 0.0 && d5 <= d6) { feature_out = 3; return c; }
+
+    float vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        float denom = d2 - d6;
+        float w = (denom > 0.0) ? (d2 / denom) : 0.0;
+        feature_out = 6;
+        return a + ac * w;
+    }
+
+    float va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        float denom = (d4 - d3) + (d5 - d6);
+        float w = (denom > 0.0) ? ((d4 - d3) / denom) : 0.0;
+        feature_out = 5;
+        return b + (c - b) * w;
+    }
+
+    float denom = va + vb + vc;
+    if (abs(denom) <= 1.0e-20) { feature_out = 1; return a; }
+    float inv_denom = 1.0 / denom;
+    feature_out = 0;
+    return a + ab * (vb * inv_denom) + ac * (vc * inv_denom);
+}
+
+vec3 fetch_feature_normal(uint tri_idx, int feature) {
+    MeshTriNormals tn = tri_normals.data[tri_idx];
+    if (feature == 1) return tn.n_v0.xyz;
+    if (feature == 2) return tn.n_v1.xyz;
+    if (feature == 3) return tn.n_v2.xyz;
+    if (feature == 4) return tn.n_e01.xyz;
+    if (feature == 5) return tn.n_e12.xyz;
+    if (feature == 6) return tn.n_e20.xyz;
+    return tn.n_face.xyz;
+}
+
+vec4 mesh_local_sdf(MeshObstacleHeader hdr, vec3 p, float query_distance) {
+    uint node_off = hdr.bvh_tri.x;
+    uint node_cnt = hdr.bvh_tri.y;
+    uint tri_off = hdr.bvh_tri.z;
+    float max_dist = max(hdr.bbox_max_dist.w, query_distance);
+    if (node_cnt == 0u || !(max_dist > 0.0)) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    float best_dist_sq = max_dist * max_dist;
+    vec3 best_pt = p;
+    int best_tri = -1;
+    int best_feature = 0;
+
+    if (point_aabb_dist_sq(p, bvh_nodes.data[node_off]) > best_dist_sq) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    int stack[MAX_BVH_STACK];
+    int sp = 0;
+    stack[sp++] = 0;
+
+    while (sp > 0) {
+        int nid = stack[--sp];
+        BvhNode node = bvh_nodes.data[node_off + uint(nid)];
+        if (point_aabb_dist_sq(p, node) > best_dist_sq) {
+            continue;
+        }
+        if (node.left_or_first < 0) {
+            uint first = uint(-(node.left_or_first + 1));
+            uint cnt = uint(node.right_or_count);
+            for (uint i = 0u; i < cnt; ++i) {
+                uint ti = tri_off + first + i;
+                MeshTriangle tri = triangles.data[ti];
+                int feat = 0;
+                vec3 cl = closest_point_on_triangle(p, tri.v0.xyz, tri.v1.xyz, tri.v2.xyz, feat);
+                vec3 diff = p - cl;
+                float d2 = dot(diff, diff);
+                if (d2 < best_dist_sq) {
+                    best_dist_sq = d2;
+                    best_pt = cl;
+                    best_tri = int(ti);
+                    best_feature = feat;
+                }
+            }
+        } else {
+            int left = node.left_or_first;
+            int right = node.right_or_count;
+            float dl = point_aabb_dist_sq(p, bvh_nodes.data[node_off + uint(left)]);
+            float dr = point_aabb_dist_sq(p, bvh_nodes.data[node_off + uint(right)]);
+            if (dl <= dr) {
+                if (dr <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = right;
+                if (dl <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = left;
+            } else {
+                if (dl <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = left;
+                if (dr <= best_dist_sq && sp < MAX_BVH_STACK) stack[sp++] = right;
+            }
+        }
+    }
+
+    if (best_tri < 0) {
+        return vec4(max_dist, 0.0, 0.0, 0.0);
+    }
+
+    vec3 delta = best_pt - p;
+    float dist = sqrt(best_dist_sq);
+    vec3 n_pseudo = fetch_feature_normal(uint(best_tri), best_feature);
+    float sgn = (dot(-delta, n_pseudo) >= 0.0) ? 1.0 : -1.0;
+    float signed_dist = dist * sgn;
+    vec3 g_inward = (dist > SDF_EPS) ? (delta * (sgn / dist)) : (-n_pseudo);
+    return vec4(signed_dist, g_inward);
+}
+
+vec4 sweep_mesh_segment(
+    MeshObstacleHeader hdr,
+    vec3 local_cur, vec3 local_nbr,
+    float radius_adjusted, float query_max_dist, float eta,
+    float cur_pen, vec4 cur_contrib) {
+    vec4 contrib = vec4(0.0);
+    vec3 seg = local_nbr - local_cur;
+    float half_dist = length(seg) * 0.5;
+    if (half_dist > 0.0) {
+        contrib += cur_contrib;
+        float jump = compute_sweep_jump(cur_pen, radius_adjusted);
+        vec3 sweep_dir = (0.5 / max(half_dist, 0.001)) * seg;
+        for (int step_i = 0; step_i < SWEEP_STEPS - 1; ++step_i) {
+            if (jump >= half_dist) break;
+            vec3 pt = local_cur + jump * sweep_dir;
+            vec4 sdf_res = mesh_local_sdf(hdr, pt, query_max_dist);
+            float pen = -sdf_res.x + radius_adjusted;
+            contrib += activated_sdf_contrib(sdf_res, radius_adjusted, eta);
+            jump += compute_sweep_jump(pen, radius_adjusted);
+        }
+    }
+    return contrib;
+}
+
+vec4 eval_swept_mesh(
+    MeshObstacleHeader hdr,
+    vec3 cur_w, vec3 prev_w, vec3 next_w,
+    bool has_prev, bool has_next,
+    float r_adj, float eta) {
+    float sweep_reach = r_adj;
+    if (has_prev) sweep_reach = max(sweep_reach, r_adj + 0.5 * length(cur_w - prev_w));
+    if (has_next) sweep_reach = max(sweep_reach, r_adj + 0.5 * length(next_w - cur_w));
+    float query_max_dist = max(hdr.bbox_max_dist.w, sweep_reach + 0.5 * length(hdr.world_extent.xyz));
+
+    vec3 local_cur = to_local(hdr.inv_pose, cur_w);
+    vec4 cur_sdf = mesh_local_sdf(hdr, local_cur, query_max_dist);
+    float cur_pen = -cur_sdf.x + r_adj;
+    vec4 cur_contrib = activated_sdf_contrib(cur_sdf, r_adj, eta);
+    vec4 contrib = cur_contrib;
+
+    if (has_prev) {
+        vec3 local_prev = to_local(hdr.inv_pose, prev_w);
+        contrib += sweep_mesh_segment(hdr, local_cur, local_prev, r_adj, query_max_dist, eta, cur_pen, cur_contrib);
+    }
+    if (has_next) {
+        vec3 local_next = to_local(hdr.inv_pose, next_w);
+        contrib += sweep_mesh_segment(hdr, local_cur, local_next, r_adj, query_max_dist, eta, cur_pen, cur_contrib);
+    }
+
+    if (contrib.x > 0.0) {
+        return vec4(contrib.x, grad_to_world(hdr.inv_pose, contrib.yzw));
+    }
+    return vec4(0.0);
+}
+
+void main() {
+    int state_idx = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int total_states = pc.batch_size * pc.horizon;
+    if (state_idx >= total_states) {
+        return;
+    }
+    int b = state_idx / pc.horizon;
+    int h = state_idx - b * pc.horizon;
+    bool has_prev = (h > 0);
+    bool has_next = (h + 1 < pc.horizon);
+
+    bool accumulate = (pc.flags & 1u) != 0u;
+    bool sum_distance = (pc.flags & 2u) != 0u;
+    bool enable_speed = (pc.flags & 4u) != 0u;
+    float lane_cost = 0.0;
+
+    for (int s = lane; s < pc.num_spheres; s += 128) {
+        int sph_idx = state_idx * pc.num_spheres + s;
+        vec4 sph = robot_spheres.data[sph_idx];
+        uint smask = sphere_mask.data[s];
+        vec4 total = vec4(0.0);
+
+        if (sph.w >= 0.0 && smask != 0u) {
+            float r_adj = sph.w + pc.eta;
+            vec3 cur_w = sph.xyz;
+            vec3 prev_w = has_prev ? robot_spheres.data[sph_idx - pc.num_spheres].xyz : cur_w;
+            vec3 next_w = has_next ? robot_spheres.data[sph_idx + pc.num_spheres].xyz : cur_w;
+
+            vec3 sweep_min = cur_w;
+            vec3 sweep_max = cur_w;
+            if (has_prev) {
+                vec3 mid_p = 0.5 * (cur_w + prev_w);
+                sweep_min = min(sweep_min, mid_p);
+                sweep_max = max(sweep_max, mid_p);
+            }
+            if (has_next) {
+                vec3 mid_n = 0.5 * (cur_w + next_w);
+                sweep_min = min(sweep_min, mid_n);
+                sweep_max = max(sweep_max, mid_n);
+            }
+
+            for (int i = 0; i < pc.num_meshes; ++i) {
+                MeshObstacleHeader hdr = meshes.data[i];
+                if (hdr.flags.x == 0u || (hdr.flags.y & smask) == 0u) {
+                    continue;
+                }
+                if (mesh_swept_clearance_lb(hdr, sweep_min, sweep_max) >= r_adj) {
+                    continue;
+                }
+                total += eval_swept_mesh(
+                    hdr, cur_w, prev_w, next_w, has_prev, has_next, r_adj, pc.eta);
+            }
+        }
+
+        vec4 weighted = pc.weight * total;
+        if (total.x > 0.0 && enable_speed && has_prev && has_next) {
+            float dt = max(speed_dt.data[0], 1.0e-6);
+            vec3 prev_pt = robot_spheres.data[sph_idx - pc.num_spheres].xyz;
+            vec3 cur_pt = sph.xyz;
+            vec3 next_pt = robot_spheres.data[sph_idx + pc.num_spheres].xyz;
+            vec3 velocity = (0.5 / dt) * (next_pt - prev_pt);
+            float sphere_speed = length(velocity);
+            if (sphere_speed >= 1.0e-3) {
+                vec3 acceleration = (1.0 / (dt * dt)) * (prev_pt + next_pt - 2.0 * cur_pt);
+                vec3 norm_vel = velocity / sphere_speed;
+                vec3 curvature = acceleration / (sphere_speed * sphere_speed);
+                vec3 grad = weighted.yzw;
+                vec3 orth_grad = grad - dot(norm_vel, grad) * norm_vel;
+                vec3 orth_curv = curvature - dot(norm_vel, curvature) * norm_vel;
+                vec3 new_grad = sphere_speed * (orth_grad - weighted.x * orth_curv);
+                weighted = vec4(sphere_speed * weighted.x, new_grad);
+            }
+        }
+        if (sph.w < 0.0) {
+            weighted = vec4(0.0);
+        }
+
+        lane_cost += weighted.x;
+        if (!sum_distance) {
+            if (accumulate) {
+                out_dist.data[sph_idx] += weighted.x;
+            } else {
+                out_dist.data[sph_idx] = weighted.x;
+            }
+        }
+        if (accumulate) {
+            out_grad.data[sph_idx].xyz += weighted.yzw;
+        } else {
+            out_grad.data[sph_idx] = vec4(weighted.yzw, 0.0);
+        }
+    }
+
+    if (sum_distance) {
+        sh_cost[lane] = lane_cost;
+        barrier();
+        for (int stride = 64; stride > 0; stride >>= 1) {
+            if (lane < stride) {
+                sh_cost[lane] += sh_cost[lane + stride];
+            }
+            barrier();
+        }
+        if (lane == 0) {
+            if (accumulate) {
+                out_dist.data[state_idx] += sh_cost[0];
+            } else {
+                out_dist.data[state_idx] = sh_cost[0];
+            }
+        }
+    }
+}

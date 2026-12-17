@@ -545,22 +545,32 @@ SceneRuntime::SceneRuntime(const SceneConfig& cfg) : cfg_(cfg), id_(next_scene_r
   data_.capsules.reserve(cfg_.max_capsules);
   data_.cylinders.reserve(cfg_.max_cylinders);
   data_.voxel_grids.reserve(cfg_.max_voxel_grids);
+  data_.meshes.reserve(cfg_.max_meshes);
 }
 
 SceneRuntime::SceneRuntime(const SceneRuntime& other)
-    : cfg_(other.cfg_), data_(other.data_), id_(next_scene_runtime_id()), version_(1u) {}
+    : cfg_(other.cfg_),
+      data_(other.data_),
+      mesh_local_bounds_(other.mesh_local_bounds_),
+      id_(next_scene_runtime_id()),
+      version_(1u) {}
 
 SceneRuntime& SceneRuntime::operator=(const SceneRuntime& other) {
   if (this != &other) {
     cfg_ = other.cfg_;
     data_ = other.data_;
+    mesh_local_bounds_ = other.mesh_local_bounds_;
     ++version_;
   }
   return *this;
 }
 
 SceneRuntime::SceneRuntime(SceneRuntime&& other) noexcept
-    : cfg_(other.cfg_), data_(std::move(other.data_)), id_(other.id_), version_(other.version_) {
+    : cfg_(other.cfg_),
+      data_(std::move(other.data_)),
+      mesh_local_bounds_(std::move(other.mesh_local_bounds_)),
+      id_(other.id_),
+      version_(other.version_) {
   other.id_ = next_scene_runtime_id();
   other.version_ = 1u;
 }
@@ -569,6 +579,7 @@ SceneRuntime& SceneRuntime::operator=(SceneRuntime&& other) noexcept {
   if (this != &other) {
     cfg_ = other.cfg_;
     data_ = std::move(other.data_);
+    mesh_local_bounds_ = std::move(other.mesh_local_bounds_);
     ++version_;
     other.id_ = next_scene_runtime_id();
     other.version_ = 1u;
@@ -677,6 +688,106 @@ ObstacleHandle SceneRuntime::add_voxel_grid(
   return ObstacleHandle{ObstacleKind::kVoxelGrid, idx, true};
 }
 
+namespace {
+void compute_mesh_world_aabb(
+    const std::array<float, 6>& local_bounds,
+    const std::array<float, 3>& position,
+    const std::array<float, 4>& quat_wxyz,
+    MeshObstacleHeader& hdr) noexcept {
+  float qw = quat_wxyz[0];
+  float qx = quat_wxyz[1];
+  float qy = quat_wxyz[2];
+  float qz = quat_wxyz[3];
+  const float n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+  if (n > 1.0e-12f && std::isfinite(n)) {
+    qw /= n; qx /= n; qy /= n; qz /= n;
+  } else {
+    qw = 1.0f; qx = qy = qz = 0.0f;
+  }
+  const float lc[3] = {
+      0.5f * (local_bounds[0] + local_bounds[3]),
+      0.5f * (local_bounds[1] + local_bounds[4]),
+      0.5f * (local_bounds[2] + local_bounds[5]),
+  };
+  const float le[3] = {
+      0.5f * (local_bounds[3] - local_bounds[0]),
+      0.5f * (local_bounds[4] - local_bounds[1]),
+      0.5f * (local_bounds[5] - local_bounds[2]),
+  };
+  // Rotation matrix R from unit quaternion (wxyz).
+  const float r00 = 1.0f - 2.0f * (qy * qy + qz * qz);
+  const float r01 = 2.0f * (qx * qy - qw * qz);
+  const float r02 = 2.0f * (qx * qz + qw * qy);
+  const float r10 = 2.0f * (qx * qy + qw * qz);
+  const float r11 = 1.0f - 2.0f * (qx * qx + qz * qz);
+  const float r12 = 2.0f * (qy * qz - qw * qx);
+  const float r20 = 2.0f * (qx * qz - qw * qy);
+  const float r21 = 2.0f * (qy * qz + qw * qx);
+  const float r22 = 1.0f - 2.0f * (qx * qx + qy * qy);
+
+  hdr.world_center_x = position[0] + r00 * lc[0] + r01 * lc[1] + r02 * lc[2];
+  hdr.world_center_y = position[1] + r10 * lc[0] + r11 * lc[1] + r12 * lc[2];
+  hdr.world_center_z = position[2] + r20 * lc[0] + r21 * lc[1] + r22 * lc[2];
+  hdr.world_extent_x = std::fabs(r00) * le[0] + std::fabs(r01) * le[1] + std::fabs(r02) * le[2];
+  hdr.world_extent_y = std::fabs(r10) * le[0] + std::fabs(r11) * le[1] + std::fabs(r12) * le[2];
+  hdr.world_extent_z = std::fabs(r20) * le[0] + std::fabs(r21) * le[1] + std::fabs(r22) * le[2];
+}
+}  // namespace
+
+ObstacleHandle SceneRuntime::add_mesh(
+    const std::array<float, 3>& position,
+    const std::array<float, 4>& quat_wxyz,
+    const std::vector<float>& vertices,
+    const std::vector<std::int32_t>& triangles,
+    std::uint32_t layer_mask) {
+  MeshBvh bvh;
+  std::string err;
+  if (!bvh.build(vertices, triangles, err)) {
+    return ObstacleHandle{};
+  }
+  return add_mesh(position, quat_wxyz, bvh, layer_mask);
+}
+
+ObstacleHandle SceneRuntime::add_mesh(
+    const std::array<float, 3>& position,
+    const std::array<float, 4>& quat_wxyz,
+    const MeshBvh& bvh,
+    std::uint32_t layer_mask) {
+  if (data_.meshes.size() >= cfg_.max_meshes || bvh.empty()) {
+    return ObstacleHandle{};
+  }
+  MeshObstacleHeader hdr{};
+  hdr.inv_pose = make_inv_pose_wxyz(position, quat_wxyz);
+  const auto sz = bvh.bbox_size();
+  hdr.bbox_size_x = sz[0];
+  hdr.bbox_size_y = sz[1];
+  hdr.bbox_size_z = sz[2];
+  hdr.max_distance = 0.5f * std::sqrt(sz[0] * sz[0] + sz[1] * sz[1] + sz[2] * sz[2]);
+  const std::array<float, 6> lb{
+      bvh.bounds_min()[0], bvh.bounds_min()[1], bvh.bounds_min()[2],
+      bvh.bounds_max()[0], bvh.bounds_max()[1], bvh.bounds_max()[2],
+  };
+  compute_mesh_world_aabb(lb, position, quat_wxyz, hdr);
+  hdr.bvh_node_offset = static_cast<std::uint32_t>(data_.mesh_bvh_nodes.size());
+  hdr.bvh_node_count = bvh.node_count();
+  hdr.tri_offset = static_cast<std::uint32_t>(data_.mesh_triangles.size());
+  hdr.tri_count = bvh.triangle_count();
+  hdr.enabled = 1u;
+  hdr.layer_mask = layer_mask;
+
+  const std::uint32_t idx = static_cast<std::uint32_t>(data_.meshes.size());
+  data_.meshes.push_back(hdr);
+  mesh_local_bounds_.push_back(lb);
+  data_.mesh_bvh_nodes.insert(
+      data_.mesh_bvh_nodes.end(), bvh.nodes().begin(), bvh.nodes().end());
+  data_.mesh_triangles.insert(
+      data_.mesh_triangles.end(), bvh.triangles().begin(), bvh.triangles().end());
+  data_.mesh_tri_normals.insert(
+      data_.mesh_tri_normals.end(), bvh.tri_normals().begin(), bvh.tri_normals().end());
+  ++version_;
+  return ObstacleHandle{ObstacleKind::kMesh, idx, true};
+}
+
 bool SceneRuntime::update_pose(
     const ObstacleHandle& handle,
     const std::array<float, 3>& position,
@@ -699,6 +810,12 @@ bool SceneRuntime::update_pose(
     case ObstacleKind::kVoxelGrid:
       if (handle.index >= data_.voxel_grids.size()) return false;
       data_.voxel_grids[handle.index].inv_pose = inv;
+      break;
+    case ObstacleKind::kMesh:
+      if (handle.index >= data_.meshes.size()) return false;
+      data_.meshes[handle.index].inv_pose = inv;
+      compute_mesh_world_aabb(
+          mesh_local_bounds_[handle.index], position, quat_wxyz, data_.meshes[handle.index]);
       break;
   }
   ++version_;
@@ -725,6 +842,10 @@ bool SceneRuntime::set_enabled(const ObstacleHandle& handle, bool enabled) {
       if (handle.index >= data_.voxel_grids.size()) return false;
       data_.voxel_grids[handle.index].enabled = flag;
       break;
+    case ObstacleKind::kMesh:
+      if (handle.index >= data_.meshes.size()) return false;
+      data_.meshes[handle.index].enabled = flag;
+      break;
   }
   ++version_;
   return true;
@@ -749,6 +870,10 @@ bool SceneRuntime::set_layers(const ObstacleHandle& handle, std::uint32_t layer_
       if (handle.index >= data_.voxel_grids.size()) return false;
       data_.voxel_grids[handle.index].layer_mask = layer_mask;
       break;
+    case ObstacleKind::kMesh:
+      if (handle.index >= data_.meshes.size()) return false;
+      data_.meshes[handle.index].layer_mask = layer_mask;
+      break;
   }
   ++version_;
   return true;
@@ -760,6 +885,11 @@ void SceneRuntime::clear() {
   data_.cylinders.clear();
   data_.voxel_grids.clear();
   data_.voxel_esdf_data.clear();
+  data_.meshes.clear();
+  data_.mesh_bvh_nodes.clear();
+  data_.mesh_triangles.clear();
+  data_.mesh_tri_normals.clear();
+  mesh_local_bounds_.clear();
   ++version_;
 }
 

@@ -1,0 +1,123 @@
+#version 450
+
+// Phase 5-B: PBA3D Phase 2b/3b — Color Axis with X<->Y Transpose (pba3d_kernel.cuh:233-351)
+// Adreno A623 constraints: local_size = (32, 4, 1) = 128 threads, shared tile = 4 KiB << 32 KiB.
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+
+const int COORD_MASK = 0x3FF;
+const int TILE_DIM = 32;
+
+layout(push_constant) uniform PushConstants {
+    int sx;
+    int sy;
+    int sz;
+    int pad0;
+} pc;
+
+layout(std430, set = 0, binding = 0) readonly buffer StackGrid { int data[]; } stack_grid;
+layout(std430, set = 0, binding = 1) writeonly buffer OutGrid { int data[]; } out_grid;
+
+shared int tile[TILE_DIM][TILE_DIM];
+
+int encode_site(int x, int y, int z, int empty_flag, int stack_flag) {
+    return (x << 20) | (y << 10) | z | (empty_flag << 31) | (stack_flag << 30);
+}
+
+ivec3 decode_site(int packed) {
+    return ivec3((packed >> 20) & COORD_MASK, (packed >> 10) & COORD_MASK, packed & COORD_MASK);
+}
+
+bool is_empty_voxel(int packed) {
+    return ((uint(packed) >> 31u) & 1u) != 0u;
+}
+
+bool has_stack_below(int packed) {
+    return ((uint(packed) >> 30u) & 1u) != 0u;
+}
+
+int voxel_index(int x, int y, int z, int stride_x, int stride_y) {
+    return (z * stride_y + y) * stride_x + x;
+}
+
+void main() {
+    int col = int(gl_LocalInvocationID.x);
+    int tid = int(gl_LocalInvocationID.y);
+    int col_x = int(gl_WorkGroupID.x) * TILE_DIM + col;
+    int col_z = int(gl_WorkGroupID.y);
+    bool in_bounds = (col_x < pc.sx && col_z < pc.sz);
+
+    int top_entry = encode_site(0, 0, 0, 1, 0);
+    int below_entry = encode_site(0, 0, 0, 1, 0);
+    int top_row = 0;
+    ivec3 top_site = ivec3(0);
+    ivec3 below_site = ivec3(0);
+
+    if (in_bounds) {
+        top_row = pc.sy - 1;
+        top_entry = stack_grid.data[voxel_index(col_x, top_row, col_z, pc.sx, pc.sy)];
+        top_site = decode_site(top_entry);
+        if (is_empty_voxel(top_entry)) {
+            top_row = top_site.y;
+            if (has_stack_below(top_entry)) {
+                top_entry = stack_grid.data[voxel_index(col_x, top_row, col_z, pc.sx, pc.sy)];
+                top_site = decode_site(top_entry);
+            }
+        }
+        if (has_stack_below(top_entry)) {
+            below_entry = stack_grid.data[voxel_index(col_x, top_site.y, col_z, pc.sx, pc.sy)];
+            below_site = decode_site(below_entry);
+        }
+    }
+
+    int n_tiles = (pc.sy + TILE_DIM - 1) / TILE_DIM;
+    for (int step = 0; step < n_tiles; ++step) {
+        int y_hi = pc.sy - step * TILE_DIM - 1;
+        int y_lo = max(0, pc.sy - (step + 1) * TILE_DIM);
+        int tile_height = y_hi - y_lo + 1;
+
+        if (in_bounds) {
+            for (int y = y_hi - tid; y >= y_lo; y -= 4) {
+                int dx = top_site.x - col_x;
+                int dy = top_row - y;
+                int dz = top_site.z - col_z;
+                // Max dist^2 for 1024^3 is 3 * 1023^2 = 3.14e6 << INT32_MAX.
+                int min_dist_sq = dx * dx + dy * dy + dz * dz;
+
+                while (has_stack_below(top_entry)) {
+                    dx = below_site.x - col_x;
+                    dy = top_site.y - y;
+                    dz = below_site.z - col_z;
+                    int cand_sq = dx * dx + dy * dy + dz * dz;
+                    if (cand_sq > min_dist_sq) {
+                        break;
+                    }
+                    min_dist_sq = cand_sq;
+                    top_row = top_site.y;
+                    top_entry = below_entry;
+                    top_site = decode_site(top_entry);
+                    if (has_stack_below(top_entry)) {
+                        below_entry = stack_grid.data[voxel_index(col_x, top_site.y, col_z, pc.sx, pc.sy)];
+                        below_site = decode_site(below_entry);
+                    }
+                }
+
+                tile[col][y - y_lo] = encode_site(
+                    top_row, top_site.x, top_site.z,
+                    is_empty_voxel(top_entry) ? 1 : 0, 0);
+            }
+        }
+
+        barrier();
+
+        if (tid == 0 && col < tile_height && col_z < pc.sz) {
+            int out_x = y_lo + col;
+            int out_idx = voxel_index(out_x, int(gl_WorkGroupID.x) * TILE_DIM, col_z, pc.sy, pc.sx);
+            int n_cols = min(TILE_DIM, pc.sx - int(gl_WorkGroupID.x) * TILE_DIM);
+            for (int i = 0; i < n_cols; ++i, out_idx += pc.sy) {
+                out_grid.data[out_idx] = tile[i][col];
+            }
+        }
+
+        barrier();
+    }
+}

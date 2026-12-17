@@ -9,6 +9,7 @@
 
 #include "vkrobo/artifact.h"
 #include "vkrobo/inverse_kinematics.h"
+#include "vkrobo/mapper3d.h"
 #include "vkrobo/scene.h"
 #include "vkrobo/trajectory_types.h"
 
@@ -297,6 +298,65 @@ class ComputeBackend {
       std::int32_t num_tool_frames,
       bool use_pose,
       std::vector<float>& out_total_cost,
+      std::string& error_out) = 0;
+
+  // --- Phase 5-A: Batched 3D Triangle Mesh BVH SDF Query ---
+  virtual bool compute_mesh_sdf(
+      const MeshBvh& bvh,
+      const std::vector<float>& query_points_xyz,
+      float max_distance,
+      MeshSdfBatchOutput& out,
+      std::string& error_out) = 0;
+
+  // --- Phase 5-B: Exact PBA3D Euclidean Distance Transform & Fused FilterDepth ---
+  // occupancy: C-order [nx * ny * nz] (non-zero = occupied site). nx, ny, nz in [1, 1023].
+  // out_nearest_flat: C-order [nx * ny * nz] flat index (x*ny*nz + y*nz + z) of nearest site, or -1 if empty.
+  // out_dist: C-order [nx * ny * nz] Euclidean distance in meters (voxel_size * L2_voxels), or +inf if empty.
+  virtual bool compute_pba3d(
+      const std::vector<std::uint32_t>& occupancy,
+      std::int32_t nx,
+      std::int32_t ny,
+      std::int32_t nz,
+      float voxel_size,
+      std::vector<std::int32_t>& out_nearest_flat,
+      std::vector<float>& out_dist,
+      std::string& error_out) = 0;
+
+  // depth_in: [batch_size * height * width] float32 meters.
+  // valid_mask_out: [batch_size * height * width] uint32 (0 or 1).
+  virtual bool compute_filter_depth(
+      const std::vector<float>& depth_in,
+      std::int32_t batch_size,
+      std::int32_t height,
+      std::int32_t width,
+      const FilterDepthParams& params,
+      std::vector<float>& depth_out,
+      std::vector<std::uint32_t>& valid_mask_out,
+      std::string& error_out) = 0;
+
+  // --- Phase 5-D: CRBA Forward/Backward & RNEA Backward Dynamics ---
+  virtual bool compute_crba_forward(
+      const std::vector<float>& q,
+      std::int32_t batch_size,
+      std::vector<float>& out_mass_matrix,  // [batch_size * num_dof * num_dof]
+      std::string& error_out) = 0;
+
+  virtual bool compute_crba_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& grad_mass_matrix,  // [batch_size * num_dof * num_dof]
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,              // [batch_size * num_dof]
+      std::string& error_out) = 0;
+
+  virtual bool compute_rnea_backward(
+      const std::vector<float>& q,
+      const std::vector<float>& qd,
+      const std::vector<float>& forward_cache,     // [batch_size * num_links * 20]
+      const std::vector<float>& grad_tau,          // [batch_size * num_dof]
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q,              // [batch_size * num_dof]
+      std::vector<float>& out_grad_qd,             // [batch_size * num_dof]
+      std::vector<float>& out_grad_qdd,            // [batch_size * num_dof]
       std::string& error_out) = 0;
 };
 
