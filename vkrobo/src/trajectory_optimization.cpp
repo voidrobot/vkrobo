@@ -1091,9 +1091,24 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
   lbfgs_params.step_max = step_max;
   lbfgs_params.candidate_scales = ls_scales;
 
+  const bool can_use_gpu_loop =
+      backend_.supports_gpu_trajopt_loop() &&
+      (path_settings.mode == ToolPathMode::kDisabled) &&
+      !config_.check_effort_limits;
+  bool gpu_loop_pending_init = false;
+  bool gpu_loop_pending_clear = true;
+  std::vector<float> gpu_loop_init_actions;
+
   LineSearchState ls_state;
   LbfgsState lbfgs_state;
   auto init_lbfgs_from_actions = [&](const std::vector<float>& actions, const std::vector<float>& dt_cur, bool clear_history) -> bool {
+    if (can_use_gpu_loop) {
+      gpu_loop_pending_init = true;
+      gpu_loop_pending_clear = clear_history;
+      gpu_loop_init_actions = actions;
+      ls_state.best_action = actions;
+      return true;
+    }
     std::vector<float> c0, g0;
     if (!evaluate_batch(actions, idxs, dt_cur, true, config_.collision_activation_distance, c0, g0, nullptr, nullptr, nullptr)) {
       return false;
@@ -1153,6 +1168,61 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
   }
 
   auto run_lbfgs_iterations = [&](std::int32_t iterations, const std::vector<float>& dt_cur) -> bool {
+    if (can_use_gpu_loop) {
+      ComputeBackend::TrajOptLbfgsLoopParams lp;
+      lp.batch_size = B;
+      lp.num_knots = K;
+      lp.padded_horizon = H;
+      lp.interpolation_steps = config_.interpolation_steps;
+      lp.iterations = iterations;
+      lp.init_from_actions = gpu_loop_pending_init;
+      lp.clear_history = gpu_loop_pending_clear;
+      lp.use_exploration_for_lbfgs = false;
+      lp.skip_last_lbfgs_step = false;
+      lp.start_pos = start_pos;
+      lp.start_vel = start_vel;
+      lp.start_acc = start_acc;
+      lp.start_jerk = zero_bd;
+      lp.goal_pos = goal_pos;
+      lp.traj_dt = dt_cur;
+      lp.implicit_goal = impl_vec;
+
+      lp.cspace_params.batch_size = B;
+      lp.cspace_params.horizon = H;
+      lp.cspace_params.bound_weights = {
+          config_.state_bound_weight[0], config_.state_bound_weight[1], config_.state_bound_weight[2],
+          config_.state_bound_weight[3], 0.0f};
+      lp.cspace_params.reg_weights = config_.state_regularization_weight;
+      lp.cspace_params.activation_distance = config_.state_activation_distance;
+      lp.cspace_params.compute_effort = false;
+      lp.cspace_params.write_state_grad = true;
+      lp.cspace_params.write_effort_grad = false;
+      lp.cspace_params.retime_weights = true;
+      lp.cspace_params.retime_regularization_weights = true;
+
+      lp.swept = false;
+      lp.enable_speed_metric = false;
+      lp.check_self_collision = config_.check_self_collision;
+      lp.self_collision_weight = config_.self_collision_weight / static_cast<float>(config_.interpolation_steps);
+      lp.self_collision_mode = SelfCollisionMode::kSum;
+      lp.check_world_collision = (scene_ != nullptr);
+      lp.world_collision_weight = config_.world_collision_weight;
+      lp.world_activation_distance = config_.collision_activation_distance;
+      lp.sphere_collision_mask = active_sphere_collision_mask();
+
+      lp.lbfgs_initial_step_scale = config_.lbfgs_initial_step_scale;
+      lp.ls_params = ls_params;
+      lp.lbfgs_params = lbfgs_params;
+
+      ComputeBackend::TrajOptLbfgsLoopOutput lout;
+      if (!backend_.solve_trajopt_lbfgs_loop(gpu_loop_init_actions, scene_, lp, lout, error_out)) {
+        return false;
+      }
+      gpu_loop_pending_init = false;
+      ls_state.best_action = std::move(lout.best_action);
+      ls_state.best_cost = std::move(lout.best_cost);
+      return true;
+    }
     for (std::int32_t it = 0; it < iterations; ++it) {
       std::vector<float> cand_cost, cand_grad;
       if (!evaluate_batch(lbfgs_state.candidates, cand_seed_map, dt_cur, true,

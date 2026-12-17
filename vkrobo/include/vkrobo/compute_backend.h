@@ -465,6 +465,69 @@ class ComputeBackend {
     }
     return true;
   }
+
+  // --- Phase 7: GPU-Resident Full TrajOpt / MPC L-BFGS Loop ---
+  struct TrajOptLbfgsLoopParams {
+    std::int32_t batch_size = 1;       // B (seeds or timing candidates)
+    std::int32_t num_knots = 16;       // K
+    std::int32_t padded_horizon = 81;  // H
+    std::int32_t interpolation_steps = 4;
+    std::int32_t iterations = 25;
+
+    bool init_from_actions = true;     // true: evaluate init_actions + lbfgs_prepare; false: resume GPU state
+    bool clear_history = true;         // false: preserve rho/y/s/hist_head/hist_count across finetune passes
+    bool use_exploration_for_lbfgs = false;  // false: TrajOpt (selected_*); true: MPC (exploration_*)
+    bool skip_last_lbfgs_step = false;       // true: MPC (skip lbfgs_step on final iter)
+
+    // B-Spline boundaries [B * D]
+    std::vector<float> start_pos;
+    std::vector<float> start_vel;
+    std::vector<float> start_acc;
+    std::vector<float> start_jerk;
+    std::vector<float> goal_pos;
+    std::vector<float> traj_dt;                // [B]
+    std::vector<std::uint32_t> implicit_goal;  // [B]
+
+    // C-Space cost params (batch_size/horizon filled internally)
+    CspaceStateCostParams cspace_params;
+
+    // Collision params
+    bool swept = false;
+    bool enable_speed_metric = false;
+    bool check_self_collision = true;
+    float self_collision_weight = 0.0f;
+    SelfCollisionMode self_collision_mode = SelfCollisionMode::kSum;
+    bool check_world_collision = false;
+    float world_collision_weight = 0.0f;
+    float world_activation_distance = 0.0f;
+    std::vector<std::uint32_t> sphere_collision_mask;
+
+    // L-BFGS + Line Search params
+    float lbfgs_initial_step_scale = 0.01f;
+    LineSearchParams ls_params;
+    LbfgsParams lbfgs_params;
+  };
+
+  struct TrajOptLbfgsLoopOutput {
+    std::vector<float> best_action;  // [B * K * D]
+    std::vector<float> best_cost;    // [B]
+  };
+
+  virtual bool supports_gpu_trajopt_loop() const noexcept { return false; }
+
+  virtual bool solve_trajopt_lbfgs_loop(
+      const std::vector<float>& init_actions,  // [B * K * D] (ignored when !init_from_actions)
+      const SceneRuntime* scene_rt,
+      const TrajOptLbfgsLoopParams& params,
+      TrajOptLbfgsLoopOutput& out,
+      std::string& error_out) {
+    (void)init_actions;
+    (void)scene_rt;
+    (void)params;
+    (void)out;
+    error_out = "solve_trajopt_lbfgs_loop not implemented on this backend";
+    return false;
+  }
 };
 
 std::unique_ptr<ComputeBackend> create_cpu_backend(const RobotArtifact& artifact);

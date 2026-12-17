@@ -574,7 +574,11 @@ struct MpcController::Impl final {
     fkp.check_self_collision = (weights_.self_collision_weight > 0.0f);
     fkp.self_collision_weight = weights_.self_collision_weight;
     fkp.self_collision_mode = SelfCollisionMode::kMax;
-    fkp.check_world_collision = (scene_ != nullptr && weights_.world_collision_weight > 0.0f);
+    const bool scene_has_obs = (scene_ != nullptr) &&
+        (!scene_->data().cuboids.empty() || !scene_->data().capsules.empty() ||
+         !scene_->data().cylinders.empty() || !scene_->data().voxel_grids.empty() ||
+         !scene_->data().meshes.empty());
+    fkp.check_world_collision = (scene_has_obs && weights_.world_collision_weight > 0.0f);
     fkp.world_collision_weight = weights_.world_collision_weight;
     fkp.world_activation_distance = config_.collision_activation_distance;
     fkp.sphere_collision_mask = model_->sphere_collision_mask();
@@ -734,92 +738,154 @@ struct MpcController::Impl final {
     lbfgs_params.candidate_scales = ls_scales;
 
     std::string err;
-    std::vector<float> cur_cost, cur_grad;
-    if (!evaluate_batch(x_cand, dt_cand, start_q, start_v, start_a, start_j,
-                        kCandidates, cur_cost, cur_grad, err)) {
-      throw std::runtime_error("MPC initial evaluation failed: " + err);
-    }
+    std::vector<float> best_x;
+    std::vector<float> best_cost;
+    if (backend_.supports_gpu_trajopt_loop() && !cartesian_) {
+      ComputeBackend::TrajOptLbfgsLoopParams lp;
+      lp.batch_size = kCandidates;
+      lp.num_knots = K;
+      lp.padded_horizon = H;
+      lp.interpolation_steps = info_.spline_layout.interpolation_steps;
+      lp.iterations = config_.iterations;
+      lp.init_from_actions = true;
+      lp.clear_history = true;
+      lp.use_exploration_for_lbfgs = true;
+      lp.skip_last_lbfgs_step = true;
 
-    LineSearchState ls_state;
-    ls_state.best_cost = cur_cost;
-    ls_state.best_action = x_cand;
-    ls_state.exploration_cost = cur_cost;
-    ls_state.exploration_action = x_cand;
-    ls_state.exploration_gradient = cur_grad;
-    ls_state.selected_cost = cur_cost;
-    ls_state.selected_action = x_cand;
-    ls_state.selected_gradient = cur_grad;
-    ls_state.beta.assign(static_cast<std::size_t>(kCandidates), 1.0f);
-    ls_state.best_iteration.assign(static_cast<std::size_t>(kCandidates), 1);
-    ls_state.current_iteration.assign(static_cast<std::size_t>(kCandidates), 1);
-    ls_state.converged.assign(static_cast<std::size_t>(kCandidates), 0u);
-    ls_state.curvature_update_valid.assign(static_cast<std::size_t>(kCandidates), 0u);
-    ls_state.line_search_status.assign(static_cast<std::size_t>(kCandidates), 0);
-    ls_state.line_search_index.assign(static_cast<std::size_t>(kCandidates), 0);
+      lp.start_pos.resize(static_cast<std::size_t>(kCandidates * D));
+      lp.start_vel.resize(static_cast<std::size_t>(kCandidates * D));
+      lp.start_acc.resize(static_cast<std::size_t>(kCandidates * D));
+      lp.start_jerk.resize(static_cast<std::size_t>(kCandidates * D));
+      lp.goal_pos.resize(static_cast<std::size_t>(kCandidates * D));
+      mpc_broadcast(start_q.data(), lp.start_pos.data(), D, kCandidates);
+      mpc_broadcast(start_v.data(), lp.start_vel.data(), D, kCandidates);
+      mpc_broadcast(start_a.data(), lp.start_acc.data(), D, kCandidates);
+      mpc_broadcast(start_j.data(), lp.start_jerk.data(), D, kCandidates);
+      mpc_broadcast(goal_.data(), lp.goal_pos.data(), D, kCandidates);
+      lp.traj_dt = dt_cand;
+      lp.implicit_goal.assign(static_cast<std::size_t>(kCandidates), implicit_goal_ ? 1u : 0u);
 
-    LbfgsState lbfgs_state;
-    lbfgs_state.x_0 = x_cand;
-    lbfgs_state.grad_0 = cur_grad;
-    lbfgs_state.step_direction.assign(static_cast<std::size_t>(kCandidates * opt_dim), 0.0f);
-    for (int c = 0; c < kCandidates; ++c) {
-      float max_ratio = 1.0f;
-      for (int i = 0; i < opt_dim; ++i) {
-        const float raw = -config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)];
-        max_ratio = std::max(max_ratio, std::fabs(raw) / std::max(step_max[static_cast<std::size_t>(i)], 1.0e-6f));
+      lp.cspace_params.batch_size = kCandidates;
+      lp.cspace_params.horizon = H;
+      lp.cspace_params.bound_weights = weights_.state_bound_weight;
+      lp.cspace_params.reg_weights = weights_.state_regularization_weight;
+      lp.cspace_params.activation_distance = weights_.state_activation_distance;
+      lp.cspace_params.cspace_target_weight = weights_.cspace_target_weight;
+      lp.cspace_params.cspace_non_terminal_weight_factor = weights_.cspace_non_terminal_weight;
+      lp.cspace_params.compute_effort = false;
+      lp.cspace_params.write_state_grad = true;
+      lp.cspace_params.write_effort_grad = false;
+      lp.cspace_params.retime_weights = false;
+      lp.cspace_params.retime_regularization_weights = true;
+
+      lp.swept = true;
+      lp.enable_speed_metric = true;
+      lp.check_self_collision = (weights_.self_collision_weight > 0.0f);
+      lp.self_collision_weight = weights_.self_collision_weight;
+      lp.self_collision_mode = SelfCollisionMode::kMax;
+      lp.check_world_collision = (scene_ != nullptr && weights_.world_collision_weight > 0.0f);
+      lp.world_collision_weight = weights_.world_collision_weight;
+      lp.world_activation_distance = config_.collision_activation_distance;
+      lp.sphere_collision_mask = model_->sphere_collision_mask();
+
+      lp.lbfgs_initial_step_scale = config_.lbfgs_initial_step_scale;
+      lp.ls_params = ls_params;
+      lp.lbfgs_params = lbfgs_params;
+
+      ComputeBackend::TrajOptLbfgsLoopOutput lout;
+      if (!backend_.solve_trajopt_lbfgs_loop(x_cand, scene_, lp, lout, err)) {
+        throw std::runtime_error("MPC GPU L-BFGS loop failed: " + err);
       }
-      for (int i = 0; i < opt_dim; ++i) {
-        lbfgs_state.step_direction[static_cast<std::size_t>(c * opt_dim + i)] =
-            (-config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)]) / max_ratio;
+      best_x = std::move(lout.best_action);
+      best_cost = std::move(lout.best_cost);
+    } else {
+      std::vector<float> cur_cost, cur_grad;
+      if (!evaluate_batch(x_cand, dt_cand, start_q, start_v, start_a, start_j,
+                          kCandidates, cur_cost, cur_grad, err)) {
+        throw std::runtime_error("MPC initial evaluation failed: " + err);
       }
-    }
-    lbfgs_state.candidates.assign(static_cast<std::size_t>(kCandidates * num_alphas * opt_dim), 0.0f);
-    for (int c = 0; c < kCandidates; ++c) {
-      for (int a = 0; a < num_alphas; ++a) {
-        const float alpha = ls_state.beta[static_cast<std::size_t>(c)] * ls_scales[static_cast<std::size_t>(a)];
+
+      LineSearchState ls_state;
+      ls_state.best_cost = cur_cost;
+      ls_state.best_action = x_cand;
+      ls_state.exploration_cost = cur_cost;
+      ls_state.exploration_action = x_cand;
+      ls_state.exploration_gradient = cur_grad;
+      ls_state.selected_cost = cur_cost;
+      ls_state.selected_action = x_cand;
+      ls_state.selected_gradient = cur_grad;
+      ls_state.beta.assign(static_cast<std::size_t>(kCandidates), 1.0f);
+      ls_state.best_iteration.assign(static_cast<std::size_t>(kCandidates), 1);
+      ls_state.current_iteration.assign(static_cast<std::size_t>(kCandidates), 1);
+      ls_state.converged.assign(static_cast<std::size_t>(kCandidates), 0u);
+      ls_state.curvature_update_valid.assign(static_cast<std::size_t>(kCandidates), 0u);
+      ls_state.line_search_status.assign(static_cast<std::size_t>(kCandidates), 0);
+      ls_state.line_search_index.assign(static_cast<std::size_t>(kCandidates), 0);
+
+      LbfgsState lbfgs_state;
+      lbfgs_state.x_0 = x_cand;
+      lbfgs_state.grad_0 = cur_grad;
+      lbfgs_state.step_direction.assign(static_cast<std::size_t>(kCandidates * opt_dim), 0.0f);
+      for (int c = 0; c < kCandidates; ++c) {
+        float max_ratio = 1.0f;
         for (int i = 0; i < opt_dim; ++i) {
-          lbfgs_state.candidates[static_cast<std::size_t>((c * num_alphas + a) * opt_dim + i)] =
-              x_cand[static_cast<std::size_t>(c * opt_dim + i)] +
-              alpha * lbfgs_state.step_direction[static_cast<std::size_t>(c * opt_dim + i)];
+          const float raw = -config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)];
+          max_ratio = std::max(max_ratio, std::fabs(raw) / std::max(step_max[static_cast<std::size_t>(i)], 1.0e-6f));
+        }
+        for (int i = 0; i < opt_dim; ++i) {
+          lbfgs_state.step_direction[static_cast<std::size_t>(c * opt_dim + i)] =
+              (-config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)]) / max_ratio;
         }
       }
-    }
-    lbfgs_state.rho_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates), 0.0f);
-    lbfgs_state.y_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates * opt_dim), 0.0f);
-    lbfgs_state.s_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates * opt_dim), 0.0f);
-    lbfgs_state.history_count.assign(static_cast<std::size_t>(kCandidates), 0);
-    lbfgs_state.history_head.assign(static_cast<std::size_t>(kCandidates), 0);
-
-    std::vector<float> probe_dt(static_cast<std::size_t>(kCandidates * num_alphas));
-    for (int c = 0; c < kCandidates; ++c) {
-      for (int a = 0; a < num_alphas; ++a) {
-        probe_dt[static_cast<std::size_t>(c * num_alphas + a)] = dt_cand[static_cast<std::size_t>(c)];
-      }
-    }
-
-    for (int iter = 0; iter < config_.iterations; ++iter) {
-      std::vector<float> probe_cost, probe_grad;
-      if (!evaluate_batch(lbfgs_state.candidates, probe_dt, start_q, start_v, start_a, start_j,
-                          kCandidates * num_alphas, probe_cost, probe_grad, err)) {
-        throw std::runtime_error("MPC line-search evaluation failed: " + err);
-      }
-
-      if (!backend_.compute_line_search_step(
-              probe_cost, lbfgs_state.candidates, probe_grad, lbfgs_state.step_direction,
-              kCandidates, opt_dim, ls_params, ls_state, err)) {
-        throw std::runtime_error("MPC line-search step failed: " + err);
-      }
-
-      if (iter + 1 < config_.iterations) {
-        if (!backend_.compute_lbfgs_step(
-                ls_state.exploration_action, ls_state.exploration_gradient,
-                ls_state.curvature_update_valid, ls_state.line_search_status, ls_state.beta,
-                kCandidates, opt_dim, lbfgs_params, lbfgs_state, err)) {
-          throw std::runtime_error("MPC L-BFGS step failed: " + err);
+      lbfgs_state.candidates.assign(static_cast<std::size_t>(kCandidates * num_alphas * opt_dim), 0.0f);
+      for (int c = 0; c < kCandidates; ++c) {
+        for (int a = 0; a < num_alphas; ++a) {
+          const float alpha = ls_state.beta[static_cast<std::size_t>(c)] * ls_scales[static_cast<std::size_t>(a)];
+          for (int i = 0; i < opt_dim; ++i) {
+            lbfgs_state.candidates[static_cast<std::size_t>((c * num_alphas + a) * opt_dim + i)] =
+                x_cand[static_cast<std::size_t>(c * opt_dim + i)] +
+                alpha * lbfgs_state.step_direction[static_cast<std::size_t>(c * opt_dim + i)];
+          }
         }
       }
+      lbfgs_state.rho_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates), 0.0f);
+      lbfgs_state.y_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates * opt_dim), 0.0f);
+      lbfgs_state.s_buffer.assign(static_cast<std::size_t>(lbfgs_params.history_m * kCandidates * opt_dim), 0.0f);
+      lbfgs_state.history_count.assign(static_cast<std::size_t>(kCandidates), 0);
+      lbfgs_state.history_head.assign(static_cast<std::size_t>(kCandidates), 0);
+
+      std::vector<float> probe_dt(static_cast<std::size_t>(kCandidates * num_alphas));
+      for (int c = 0; c < kCandidates; ++c) {
+        for (int a = 0; a < num_alphas; ++a) {
+          probe_dt[static_cast<std::size_t>(c * num_alphas + a)] = dt_cand[static_cast<std::size_t>(c)];
+        }
+      }
+
+      for (int iter = 0; iter < config_.iterations; ++iter) {
+        std::vector<float> probe_cost, probe_grad;
+        if (!evaluate_batch(lbfgs_state.candidates, probe_dt, start_q, start_v, start_a, start_j,
+                            kCandidates * num_alphas, probe_cost, probe_grad, err)) {
+          throw std::runtime_error("MPC line-search evaluation failed: " + err);
+        }
+
+        if (!backend_.compute_line_search_step(
+                probe_cost, lbfgs_state.candidates, probe_grad, lbfgs_state.step_direction,
+                kCandidates, opt_dim, ls_params, ls_state, err)) {
+          throw std::runtime_error("MPC line-search step failed: " + err);
+        }
+
+        if (iter + 1 < config_.iterations) {
+          if (!backend_.compute_lbfgs_step(
+                  ls_state.exploration_action, ls_state.exploration_gradient,
+                  ls_state.curvature_update_valid, ls_state.line_search_status, ls_state.beta,
+                  kCandidates, opt_dim, lbfgs_params, lbfgs_state, err)) {
+            throw std::runtime_error("MPC L-BFGS step failed: " + err);
+          }
+        }
+      }
+      best_x = std::move(ls_state.best_action);
+      best_cost = std::move(ls_state.best_cost);
     }
-    const std::vector<float>& best_x = ls_state.best_action;
-    const std::vector<float>& best_cost = ls_state.best_cost;
 
     // 4. Final candidate evaluation, swept + dense validation, pose path acceptance, ranking
     BSplineForwardParams fparams;
@@ -847,37 +913,32 @@ struct MpcController::Impl final {
     }
 
     const int total_states = kCandidates * H;
-    KinematicsOutput final_kin;
-    if (!backend_.compute_kinematics(final_bs.position, total_states, final_kin, err)) {
-      throw std::runtime_error("MPC final FK failed: " + err);
+    const bool val_scene_has_obs = (scene_ != nullptr) &&
+        (!scene_->data().cuboids.empty() || !scene_->data().capsules.empty() ||
+         !scene_->data().cylinders.empty() || !scene_->data().voxel_grids.empty() ||
+         !scene_->data().meshes.empty());
+    ComputeBackend::FusedFkCollisionParams fv_p;
+    fv_p.batch_size = kCandidates;
+    fv_p.horizon = H;
+    fv_p.swept = true;
+    fv_p.enable_speed_metric = false;
+    fv_p.check_self_collision = true;
+    fv_p.self_collision_weight = 1.0f;
+    fv_p.self_collision_mode = SelfCollisionMode::kMax;
+    fv_p.check_world_collision = val_scene_has_obs;
+    fv_p.world_collision_weight = weights_.world_collision_weight;
+    fv_p.world_activation_distance = config_.collision_activation_distance;
+    fv_p.sphere_collision_mask = model_->sphere_collision_mask();
+    fv_p.run_kinematics_backward = false;
+    fv_p.export_fk = true;
+    fv_p.export_grad_spheres = false;
+    ComputeBackend::FusedFkCollisionOutput fv_out;
+    if (!backend_.compute_fk_collision_fused(final_bs.position, scene_, fv_p, fv_out, err)) {
+      throw std::runtime_error("MPC final fused FK/collision failed: " + err);
     }
-
-    // Swept world collision (including activation clearance) on native trajectory
-    std::vector<float> swept_world(static_cast<std::size_t>(total_states), 0.0f);
-    if (scene_ != nullptr) {
-      SweptSceneCollisionOptions sw_opts;
-      sw_opts.sum_distance = true;
-      sw_opts.accumulate = false;
-      sw_opts.enable_speed_metric = false;
-      sw_opts.sphere_collision_mask = model_->sphere_collision_mask();
-      SceneCollisionOutput sc_out;
-      if (!backend_.compute_scene_collision_swept(
-              final_kin.robot_spheres, kCandidates, H, *scene_,
-              weights_.world_collision_weight, config_.collision_activation_distance, sw_opts, sc_out, err)) {
-        throw std::runtime_error("MPC final swept collision failed: " + err);
-      }
-      swept_world = std::move(sc_out.distances);
-    }
-
-    std::vector<float> final_self(static_cast<std::size_t>(total_states), 0.0f);
-    {
-      SelfCollisionOutput self_out;
-      if (!backend_.compute_self_collision(
-              final_kin.robot_spheres, total_states, 1.0f, SelfCollisionMode::kMax, self_out, err)) {
-        throw std::runtime_error("MPC final self collision failed: " + err);
-      }
-      final_self = std::move(self_out.distances);
-    }
+    KinematicsOutput final_kin = std::move(fv_out.fk);
+    std::vector<float> swept_world = std::move(fv_out.world_distances);
+    std::vector<float> final_self = std::move(fv_out.self_distances);
 
     // Pose path acceptance (perpendicular distance + orientation; terminal convergence NOT required)
     std::vector<float> pose_pos_dist(static_cast<std::size_t>(total_states * T), 0.0f);
@@ -974,35 +1035,27 @@ struct MpcController::Impl final {
           throw std::runtime_error("MPC dense validation B-spline forward failed: " + err);
         }
 
-        KinematicsOutput dkin;
-        if (!backend_.compute_kinematics(dbs.position, dense_n, dkin, err)) {
-          throw std::runtime_error("MPC dense validation FK failed: " + err);
+        ComputeBackend::FusedFkCollisionParams dv_p;
+        dv_p.batch_size = dense_n;
+        dv_p.horizon = 1;
+        dv_p.swept = false;
+        dv_p.check_self_collision = true;
+        dv_p.self_collision_weight = 1.0f;
+        dv_p.self_collision_mode = SelfCollisionMode::kMax;
+        dv_p.check_world_collision = val_scene_has_obs;
+        dv_p.world_collision_weight = 1.0f;
+        dv_p.world_activation_distance = 0.0f;
+        dv_p.sphere_collision_mask = model_->sphere_collision_mask();
+        dv_p.run_kinematics_backward = false;
+        dv_p.export_fk = true;
+        dv_p.export_grad_spheres = false;
+        ComputeBackend::FusedFkCollisionOutput dv_out;
+        if (!backend_.compute_fk_collision_fused(dbs.position, scene_, dv_p, dv_out, err)) {
+          throw std::runtime_error("MPC dense validation fused FK/collision failed: " + err);
         }
-        std::vector<float> dworld(static_cast<std::size_t>(dense_n), 0.0f);
-        if (scene_ != nullptr) {
-          // Matches upstream validate_interpolated -> validate_states:
-          // discrete world collision with activation_distance = 0.0f on dense <=4ms samples.
-          SceneCollisionOptions dsc_opts;
-          dsc_opts.sum_distance = true;
-          dsc_opts.accumulate = false;
-          dsc_opts.sphere_collision_mask = model_->sphere_collision_mask();
-          SceneCollisionOutput dsc_out;
-          if (!backend_.compute_scene_collision(
-                  dkin.robot_spheres, dense_n, *scene_,
-                  1.0f, 0.0f, dsc_opts, dsc_out, err)) {
-            throw std::runtime_error("MPC dense validation world collision failed: " + err);
-          }
-          dworld = std::move(dsc_out.distances);
-        }
-        std::vector<float> dself(static_cast<std::size_t>(dense_n), 0.0f);
-        {
-          SelfCollisionOutput dself_out;
-          if (!backend_.compute_self_collision(
-                  dkin.robot_spheres, dense_n, 1.0f, SelfCollisionMode::kMax, dself_out, err)) {
-            throw std::runtime_error("MPC dense validation self collision failed: " + err);
-          }
-          dself = std::move(dself_out.distances);
-        }
+        KinematicsOutput dkin = std::move(dv_out.fk);
+        std::vector<float> dworld = std::move(dv_out.world_distances);
+        std::vector<float> dself = std::move(dv_out.self_distances);
         mpc_validate(
             dbs.position.data(), dbs.velocity.data(), dbs.acceleration.data(), dbs.jerk.data(),
             art.joint_position_bounds.data(),

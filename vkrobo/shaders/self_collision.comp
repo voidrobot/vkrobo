@@ -23,6 +23,8 @@ layout(std430, set = 0, binding = 1) readonly buffer SphereOffsets { float data[
 layout(std430, set = 0, binding = 2) readonly buffer CollisionPairs { ivec2 data[]; } pairs;
 layout(std430, set = 0, binding = 3) writeonly buffer OutDistances { float data[]; } out_dist;
 layout(std430, set = 0, binding = 4) writeonly buffer OutGradients { vec4 data[]; } out_grad;
+layout(std430, set = 0, binding = 5) readonly buffer ScAdjOffsets { int data[]; } sc_adj_offsets;
+layout(std430, set = 0, binding = 6) readonly buffer ScAdjPartners { int data[]; } sc_adj_partners;
 
 shared vec4 sh_spheres[256];
 shared float sh_val[128];
@@ -99,20 +101,17 @@ void main() {
             }
         }
     } else if (pc.mode == 1u) {
-        // SUM mode: deterministic sphere-gather (zero float atomics)
+        // SUM mode: O(deg(s)) CSR sphere-gather (zero float atomics, zero O(S*P) scan)
         float local_dist_half = 0.0;
         for (int s = int(tid); s < S; s += 128) {
             vec4 sa = sh_spheres[s];
             if (sa.w < 0.0) continue;
             vec3 g_acc = vec3(0.0);
             bool hit = false;
-            for (int p = 0; p < P; ++p) {
-                ivec2 ab = pairs.data[p];
-                int other = -1;
-                if (ab.x == s) other = ab.y;
-                else if (ab.y == s) other = ab.x;
-                else continue;
-
+            int adj_begin = sc_adj_offsets.data[s];
+            int adj_end = sc_adj_offsets.data[s + 1];
+            for (int idx = adj_begin; idx < adj_end; ++idx) {
+                int other = sc_adj_partners.data[idx];
                 vec4 sb = sh_spheres[other];
                 if (sb.w < 0.0) continue;
                 float rsum = sa.w + sb.w;
@@ -141,34 +140,34 @@ void main() {
             out_dist.data[b] = 0.5 * pc.weight * sh_val[0];
         }
     } else {
-        // PER_SPHERE_MAX mode (2): uses shared memory (zero private spill, zero 64-bit atomics)
+        // PER_SPHERE_MAX mode (2): parallel O(deg(s)) CSR search per sphere
         for (int s = int(tid); s < S; s += 128) {
-            sh_best_d[s] = 0.0;
-            sh_best_partner[s] = -1;
             sh_g_acc[s] = vec4(0.0);
+            vec4 sa = sh_spheres[s];
+            float best_d = 0.0;
+            int best_p = -1;
+            if (sa.w >= 0.0) {
+                int adj_begin = sc_adj_offsets.data[s];
+                int adj_end = sc_adj_offsets.data[s + 1];
+                for (int idx = adj_begin; idx < adj_end; ++idx) {
+                    int other = sc_adj_partners.data[idx];
+                    vec4 sb = sh_spheres[other];
+                    if (sb.w < 0.0) continue;
+                    float rsum = sa.w + sb.w;
+                    vec3 diff = sa.xyz - sb.xyz;
+                    float d_raw = rsum * rsum - dot(diff, diff);
+                    if (d_raw > 0.0 && (d_raw > best_d || (d_raw == best_d && other > best_p))) {
+                        best_d = d_raw;
+                        best_p = other;
+                    }
+                }
+            }
+            sh_best_d[s] = best_d;
+            sh_best_partner[s] = best_p;
         }
         barrier();
 
         if (tid == 0u) {
-            for (int p = 0; p < P; ++p) {
-                ivec2 ab = pairs.data[p];
-                vec4 sa = sh_spheres[ab.x];
-                vec4 sb = sh_spheres[ab.y];
-                if (sa.w < 0.0 || sb.w < 0.0) continue;
-                float rsum = sa.w + sb.w;
-                vec3 diff = sa.xyz - sb.xyz;
-                float d_raw = rsum * rsum - dot(diff, diff);
-                if (d_raw > 0.0) {
-                    if (d_raw > sh_best_d[ab.x] || (d_raw == sh_best_d[ab.x] && ab.y > sh_best_partner[ab.x])) {
-                        sh_best_d[ab.x] = d_raw;
-                        sh_best_partner[ab.x] = ab.y;
-                    }
-                    if (d_raw > sh_best_d[ab.y] || (d_raw == sh_best_d[ab.y] && ab.x > sh_best_partner[ab.y])) {
-                        sh_best_d[ab.y] = d_raw;
-                        sh_best_partner[ab.y] = ab.x;
-                    }
-                }
-            }
             float sum_d = 0.0;
             for (int s = 0; s < S; ++s) {
                 int partner = sh_best_partner[s];

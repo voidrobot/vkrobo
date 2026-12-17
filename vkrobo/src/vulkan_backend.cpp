@@ -390,7 +390,7 @@ class VulkanBackend final : public ComputeBackend {
     if (!upload_static_artifact(err)) return false;
     if (!create_pipeline(spirv_dir + "/kinematics_forward.comp.spv", 16u, sizeof(KinematicsPushConstants), kin_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/kinematics_backward.comp.spv", 13u, sizeof(KinematicsBackwardPushConstants), kin_bwd_pipe_, err)) return false;
-    if (!create_pipeline(spirv_dir + "/self_collision.comp.spv", 5u, sizeof(SelfCollisionPushConstants), sc_pipe_, err)) return false;
+    if (!create_pipeline(spirv_dir + "/self_collision.comp.spv", 7u, sizeof(SelfCollisionPushConstants), sc_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/scene_collision.comp.spv", 9u, sizeof(SceneCollisionPushConstants), scene_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/scene_collision_swept.comp.spv", 10u, sizeof(SceneCollisionSweptPushConstants), scene_swept_pipe_, err)) return false;
     if (!create_pipeline(spirv_dir + "/mesh_sdf_query.comp.spv", 7u, sizeof(MeshSdfQueryPushConstants), mesh_sdf_pipe_, err)) return false;
@@ -444,14 +444,24 @@ class VulkanBackend final : public ComputeBackend {
       const FusedFkCollisionParams& params,
       FusedFkCollisionOutput& out,
       std::string& err) override {
-    const std::int32_t total_states = params.swept ? (params.batch_size * params.horizon) : params.batch_size;
+    if (params.batch_size <= 0 || params.horizon <= 0) {
+      err = "Invalid q_batch or batch/horizon for Vulkan compute_fk_collision_fused";
+      return false;
+    }
+    const std::int64_t total_states_64 = params.swept
+        ? (static_cast<std::int64_t>(params.batch_size) * params.horizon)
+        : static_cast<std::int64_t>(params.batch_size);
+    if (total_states_64 <= 0 || total_states_64 > std::numeric_limits<std::int32_t>::max()) {
+      err = "Invalid q_batch or batch/horizon for Vulkan compute_fk_collision_fused";
+      return false;
+    }
+    const std::int32_t total_states = static_cast<std::int32_t>(total_states_64);
     const std::size_t ts = static_cast<std::size_t>(total_states);
     const std::size_t L = static_cast<std::size_t>(artifact_.num_links);
     const std::size_t D = static_cast<std::size_t>(artifact_.num_dof);
     const std::size_t T = static_cast<std::size_t>(artifact_.num_tool_frames);
     const std::size_t S = static_cast<std::size_t>(artifact_.num_spheres);
-    if (total_states <= 0 || params.batch_size <= 0 || params.horizon <= 0 ||
-        q_batch.size() != ts * D) {
+    if (q_batch.size() != ts * D) {
       err = "Invalid q_batch or batch/horizon for Vulkan compute_fk_collision_fused";
       return false;
     }
@@ -1437,9 +1447,18 @@ class VulkanBackend final : public ComputeBackend {
       return false;
     }
     const int PK = P * K;
+    const bool ik_has_dense = (scene != nullptr) &&
+        (!scene->data().voxel_grids.empty() || !scene->data().meshes.empty());
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ && !ik_has_dense &&
+        static_cast<std::size_t>(PK) * static_cast<std::size_t>(artifact_.num_spheres) < hybrid_min_elements_) {
+      return cpu_hybrid_->solve_ik_lbfgs_loop(
+          seed_q, goal_positions, goal_quaternions_wxyz, batch_size, num_seeds, num_goalset,
+          track_orientation, scene, sphere_collision_mask, config, out, err);
+    }
     const int n_goal_poses = batch_size * T * num_goalset;
     if (!ensure_batch_workspace(PK, err)) return false;
     if (!ensure_ik_workspace(P, n_goal_poses, D, K, M, err)) return false;
+    rebind_ik_descriptors();
 
     SceneRuntime empty_scene;
     const SceneRuntime& active_scene = (scene != nullptr) ? *scene : empty_scene;
@@ -1475,7 +1494,14 @@ class VulkanBackend final : public ComputeBackend {
     safe_memcpy(ik_scales_.mapped, config.line_search_scales.data(), static_cast<std::size_t>(K) * sizeof(float));
 
     const SceneData& sc = active_scene.data();
+    const bool ik_scene_has_obs =
+        !sc.cuboids.empty() || !sc.capsules.empty() || !sc.cylinders.empty() ||
+        !sc.voxel_grids.empty() || !sc.meshes.empty();
+    const bool ik_do_world = ik_scene_has_obs && config.scene_collision_weight > 0.0f;
     const float sc_w = config.check_self_collision ? config.self_collision_weight : 0.0f;
+    if (!ik_do_world) {
+      std::memset(ws_scene_dist_.mapped, 0, static_cast<std::size_t>(PK) * sizeof(float));
+    }
 
     auto record_rollout = [&](std::int32_t n_eval, std::int32_t seeds_per_goal) {
       const std::uint32_t groups =
@@ -1520,21 +1546,23 @@ class VulkanBackend final : public ComputeBackend {
       vkCmdPushConstants(cmd_, sc_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sc_pc), &sc_pc);
       vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
 
-      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-
-      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
-      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
-      vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scene_pc), &scene_pc);
-      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
-      if (!active_scene.data().meshes.empty()) {
+      if (ik_do_world) {
         cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        const SceneMeshCollisionPushConstants mpc{
-            n_eval, artifact_.num_spheres, static_cast<std::int32_t>(active_scene.data().meshes.size()),
-            scene_pc.flags | 1u, scene_pc.weight, scene_pc.eta};
-        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
-        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
-        vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(scene_pc), &scene_pc);
         vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
+        if (!active_scene.data().meshes.empty()) {
+          cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          const SceneMeshCollisionPushConstants mpc{
+              n_eval, artifact_.num_spheres, static_cast<std::int32_t>(active_scene.data().meshes.size()),
+              scene_pc.flags | 1u, scene_pc.weight, scene_pc.eta};
+          vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+          vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+          vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+          vkCmdDispatch(cmd_, static_cast<std::uint32_t>(n_eval), 1, 1);
+        }
       }
 
       cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
@@ -1579,13 +1607,15 @@ class VulkanBackend final : public ComputeBackend {
         config.lbfgs_use_geometric_scaling ? 1 : 0, config.lbfgs_scale_step ? 1 : 0,
         config.lbfgs_epsilon};
 
-    // 3. Main L-BFGS loop (fully GPU-resident)
+    // 3. Main L-BFGS loop (fully GPU-resident, single submit for minimal Turnip overhead)
     for (int iter = 0; iter < config.lbfgs_iterations; ++iter) {
       cmd_compute_to_transfer_barrier(cmd_);
       VkBufferCopy copy_region{};
       copy_region.size = static_cast<VkDeviceSize>(PK) * D * sizeof(float);
       vkCmdCopyBuffer(cmd_, ik_candidates_.buffer, ws_q_.buffer, 1, &copy_region);
-      vkCmdFillBuffer(cmd_, ws_scene_dist_.buffer, 0, static_cast<VkDeviceSize>(PK) * sizeof(float), 0u);
+      if (ik_do_world) {
+        vkCmdFillBuffer(cmd_, ws_scene_dist_.buffer, 0, static_cast<VkDeviceSize>(PK) * sizeof(float), 0u);
+      }
       cmd_transfer_to_compute_barrier(cmd_);
 
       record_rollout(PK, num_seeds * K);
@@ -1610,6 +1640,466 @@ class VulkanBackend final : public ComputeBackend {
     out.best_cost.resize(static_cast<std::size_t>(P));
     safe_memcpy(out.best_action.data(), ik_best_action_.mapped, static_cast<std::size_t>(P) * D * sizeof(float));
     safe_memcpy(out.best_cost.data(), ik_best_cost_.mapped, static_cast<std::size_t>(P) * sizeof(float));
+    return true;
+  }
+
+  bool supports_gpu_trajopt_loop() const noexcept override { return true; }
+
+  bool solve_trajopt_lbfgs_loop(
+      const std::vector<float>& init_actions,
+      const SceneRuntime* scene_rt,
+      const TrajOptLbfgsLoopParams& params,
+      TrajOptLbfgsLoopOutput& out,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K_knots = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    const std::int32_t T = artifact_.num_tool_frames;
+    const std::int32_t S = artifact_.num_spheres;
+    const std::int32_t opt_dim = K_knots * D;
+    const std::int32_t K_ls = static_cast<std::int32_t>(params.ls_params.scales.size());
+    const std::int32_t M_hist = params.lbfgs_params.history_m;
+
+    if (B <= 0 || K_knots <= 0 || H <= 1 || D <= 0 || opt_dim <= 0 ||
+        K_ls <= 0 || K_ls > TargetLimits::kMaxLineSearchProbes ||
+        M_hist <= 0 || M_hist > TargetLimits::kMaxLbfgsHistory ||
+        params.iterations < 0) {
+      err = "Invalid dimensions for Vulkan solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    if (!artifact_.has_dynamics) {
+      err = "Vulkan solve_trajopt_lbfgs_loop requires dynamics/bounds artifact extension";
+      return false;
+    }
+    const std::size_t BD = static_cast<std::size_t>(B) * static_cast<std::size_t>(D);
+    if (params.start_pos.size() != BD || params.start_vel.size() != BD ||
+        params.start_acc.size() != BD || params.start_jerk.size() != BD ||
+        params.goal_pos.size() != BD || params.traj_dt.size() != static_cast<std::size_t>(B) ||
+        params.implicit_goal.size() != static_cast<std::size_t>(B) ||
+        params.lbfgs_params.step_max.size() != static_cast<std::size_t>(opt_dim)) {
+      err = "Boundary/step_max buffer size mismatch in Vulkan solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    if (params.init_from_actions &&
+        init_actions.size() != static_cast<std::size_t>(B) * static_cast<std::size_t>(opt_dim)) {
+      err = "init_actions size mismatch in Vulkan solve_trajopt_lbfgs_loop";
+      return false;
+    }
+
+    const bool do_self = params.check_self_collision && params.self_collision_weight > 0.0f;
+    const bool scene_has_obs = (scene_rt != nullptr) &&
+        (!scene_rt->data().cuboids.empty() || !scene_rt->data().capsules.empty() ||
+         !scene_rt->data().cylinders.empty() || !scene_rt->data().voxel_grids.empty() ||
+         !scene_rt->data().meshes.empty());
+    const bool do_world = params.check_world_collision && scene_has_obs && params.world_collision_weight > 0.0f;
+
+    if (do_self && S > TargetLimits::kMaxSelfCollisionSpheres) {
+      err = "num_spheres exceeds shader shared memory limit (256) in solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    if (do_world) {
+      if (!std::isfinite(params.world_activation_distance) || params.world_activation_distance < 0.0f) {
+        err = "Invalid world_activation_distance in solve_trajopt_lbfgs_loop";
+        return false;
+      }
+      if (!params.sphere_collision_mask.empty() &&
+          params.sphere_collision_mask.size() != static_cast<std::size_t>(S)) {
+        err = "sphere_collision_mask size mismatch in solve_trajopt_lbfgs_loop";
+        return false;
+      }
+    }
+
+    const bool scene_has_dense = (scene_rt != nullptr) &&
+        (!scene_rt->data().voxel_grids.empty() || !scene_rt->data().meshes.empty());
+    if (hybrid_min_elements_ > 0 && cpu_hybrid_ && !scene_has_dense &&
+        static_cast<std::size_t>(B) * static_cast<std::size_t>(K_ls) * static_cast<std::size_t>(H) < hybrid_min_elements_) {
+      return cpu_hybrid_->solve_trajopt_lbfgs_loop(init_actions, scene_rt, params, out, err);
+    }
+
+    const std::int32_t BK = B * K_ls;
+    const std::int32_t max_states = BK * H;
+    const std::size_t max_state_dof = static_cast<std::size_t>(max_states) * static_cast<std::size_t>(D);
+
+    if (!ensure_batch_workspace(max_states, err)) return false;
+    if (!ensure_ik_workspace(B, 1, opt_dim, K_ls, M_hist, err)) return false;
+    if (do_world) {
+      if (!sync_scene(*scene_rt, err)) return false;
+    }
+
+    // Upload sphere collision mask & zero tool gradients once
+    if (do_world) {
+      std::vector<std::uint32_t> mask(static_cast<std::size_t>(S), 0xFFFFFFFFu);
+      if (!params.sphere_collision_mask.empty()) mask = params.sphere_collision_mask;
+      safe_memcpy(ws_sphere_mask_.mapped, mask.data(), static_cast<std::size_t>(S) * sizeof(std::uint32_t));
+    }
+    if (do_self || do_world) {
+      std::memset(ws_grad_tool_pos_.mapped, 0, static_cast<std::size_t>(max_states) * T * 3u * sizeof(float));
+      std::memset(ws_grad_tool_quat_.mapped, 0, static_cast<std::size_t>(max_states) * T * 4u * sizeof(float));
+    }
+
+    // Upload constant B-spline boundaries & L-BFGS static vectors
+    std::vector<float> zero_bd(BD, 0.0f);
+    std::vector<float> dof_w = params.cspace_params.cspace_target_dof_weight;
+    if (dof_w.empty()) dof_w.assign(static_cast<std::size_t>(D), 1.0f);
+    if (dof_w.size() != static_cast<std::size_t>(D)) {
+      err = "cspace_target_dof_weight size mismatch in solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    safe_memcpy(ik_dof_w_.mapped, dof_w.data(), static_cast<std::size_t>(D) * sizeof(float));
+    safe_memcpy(ik_step_max_.mapped, params.lbfgs_params.step_max.data(), static_cast<std::size_t>(opt_dim) * sizeof(float));
+    safe_memcpy(ik_scales_.mapped, params.ls_params.scales.data(), static_cast<std::size_t>(K_ls) * sizeof(float));
+
+    if (!ensure_p3_buf(0, static_cast<std::size_t>(B) * opt_dim * sizeof(float), err) ||
+        !upload_p3_vec(1, params.start_pos, err) ||
+        !upload_p3_vec(2, params.start_vel, err) ||
+        !upload_p3_vec(3, params.start_acc, err) ||
+        !upload_p3_vec(4, params.start_jerk, err) ||
+        !upload_p3_vec(5, params.goal_pos, err) ||
+        !upload_p3_vec(6, zero_bd, err) ||
+        !ensure_p3_buf(7, static_cast<std::size_t>(BK) * sizeof(std::int32_t), err) ||
+        !upload_p3_vec(8, params.traj_dt, err) ||
+        !upload_p3_vec(9, params.implicit_goal, err) ||
+        !ensure_p3_buf(10, static_cast<std::size_t>(BK) * sizeof(float), err) ||
+        !ensure_p3_buf(11, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(12, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(13, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(14, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(15, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(16, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(17, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(18, max_state_dof * sizeof(float), err) ||
+        !ensure_p3_buf(19, sizeof(CspaceParamsGpu), err) ||
+        !ensure_p3_buf(20, static_cast<std::size_t>(BK) * sizeof(float), err)) {
+      return false;
+    }
+
+    // Prepare CspaceParamsGpu template
+    const auto& csp = params.cspace_params;
+    CspaceParamsGpu gpu_p{};
+    gpu_p.bound_weights_0123[0] = csp.bound_weights[0];
+    gpu_p.bound_weights_0123[1] = csp.bound_weights[1];
+    gpu_p.bound_weights_0123[2] = csp.bound_weights[2];
+    gpu_p.bound_weights_0123[3] = csp.bound_weights[3];
+    gpu_p.bound_w4_reg_012[0] = csp.bound_weights[4];
+    gpu_p.bound_w4_reg_012[1] = csp.reg_weights[0];
+    gpu_p.bound_w4_reg_012[2] = csp.reg_weights[1];
+    gpu_p.bound_w4_reg_012[3] = csp.reg_weights[2];
+    gpu_p.reg_34_act_01[0] = csp.reg_weights[3];
+    gpu_p.reg_34_act_01[1] = csp.reg_weights[4];
+    gpu_p.reg_34_act_01[2] = csp.activation_distance[0];
+    gpu_p.reg_34_act_01[3] = csp.activation_distance[1];
+    gpu_p.act_234_target_w[0] = csp.activation_distance[2];
+    gpu_p.act_234_target_w[1] = csp.activation_distance[3];
+    gpu_p.act_234_target_w[2] = csp.activation_distance[4];
+    gpu_p.act_234_target_w[3] = csp.cspace_target_weight;
+    gpu_p.non_term_flags[0] = csp.cspace_non_terminal_weight_factor;
+    gpu_p.non_term_flags[1] = 0.0f;  // compute_effort = false
+    gpu_p.non_term_flags[2] = 1.0f;  // write_state_grad = true
+    gpu_p.non_term_flags[3] = 0.0f;  // write_effort_grad = false
+    gpu_p.dims_flags[1] = H;
+    gpu_p.dims_flags[2] = D;
+    gpu_p.dims_flags[3] = (csp.retime_weights ? 1 : 0) | (csp.retime_regularization_weights ? 2 : 0);
+
+    // Helper to bind & record 1 full trajectory rollout (M trajectories of horizon H)
+    auto bind_rollout_dsets = [&](VkBufferHandle* knots_buf) {
+      update_dset(bspline_fwd_pipe_.dset, {
+          knots_buf, &p3_buf_[1], &p3_buf_[2], &p3_buf_[3], &p3_buf_[4],
+          &p3_buf_[5], &p3_buf_[6], &p3_buf_[6], &p3_buf_[6],
+          &p3_buf_[7], &p3_buf_[7], &p3_buf_[8], &p3_buf_[9],
+          &ws_q_, &p3_buf_[11], &p3_buf_[12], &p3_buf_[13], &p3_buf_[10],
+      });
+      update_dset(cspace_cost_pipe_.dset, {
+          &ws_q_, &p3_buf_[11], &p3_buf_[12], &p3_buf_[13], &p3_dummy_,
+          &p3_buf_[20], &p3_buf_[5], &p3_buf_[7],
+          &buf_joint_bounds_, &p3_vel_bounds_, &p3_acc_bounds_, &p3_jerk_bounds_, &p3_effort_bounds_,
+          &ik_dof_w_,
+          &p3_buf_[14], &p3_buf_[15], &p3_buf_[16], &p3_buf_[17], &p3_buf_[18], &p3_dummy_,
+          &p3_buf_[19],
+      });
+      update_dset(bspline_bwd_pipe_.dset, {
+          &p3_buf_[15], &p3_buf_[16], &p3_buf_[17], &p3_buf_[18],
+          (do_self || do_world) ? &ws_grad_q_ : &p3_dummy_,
+          &p3_dummy_, &p3_dummy_, &p3_dummy_,
+          &p3_buf_[8], &p3_buf_[7], &p3_buf_[9], &ik_pose_grad_q_,
+      });
+      update_dset(cost_reduce_pipe_.dset, {
+          &p3_buf_[14],
+          do_world ? &ws_scene_dist_ : &p3_dummy_,
+          do_self ? &ws_sc_dist_ : &p3_dummy_,
+          &p3_dummy_, &p3_dummy_,
+          &ik_pose_cost_,
+      });
+    };
+
+    auto record_rollout = [&](std::int32_t M) {
+      const std::int32_t total_states = M * H;
+      const std::size_t state_dof = static_cast<std::size_t>(total_states) * static_cast<std::size_t>(D);
+      const std::uint32_t bs_groups =
+          (static_cast<std::uint32_t>(state_dof) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+          TargetLimits::kPreferredWorkGroupSizeX;
+      const std::uint32_t state_groups =
+          (static_cast<std::uint32_t>(total_states) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+          TargetLimits::kPreferredWorkGroupSizeX;
+      const std::uint32_t bwd_knot_groups =
+          (static_cast<std::uint32_t>(M * opt_dim) + TargetLimits::kPreferredWorkGroupSizeX - 1u) /
+          TargetLimits::kPreferredWorkGroupSizeX;
+
+      // 1. B-Spline Forward -> ws_q_, p3_buf_[11..13]
+      const BSplineFwdPushConstants fwd_pc{M, H, D, K_knots};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_fwd_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_fwd_pipe_.layout, 0, 1, &bspline_fwd_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, bspline_fwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fwd_pc), &fwd_pc);
+      vkCmdDispatch(cmd_, bs_groups, 1, 1);
+
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+      // 2. C-Space State Cost & Gradients
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cspace_cost_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cspace_cost_pipe_.layout, 0, 1, &cspace_cost_pipe_.dset, 0, nullptr);
+      vkCmdDispatch(cmd_, bs_groups, 1, 1);
+
+      // 3. FK + Self/World Collision + Kinematics Backward (only if collision active)
+      if (do_self || do_world) {
+        const KinematicsPushConstants kin_pc{total_states, artifact_.num_links, D, T, S};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_pipe_.layout, 0, 1, &kin_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, kin_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(kin_pc), &kin_pc);
+        vkCmdDispatch(cmd_, state_groups, 1, 1);
+
+        cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+        if (do_self) {
+          const SelfCollisionPushConstants sc_pc{
+              total_states, S, artifact_.num_self_collision_pairs,
+              static_cast<std::uint32_t>(params.self_collision_mode), params.self_collision_weight};
+          vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.pipeline);
+          vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sc_pipe_.layout, 0, 1, &sc_pipe_.dset, 0, nullptr);
+          vkCmdPushConstants(cmd_, sc_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(sc_pc), &sc_pc);
+          vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+          if (do_world) {
+            cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+          }
+        }
+
+        if (do_world) {
+          const SceneData& sc = scene_rt->data();
+          const std::uint32_t base_flags = (do_self ? 1u : 0u) | 2u;  // accumulate=do_self, sum_distance=true
+          if (params.swept) {
+            const std::uint32_t sw_flags = base_flags | (params.enable_speed_metric ? 4u : 0u);
+            const SceneCollisionSweptPushConstants spc{
+                M, H, S,
+                static_cast<std::int32_t>(sc.cuboids.size()),
+                static_cast<std::int32_t>(sc.capsules.size()),
+                static_cast<std::int32_t>(sc.cylinders.size()),
+                static_cast<std::int32_t>(sc.voxel_grids.size()),
+                sw_flags, params.world_collision_weight, params.world_activation_distance};
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.pipeline);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_swept_pipe_.layout, 0, 1, &scene_swept_pipe_.dset, 0, nullptr);
+            vkCmdPushConstants(cmd_, scene_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+            vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+            if (!sc.meshes.empty()) {
+              cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+              const SceneMeshCollisionSweptPushConstants mpc{
+                  M, H, S, static_cast<std::int32_t>(sc.meshes.size()),
+                  sw_flags | 1u, params.world_collision_weight, params.world_activation_distance};
+              vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.pipeline);
+              vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_swept_pipe_.layout, 0, 1, &scene_mesh_swept_pipe_.dset, 0, nullptr);
+              vkCmdPushConstants(cmd_, scene_mesh_swept_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+              vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+            }
+          } else {
+            const SceneCollisionPushConstants spc{
+                total_states, S,
+                static_cast<std::int32_t>(sc.cuboids.size()),
+                static_cast<std::int32_t>(sc.capsules.size()),
+                static_cast<std::int32_t>(sc.cylinders.size()),
+                static_cast<std::int32_t>(sc.voxel_grids.size()),
+                base_flags, params.world_collision_weight, params.world_activation_distance};
+            vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.pipeline);
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_pipe_.layout, 0, 1, &scene_pipe_.dset, 0, nullptr);
+            vkCmdPushConstants(cmd_, scene_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(spc), &spc);
+            vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+            if (!sc.meshes.empty()) {
+              cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+              const SceneMeshCollisionPushConstants mpc{
+                  total_states, S, static_cast<std::int32_t>(sc.meshes.size()),
+                  base_flags | 1u, params.world_collision_weight, params.world_activation_distance};
+              vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.pipeline);
+              vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, scene_mesh_pipe_.layout, 0, 1, &scene_mesh_pipe_.dset, 0, nullptr);
+              vkCmdPushConstants(cmd_, scene_mesh_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mpc), &mpc);
+              vkCmdDispatch(cmd_, static_cast<std::uint32_t>(total_states), 1, 1);
+            }
+          }
+        }
+
+        cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+        const KinematicsBackwardPushConstants bwd_pc{
+            total_states, artifact_.num_links, D, T, S, artifact_.influence_word_count};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, kin_bwd_pipe_.layout, 0, 1, &kin_bwd_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, kin_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bwd_pc), &bwd_pc);
+        vkCmdDispatch(cmd_, state_groups, 1, 1);
+      }
+
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+      // 4. B-Spline Backward -> ik_pose_grad_q_
+      const BSplineBwdPushConstants bsb_pc{
+          M, H - 1, D, K_knots, (do_self || do_world) ? 1u : 0u, 0u};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_bwd_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bspline_bwd_pipe_.layout, 0, 1, &bspline_bwd_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, bspline_bwd_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(bsb_pc), &bsb_pc);
+      vkCmdDispatch(cmd_, bwd_knot_groups, 1, 1);
+
+      // 5. TrajOpt Cost Reduce -> ik_pose_cost_
+      const CostReducePushConstants cr_pc{
+          M, H, D, T, do_world ? 1u : 0u, do_self ? 1u : 0u, 0u};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cost_reduce_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, cost_reduce_pipe_.layout, 0, 1, &cost_reduce_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, cost_reduce_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cr_pc), &cr_pc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(M), 1, 1);
+    };
+
+    // --- Submit #1: Optional init_actions evaluation + lbfgs_prepare ---
+    if (params.init_from_actions) {
+      std::vector<std::int32_t> saved_hist_head, saved_hist_count;
+      if (!params.clear_history) {
+        saved_hist_head.resize(static_cast<std::size_t>(B));
+        saved_hist_count.resize(static_cast<std::size_t>(B));
+        const auto* ist = static_cast<const std::int32_t*>(ik_int_state_.mapped);
+        for (std::int32_t b = 0; b < B; ++b) {
+          saved_hist_head[static_cast<std::size_t>(b)] = ist[6 * B + b];
+          saved_hist_count[static_cast<std::size_t>(b)] = ist[7 * B + b];
+        }
+      } else {
+        std::memset(ik_rho_.mapped, 0, static_cast<std::size_t>(M_hist) * B * sizeof(float));
+        std::memset(ik_y_.mapped, 0, static_cast<std::size_t>(M_hist) * B * opt_dim * sizeof(float));
+        std::memset(ik_s_.mapped, 0, static_cast<std::size_t>(M_hist) * B * opt_dim * sizeof(float));
+      }
+
+      safe_memcpy(p3_buf_[0].mapped, init_actions.data(), static_cast<std::size_t>(B) * opt_dim * sizeof(float));
+      std::vector<std::int32_t> init_map(static_cast<std::size_t>(B));
+      for (std::int32_t b = 0; b < B; ++b) init_map[static_cast<std::size_t>(b)] = b;
+      safe_memcpy(p3_buf_[7].mapped, init_map.data(), static_cast<std::size_t>(B) * sizeof(std::int32_t));
+      safe_memcpy(p3_buf_[20].mapped, params.traj_dt.data(), static_cast<std::size_t>(B) * sizeof(float));
+      if (do_world && params.swept && params.enable_speed_metric) {
+        safe_memcpy(ws_swept_speed_dt_.mapped, params.traj_dt.data(), static_cast<std::size_t>(B) * sizeof(float));
+      }
+      gpu_p.dims_flags[0] = B;
+      std::memcpy(p3_buf_[19].mapped, &gpu_p, sizeof(CspaceParamsGpu));
+
+      bind_rollout_dsets(&p3_buf_[0]);
+      update_dset(lbfgs_prep_pipe_.dset, {
+          &p3_buf_[0], &ik_pose_cost_, &ik_pose_grad_q_, &ik_step_max_, &ik_scales_,
+          &ik_best_cost_, &ik_best_action_, &ik_exp_cost_, &ik_exp_action_, &ik_exp_grad_,
+          &ik_x0_, &ik_grad0_, &ik_step_dir_, &ik_candidates_, &ik_int_state_, &ik_beta_,
+      });
+
+      if (!begin_cmd(err)) return false;
+      if (do_world) {
+        vkCmdFillBuffer(cmd_, ws_scene_dist_.buffer, 0, static_cast<VkDeviceSize>(B) * H * sizeof(float), 0u);
+        cmd_transfer_to_compute_barrier(cmd_);
+      }
+      record_rollout(B);
+      cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT);
+
+      const LbfgsPreparePushConstants prep_pc{B, opt_dim, K_ls, params.lbfgs_initial_step_scale};
+      vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lbfgs_prep_pipe_.pipeline);
+      vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lbfgs_prep_pipe_.layout, 0, 1, &lbfgs_prep_pipe_.dset, 0, nullptr);
+      vkCmdPushConstants(cmd_, lbfgs_prep_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(prep_pc), &prep_pc);
+      vkCmdDispatch(cmd_, static_cast<std::uint32_t>(B), 1, 1);
+      if (!submit_and_wait(err)) return false;
+
+      if (!params.clear_history) {
+        auto* ist = static_cast<std::int32_t*>(ik_int_state_.mapped);
+        for (std::int32_t b = 0; b < B; ++b) {
+          ist[6 * B + b] = saved_hist_head[static_cast<std::size_t>(b)];
+          ist[7 * B + b] = saved_hist_count[static_cast<std::size_t>(b)];
+        }
+      }
+    }
+
+    // --- Submit #2: ALL L-BFGS iterations in ONE GPU-resident Command Buffer ---
+    if (params.iterations > 0) {
+      std::vector<std::int32_t> cand_map(static_cast<std::size_t>(BK));
+      std::vector<float> cand_dt(static_cast<std::size_t>(BK));
+      for (std::int32_t b = 0; b < B; ++b) {
+        for (std::int32_t k = 0; k < K_ls; ++k) {
+          const std::size_t idx = static_cast<std::size_t>(b * K_ls + k);
+          cand_map[idx] = b;
+          cand_dt[idx] = params.traj_dt[static_cast<std::size_t>(b)];
+        }
+      }
+      safe_memcpy(p3_buf_[7].mapped, cand_map.data(), static_cast<std::size_t>(BK) * sizeof(std::int32_t));
+      safe_memcpy(p3_buf_[20].mapped, cand_dt.data(), static_cast<std::size_t>(BK) * sizeof(float));
+      if (do_world && params.swept && params.enable_speed_metric) {
+        safe_memcpy(ws_swept_speed_dt_.mapped, cand_dt.data(), static_cast<std::size_t>(BK) * sizeof(float));
+      }
+      gpu_p.dims_flags[0] = BK;
+      std::memcpy(p3_buf_[19].mapped, &gpu_p, sizeof(CspaceParamsGpu));
+
+      bind_rollout_dsets(&ik_candidates_);
+      update_dset(ls_pipe_.dset, {
+          &ik_best_cost_, &ik_best_action_, &ik_exp_cost_, &ik_exp_action_, &ik_exp_grad_,
+          &ik_sel_cost_, &ik_sel_action_, &ik_sel_grad_,
+          &ik_pose_cost_, &ik_candidates_, &ik_pose_grad_q_,
+          &ik_step_dir_, &ik_scales_, &ik_int_state_, &ik_beta_,
+      });
+      VkBufferHandle* lbfgs_act = params.use_exploration_for_lbfgs ? &ik_exp_action_ : &ik_sel_action_;
+      VkBufferHandle* lbfgs_grd = params.use_exploration_for_lbfgs ? &ik_exp_grad_ : &ik_sel_grad_;
+      update_dset(lbfgs_step_pipe_.dset, {
+          &ik_step_dir_, &ik_rho_, &ik_y_, &ik_s_,
+          lbfgs_act, lbfgs_grd, &ik_x0_, &ik_grad0_,
+          &ik_step_max_, &ik_int_state_, &ik_scales_, &ik_beta_, &ik_candidates_,
+      });
+
+      const LineSearchPushConstants ls_pc{
+          B, opt_dim, K_ls, static_cast<std::int32_t>(params.ls_params.mode),
+          params.ls_params.backtracking ? 1 : 0, params.ls_params.convergence_iteration,
+          params.ls_params.c_1, params.ls_params.c_2,
+          params.ls_params.cost_delta_threshold, params.ls_params.cost_relative_threshold};
+      const LbfgsStepPushConstants step_pc{
+          B, M_hist, opt_dim, K_ls, params.lbfgs_params.stable_mode ? 1 : 0,
+          params.lbfgs_params.use_geometric_scaling ? 1 : 0, params.lbfgs_params.scale_step ? 1 : 0,
+          params.lbfgs_params.epsilon};
+
+      if (!begin_cmd(err)) return false;
+      for (std::int32_t iter = 0; iter < params.iterations; ++iter) {
+        if (do_world) {
+          if (iter > 0) {
+            cmd_compute_to_transfer_barrier(cmd_);
+          }
+          vkCmdFillBuffer(cmd_, ws_scene_dist_.buffer, 0, static_cast<VkDeviceSize>(BK) * H * sizeof(float), 0u);
+          cmd_transfer_to_compute_barrier(cmd_);
+        } else if (iter > 0) {
+          cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+        record_rollout(BK);
+        cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, ls_pipe_.pipeline);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, ls_pipe_.layout, 0, 1, &ls_pipe_.dset, 0, nullptr);
+        vkCmdPushConstants(cmd_, ls_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(ls_pc), &ls_pc);
+        vkCmdDispatch(cmd_, static_cast<std::uint32_t>(B), 1, 1);
+
+        if (!(params.skip_last_lbfgs_step && (iter + 1 == params.iterations))) {
+          cmd_compute_barrier(cmd_, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+          vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lbfgs_step_pipe_.pipeline);
+          vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, lbfgs_step_pipe_.layout, 0, 1, &lbfgs_step_pipe_.dset, 0, nullptr);
+          vkCmdPushConstants(cmd_, lbfgs_step_pipe_.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(step_pc), &step_pc);
+          vkCmdDispatch(cmd_, static_cast<std::uint32_t>(B), 1, 1);
+        }
+      }
+      if (!submit_and_wait(err)) return false;
+    }
+
+    out.best_action.resize(static_cast<std::size_t>(B) * opt_dim);
+    out.best_cost.resize(static_cast<std::size_t>(B));
+    safe_memcpy(out.best_action.data(), ik_best_action_.mapped, static_cast<std::size_t>(B) * opt_dim * sizeof(float));
+    safe_memcpy(out.best_cost.data(), ik_best_cost_.mapped, static_cast<std::size_t>(B) * sizeof(float));
     return true;
   }
 
@@ -2987,6 +3477,36 @@ class VulkanBackend final : public ComputeBackend {
     h.size = 0;
   }
 
+  bool create_sc_adjacency_buffers(std::string& err) {
+    const std::int32_t S = std::max(artifact_.num_spheres, 0);
+    std::vector<std::int32_t> offsets(static_cast<std::size_t>(S) + 1u, 0);
+    for (std::int32_t p = 0; p < artifact_.num_self_collision_pairs; ++p) {
+      const std::int32_t a = artifact_.self_collision_pairs[static_cast<std::size_t>(2 * p + 0)];
+      const std::int32_t b = artifact_.self_collision_pairs[static_cast<std::size_t>(2 * p + 1)];
+      if (a >= 0 && a < S && b >= 0 && b < S) {
+        ++offsets[static_cast<std::size_t>(a + 1)];
+        if (b != a) ++offsets[static_cast<std::size_t>(b + 1)];
+      }
+    }
+    for (std::int32_t s = 0; s < S; ++s) {
+      offsets[static_cast<std::size_t>(s + 1)] += offsets[static_cast<std::size_t>(s)];
+    }
+    std::vector<std::int32_t> partners(static_cast<std::size_t>(std::max(1, offsets.back())), 0);
+    std::vector<std::int32_t> cursor = offsets;
+    for (std::int32_t p = 0; p < artifact_.num_self_collision_pairs; ++p) {
+      const std::int32_t a = artifact_.self_collision_pairs[static_cast<std::size_t>(2 * p + 0)];
+      const std::int32_t b = artifact_.self_collision_pairs[static_cast<std::size_t>(2 * p + 1)];
+      if (a >= 0 && a < S && b >= 0 && b < S) {
+        partners[static_cast<std::size_t>(cursor[static_cast<std::size_t>(a)]++)] = b;
+        if (b != a) {
+          partners[static_cast<std::size_t>(cursor[static_cast<std::size_t>(b)]++)] = a;
+        }
+      }
+    }
+    return create_storage_buffer(offsets.size() * sizeof(std::int32_t), offsets.data(), buf_sc_adj_offsets_, err) &&
+           create_storage_buffer(partners.size() * sizeof(std::int32_t), partners.data(), buf_sc_adj_partners_, err);
+  }
+
   bool upload_static_artifact(std::string& err) {
     return create_storage_buffer(artifact_.fixed_transforms.size() * sizeof(float), artifact_.fixed_transforms.data(), buf_fixed_transforms_, err) &&
            create_storage_buffer(artifact_.joint_map_type.size() * sizeof(std::int32_t), artifact_.joint_map_type.data(), buf_joint_map_type_, err) &&
@@ -2999,6 +3519,7 @@ class VulkanBackend final : public ComputeBackend {
            create_storage_buffer(artifact_.link_sphere_map.size() * sizeof(std::int32_t), artifact_.link_sphere_map.data(), buf_link_sphere_map_, err) &&
            create_storage_buffer(artifact_.link_spheres.size() * sizeof(float), artifact_.link_spheres.data(), buf_link_spheres_, err) &&
            create_storage_buffer(artifact_.self_collision_pairs.size() * sizeof(std::int32_t), artifact_.self_collision_pairs.data(), buf_sc_pairs_, err) &&
+           create_sc_adjacency_buffers(err) &&
            create_storage_buffer(artifact_.self_collision_offsets.size() * sizeof(float), artifact_.self_collision_offsets.data(), buf_sc_offsets_, err) &&
            create_storage_buffer(artifact_.joint_links_offsets.size() * sizeof(std::int32_t), artifact_.joint_links_offsets.data(), buf_jl_offsets_, err) &&
            create_storage_buffer(artifact_.joint_links_data.size() * sizeof(std::int32_t), artifact_.joint_links_data.data(), buf_jl_data_, err) &&
@@ -3063,6 +3584,7 @@ class VulkanBackend final : public ComputeBackend {
     });
     update_dset(sc_pipe_.dset, {
         &ws_spheres_, &buf_sc_offsets_, &buf_sc_pairs_, &ws_sc_dist_, &ws_grad_spheres_,
+        &buf_sc_adj_offsets_, &buf_sc_adj_partners_,
     });
     update_dset(scene_pipe_.dset, {
         &ws_spheres_, &sc_cuboids_, &sc_capsules_, &sc_cylinders_,
@@ -3521,6 +4043,8 @@ class VulkanBackend final : public ComputeBackend {
       destroy_buffer(buf_link_sphere_map_);
       destroy_buffer(buf_link_spheres_);
       destroy_buffer(buf_sc_pairs_);
+      destroy_buffer(buf_sc_adj_offsets_);
+      destroy_buffer(buf_sc_adj_partners_);
       destroy_buffer(buf_sc_offsets_);
       destroy_buffer(buf_jl_offsets_);
       destroy_buffer(buf_jl_data_);
@@ -3608,6 +4132,8 @@ class VulkanBackend final : public ComputeBackend {
   VkBufferHandle buf_link_sphere_map_{};
   VkBufferHandle buf_link_spheres_{};
   VkBufferHandle buf_sc_pairs_{};
+  VkBufferHandle buf_sc_adj_offsets_{};
+  VkBufferHandle buf_sc_adj_partners_{};
   VkBufferHandle buf_sc_offsets_{};
   VkBufferHandle buf_jl_offsets_{};
   VkBufferHandle buf_jl_data_{};

@@ -817,6 +817,10 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
     for (int i = 0; i < 32; ++i) dual_pos[i] = config_.initial_dual;
 
     // IPM iterations (Mehrotra Predictor-Corrector)
+    // Reusable per-seed IPM scratch buffers (eliminates 600 KB/iter heap churn)
+    std::vector<double> aff_prod_rows(n_ineq_rows, 0.0);
+    std::vector<double> dd_rows(n_ineq_rows, 0.0);
+    std::vector<double> cand_sl_rows(n_ineq_rows);
     for (std::int32_t iter = 0; iter < config_.max_iterations; ++iter) {
       double grad[32] = {};
       double H[32][4] = {};
@@ -914,7 +918,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         mu += sl_pos[i] * dual_pos[i];
         aff_prod_pos[i] = ds * dd;
       }
-      std::vector<double> aff_prod_rows(n_ineq_rows, 0.0);
+      std::fill(aff_prod_rows.begin(), aff_prod_rows.end(), 0.0);
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
@@ -1044,7 +1048,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         if (ds < 0.0) ap_max = std::min(ap_max, -sl_pos[i] / ds);
         if (dd_pos[i] < 0.0) ad_max = std::min(ad_max, -dual_pos[i] / dd_pos[i]);
       }
-      std::vector<double> dd_rows(n_ineq_rows, 0.0);
+      std::fill(dd_rows.begin(), dd_rows.end(), 0.0);
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
@@ -1082,7 +1086,6 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
 
       // 8-step halving line search for strict feasibility
       bool accepted = false;
-      std::vector<double> cand_sl_rows(n_ineq_rows);
       double cand_sl_pos[32] = {};
       double cand_y[32] = {};
       double step = alpha_p0;

@@ -60,6 +60,12 @@ class CpuThreadPool {
       return;
     }
 
+    // Outer guard releases `in_use_` even if setup throws before workers start.
+    struct InUseGuard {
+      CpuThreadPool* pool;
+      ~InUseGuard() { pool->in_use_.store(false, std::memory_order_release); }
+    } in_use_guard{this};
+
     const int n_threads = std::min(static_cast<int>(num_workers_ + 1u), count);
     const int n_workers_active = n_threads - 1;
     std::function<void(int, int)> task = [&](int s, int e) { fn(s, e); };
@@ -76,30 +82,27 @@ class CpuThreadPool {
       ++generation_;
     }
 
-    // RAII guard ensures all workers finish before stack-local `task` is destroyed
-    // and `in_use_` is always released even if the caller slice throws.
-    struct ScopeGuard {
+    // Inner guard declared AFTER stack locals so reverse destruction joins all workers
+    // and clears shared pointers BEFORE `exc_mu`, `worker_exc`, and `task` are destroyed.
+    struct WorkerJoinGuard {
       CpuThreadPool* pool;
-      ~ScopeGuard() {
+      ~WorkerJoinGuard() {
         if (pool->remaining_workers_.load(std::memory_order_acquire) > 0) {
           std::unique_lock<std::mutex> lk(pool->done_mu_);
           pool->cv_done_.wait(lk, [&]() {
             return pool->remaining_workers_.load(std::memory_order_acquire) == 0;
           });
         }
-        {
-          std::lock_guard<std::mutex> lk(pool->mu_);
-          pool->current_task_ = nullptr;
-          pool->current_exc_ = nullptr;
-          pool->current_exc_mu_ = nullptr;
-        }
-        pool->in_use_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(pool->mu_);
+        pool->current_task_ = nullptr;
+        pool->current_exc_ = nullptr;
+        pool->current_exc_mu_ = nullptr;
       }
-    } guard{this};
+    } join_guard{this};
 
     cv_start_.notify_all();
 
-    const int c_begin = (count * n_workers_active) / n_threads;
+    const int c_begin = static_cast<int>((static_cast<std::int64_t>(count) * n_workers_active) / n_threads);
     fn(c_begin, count);
 
     if (remaining_workers_.load(std::memory_order_acquire) > 0) {
@@ -130,8 +133,8 @@ class CpuThreadPool {
         n_threads = current_threads_;
       }
       if (task != nullptr && static_cast<int>(worker_idx) < n_threads - 1) {
-        const int begin = (count * static_cast<int>(worker_idx)) / n_threads;
-        const int end = (count * static_cast<int>(worker_idx + 1u)) / n_threads;
+        const int begin = static_cast<int>((static_cast<std::int64_t>(count) * worker_idx) / n_threads);
+        const int end = static_cast<int>((static_cast<std::int64_t>(count) * (worker_idx + 1u)) / n_threads);
         if (begin < end) {
           try {
             (*task)(begin, end);
@@ -3972,8 +3975,283 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  bool supports_gpu_trajopt_loop() const noexcept override { return true; }
+
+  bool solve_trajopt_lbfgs_loop(
+      const std::vector<float>& init_actions,
+      const SceneRuntime* scene_rt,
+      const TrajOptLbfgsLoopParams& params,
+      TrajOptLbfgsLoopOutput& out,
+      std::string& err) override {
+    const std::int32_t B = params.batch_size;
+    const std::int32_t K = params.num_knots;
+    const std::int32_t H = params.padded_horizon;
+    const std::int32_t D = artifact_.num_dof;
+    const std::int32_t T = artifact_.num_tool_frames;
+    const std::int32_t opt_dim = K * D;
+    const std::int32_t K_ls = static_cast<std::int32_t>(params.ls_params.scales.size());
+    const std::int32_t M_hist = params.lbfgs_params.history_m;
+
+    if (B <= 0 || K <= 0 || H <= 1 || D <= 0 || opt_dim <= 0 ||
+        K_ls <= 0 || K_ls > TargetLimits::kMaxLineSearchProbes || M_hist <= 0 ||
+        params.iterations < 0) {
+      err = "Invalid dimensions for CPU solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    const std::size_t BD = static_cast<std::size_t>(B) * static_cast<std::size_t>(D);
+    if (params.start_pos.size() != BD || params.start_vel.size() != BD ||
+        params.start_acc.size() != BD || params.start_jerk.size() != BD ||
+        params.goal_pos.size() != BD || params.traj_dt.size() != static_cast<std::size_t>(B) ||
+        params.implicit_goal.size() != static_cast<std::size_t>(B) ||
+        params.lbfgs_params.step_max.size() != static_cast<std::size_t>(opt_dim)) {
+      err = "Boundary/step_max buffer size mismatch in CPU solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    if (params.init_from_actions &&
+        init_actions.size() != static_cast<std::size_t>(B) * static_cast<std::size_t>(opt_dim)) {
+      err = "init_actions size mismatch in CPU solve_trajopt_lbfgs_loop";
+      return false;
+    }
+    if (!params.init_from_actions &&
+        (static_cast<std::int32_t>(cached_ls_.size()) != B ||
+         static_cast<std::int32_t>(cached_lbfgs_.size()) != B)) {
+      err = "CPU solve_trajopt_lbfgs_loop continuation called without prior init";
+      return false;
+    }
+
+    if (params.init_from_actions) {
+      if (params.clear_history || static_cast<std::int32_t>(cached_ls_.size()) != B) {
+        cached_ls_.assign(static_cast<std::size_t>(B), LineSearchState{});
+        cached_lbfgs_.assign(static_cast<std::size_t>(B), LbfgsState{});
+      }
+    }
+
+    const bool do_self = params.check_self_collision && params.self_collision_weight > 0.0f;
+    const bool scene_has_obs = (scene_rt != nullptr) &&
+        (!scene_rt->data().cuboids.empty() || !scene_rt->data().capsules.empty() ||
+         !scene_rt->data().cylinders.empty() || !scene_rt->data().voxel_grids.empty() ||
+         !scene_rt->data().meshes.empty());
+    const bool do_world = params.check_world_collision && scene_has_obs && params.world_collision_weight > 0.0f;
+
+    out.best_action.assign(static_cast<std::size_t>(B) * static_cast<std::size_t>(opt_dim), 0.0f);
+    out.best_cost.assign(static_cast<std::size_t>(B), 0.0f);
+
+    std::vector<std::string> per_err(static_cast<std::size_t>(B));
+    std::vector<std::uint8_t> per_ok(static_cast<std::size_t>(B), 1u);
+
+    // Parallelize across the B independent seeds/candidates: 1 thread dispatch for the ENTIRE loop!
+    cpu_thread_pool().parallel_for(B, 2, [&](int b_begin, int b_end) {
+      std::vector<float> zero_d(static_cast<std::size_t>(D), 0.0f);
+      std::vector<float> empty_f;
+      std::vector<std::int32_t> z1{0};
+      std::vector<std::int32_t> z_k(static_cast<std::size_t>(K_ls), 0);
+      std::vector<float> dt_k(static_cast<std::size_t>(K_ls));
+      BSplineForwardOutput bs;
+      CspaceStateCostOutput cs_out;
+      FusedFkCollisionOutput fk_fused;
+      BSplineBackwardOutput bwd;
+      std::vector<float> cand_cost;
+
+      for (int b = b_begin; b < b_end; ++b) {
+        std::string lerr;
+        const std::size_t boff_d = static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
+        const std::size_t boff_opt = static_cast<std::size_t>(b) * static_cast<std::size_t>(opt_dim);
+
+        std::vector<float> sp(params.start_pos.data() + boff_d, params.start_pos.data() + boff_d + D);
+        std::vector<float> sv(params.start_vel.data() + boff_d, params.start_vel.data() + boff_d + D);
+        std::vector<float> sa(params.start_acc.data() + boff_d, params.start_acc.data() + boff_d + D);
+        std::vector<float> sj(params.start_jerk.data() + boff_d, params.start_jerk.data() + boff_d + D);
+        std::vector<float> gp(params.goal_pos.data() + boff_d, params.goal_pos.data() + boff_d + D);
+        std::vector<float> dt1{params.traj_dt[static_cast<std::size_t>(b)]};
+        std::vector<std::uint32_t> imp1{params.implicit_goal[static_cast<std::size_t>(b)]};
+        std::fill(dt_k.begin(), dt_k.end(), dt1[0]);
+
+        auto eval_local = [&](const std::vector<float>& knots_in, std::int32_t M,
+                              std::vector<float>& out_c, std::vector<float>& out_g) -> bool {
+          BSplineForwardParams fp;
+          fp.batch_size = M;
+          fp.num_knots = K;
+          fp.degree = 3;
+          fp.interpolation_steps = params.interpolation_steps;
+          fp.padded_horizon = H;
+          const auto& idx_vec = (M == 1) ? z1 : z_k;
+          if (!compute_bspline_forward(
+                  knots_in, sp, sv, sa, sj, gp, zero_d, zero_d, zero_d,
+                  idx_vec, idx_vec, dt1, imp1, fp, bs, lerr)) {
+            return false;
+          }
+
+          CspaceStateCostParams csp = params.cspace_params;
+          csp.batch_size = M;
+          csp.horizon = H;
+          csp.compute_effort = false;
+          csp.write_state_grad = true;
+          csp.write_effort_grad = false;
+          const auto& dt_vec = (M == 1) ? dt1 : dt_k;
+          if (!compute_cspace_state_cost(
+                  bs.position, bs.velocity, bs.acceleration, bs.jerk, empty_f,
+                  dt_vec, gp, idx_vec, csp, cs_out, lerr)) {
+            return false;
+          }
+
+          if (do_self || do_world) {
+            FusedFkCollisionParams fkp;
+            fkp.batch_size = params.swept ? M : (M * H);
+            fkp.horizon = params.swept ? H : 1;
+            fkp.swept = params.swept;
+            fkp.enable_speed_metric = params.enable_speed_metric;
+            if (params.swept && params.enable_speed_metric) {
+              // Matches upstream wp_sweep_collision_kernel.py:187 and scene_collision_swept.comp:447 (uses dt[0]).
+              fkp.speed_dt.assign(static_cast<std::size_t>(M), params.traj_dt[0]);
+            }
+            fkp.check_self_collision = do_self;
+            fkp.self_collision_weight = params.self_collision_weight;
+            fkp.self_collision_mode = params.self_collision_mode;
+            fkp.check_world_collision = do_world;
+            fkp.world_collision_weight = params.world_collision_weight;
+            fkp.world_activation_distance = params.world_activation_distance;
+            fkp.sphere_collision_mask = params.sphere_collision_mask;
+            fkp.run_kinematics_backward = true;
+            fkp.export_fk = false;
+            fkp.export_grad_spheres = false;
+            if (!compute_fk_collision_fused(bs.position, scene_rt, fkp, fk_fused, lerr)) {
+              return false;
+            }
+          } else {
+            fk_fused.world_distances.clear();
+            fk_fused.self_distances.clear();
+            fk_fused.grad_q.clear();
+          }
+
+          if (!compute_trajopt_cost_reduce(
+                  cs_out.cost, fk_fused.world_distances, fk_fused.self_distances,
+                  empty_f, empty_f, M, H, T, false, out_c, lerr)) {
+            return false;
+          }
+
+          BSplineBackwardParams bp;
+          bp.batch_size = M;
+          bp.num_knots = K;
+          bp.degree = 3;
+          bp.interpolation_steps = params.interpolation_steps;
+          bp.padded_horizon = H;
+          bp.use_effort = false;
+          if (!compute_bspline_backward(
+                  cs_out.grad_pos, cs_out.grad_vel, cs_out.grad_acc, cs_out.grad_jerk,
+                  fk_fused.grad_q, empty_f, empty_f, empty_f,
+                  dt1, idx_vec, imp1, bp, bwd, lerr)) {
+            return false;
+          }
+          out_g = std::move(bwd.grad_knots);
+          return true;
+        };
+
+        LineSearchState& ls_st = cached_ls_[static_cast<std::size_t>(b)];
+        LbfgsState& lb_st = cached_lbfgs_[static_cast<std::size_t>(b)];
+
+        if (params.init_from_actions) {
+          std::vector<float> act(init_actions.data() + boff_opt, init_actions.data() + boff_opt + opt_dim);
+          std::vector<float> c0, g0;
+          if (!eval_local(act, 1, c0, g0)) {
+            per_ok[static_cast<std::size_t>(b)] = 0u;
+            per_err[static_cast<std::size_t>(b)] = lerr;
+            continue;
+          }
+          ls_st.best_cost = c0;
+          ls_st.best_action = act;
+          ls_st.exploration_cost = c0;
+          ls_st.exploration_action = act;
+          ls_st.exploration_gradient = g0;
+          ls_st.selected_cost = c0;
+          ls_st.selected_action = act;
+          ls_st.selected_gradient = g0;
+          ls_st.beta.assign(1, 1.0f);
+          ls_st.best_iteration.assign(1, 1);
+          ls_st.current_iteration.assign(1, 1);
+          ls_st.converged.assign(1, 0u);
+          ls_st.curvature_update_valid.assign(1, 0u);
+          ls_st.line_search_status.assign(1, 0);
+          ls_st.line_search_index.assign(1, 0);
+
+          lb_st.x_0 = act;
+          lb_st.grad_0 = g0;
+          lb_st.step_direction.assign(static_cast<std::size_t>(opt_dim), 0.0f);
+          float max_ratio = 1.0f;
+          for (int i = 0; i < opt_dim; ++i) {
+            const float raw = -params.lbfgs_initial_step_scale * g0[static_cast<std::size_t>(i)];
+            max_ratio = std::max(max_ratio, std::fabs(raw) / std::max(params.lbfgs_params.step_max[static_cast<std::size_t>(i)], 1.0e-6f));
+          }
+          for (int i = 0; i < opt_dim; ++i) {
+            lb_st.step_direction[static_cast<std::size_t>(i)] =
+                (-params.lbfgs_initial_step_scale * g0[static_cast<std::size_t>(i)]) / max_ratio;
+          }
+          const std::size_t exp_rho = static_cast<std::size_t>(M_hist);
+          const std::size_t exp_ys = static_cast<std::size_t>(M_hist) * static_cast<std::size_t>(opt_dim);
+          if (params.clear_history || lb_st.rho_buffer.size() != exp_rho ||
+              lb_st.y_buffer.size() != exp_ys || lb_st.s_buffer.size() != exp_ys) {
+            lb_st.rho_buffer.assign(exp_rho, 0.0f);
+            lb_st.y_buffer.assign(exp_ys, 0.0f);
+            lb_st.s_buffer.assign(exp_ys, 0.0f);
+            lb_st.history_head.assign(1, 0);
+            lb_st.history_count.assign(1, 0);
+          }
+          lb_st.candidates.assign(static_cast<std::size_t>(K_ls) * static_cast<std::size_t>(opt_dim), 0.0f);
+          for (int k = 0; k < K_ls; ++k) {
+            const float alpha = ls_st.beta[0] * params.ls_params.scales[static_cast<std::size_t>(k)];
+            for (int i = 0; i < opt_dim; ++i) {
+              lb_st.candidates[static_cast<std::size_t>(k * opt_dim + i)] =
+                  act[static_cast<std::size_t>(i)] + alpha * lb_st.step_direction[static_cast<std::size_t>(i)];
+            }
+          }
+        }
+
+        std::vector<float> cand_grad;
+        for (int iter = 0; iter < params.iterations; ++iter) {
+          if (!eval_local(lb_st.candidates, K_ls, cand_cost, cand_grad)) {
+            per_ok[static_cast<std::size_t>(b)] = 0u;
+            per_err[static_cast<std::size_t>(b)] = lerr;
+            break;
+          }
+          if (!compute_line_search_step(
+                  cand_cost, lb_st.candidates, cand_grad, lb_st.step_direction,
+                  1, opt_dim, params.ls_params, ls_st, lerr)) {
+            per_ok[static_cast<std::size_t>(b)] = 0u;
+            per_err[static_cast<std::size_t>(b)] = lerr;
+            break;
+          }
+          if (!(params.skip_last_lbfgs_step && iter + 1 == params.iterations)) {
+            const auto& l_act = params.use_exploration_for_lbfgs ? ls_st.exploration_action : ls_st.selected_action;
+            const auto& l_grd = params.use_exploration_for_lbfgs ? ls_st.exploration_gradient : ls_st.selected_gradient;
+            if (!compute_lbfgs_step(
+                    l_act, l_grd, ls_st.curvature_update_valid, ls_st.line_search_status, ls_st.beta,
+                    1, opt_dim, params.lbfgs_params, lb_st, lerr)) {
+              per_ok[static_cast<std::size_t>(b)] = 0u;
+              per_err[static_cast<std::size_t>(b)] = lerr;
+              break;
+            }
+          }
+        }
+
+        if (per_ok[static_cast<std::size_t>(b)]) {
+          std::copy_n(ls_st.best_action.data(), opt_dim, out.best_action.data() + boff_opt);
+          out.best_cost[static_cast<std::size_t>(b)] = ls_st.best_cost[0];
+        }
+      }
+    });
+
+    for (int b = 0; b < B; ++b) {
+      if (!per_ok[static_cast<std::size_t>(b)]) {
+        err = per_err[static_cast<std::size_t>(b)];
+        return false;
+      }
+    }
+    return true;
+  }
+
  private:
   RobotArtifact artifact_;
+  std::vector<LineSearchState> cached_ls_;
+  std::vector<LbfgsState> cached_lbfgs_;
 };
 
 }  // namespace
