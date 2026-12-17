@@ -9,10 +9,19 @@ Designed for deploying cuRobo's service-robot motion generation stack on embedde
 
 ## Highlights
 
-- **Cross-Vendor Compute**: Single C++17 core (`libvkrobo`) with 27 offline-compiled GLSL 450 → SPIR-V shaders (Adreno A623 / mobile Vulkan 1.3 compliant) and an automatic CPU/NEON + Vulkan hybrid backend.
-- **Native C++17, C ABI & cuRobo-Compatible Python API**: Direct C++17 API, minimal C ABI (`vkrobo/c_api.h`), and a `pybind11` + NumPy/DLPack Python package (`vkrobo.*`) mirroring cuRobo `v0.9.0` APIs.
-- **Full Service-Robot Runtime**: Kinematics (FK/Jacobian), dynamics (RNEA/CRBA), self/primitive/voxel/mesh BVH & swept collision, 3D TSDF/ESDF mapping (`PBA3D`, `FilterDepth`), multi-seed IK, B-spline TrajOpt, IPM TimeOpt, MPC, BiRRT/PRM, MPPI/STOMP/ES, `MotionPlanner`, ICP+LM pose calibration, and dual-arm/multi-tool support.
-- **Parity Verified**: Validated against cuRobo `v0.9.0` (`42498cf`) golden fixtures and live A/B suites (21 CTest suites, 93 `pytest` tests, 15-domain live A/B).
+- **Zero CUDA / PyTorch / Warp**: Single C++17 core (`libvkrobo`) with 27 offline-compiled GLSL 450 → SPIR-V shaders and a CPU/NEON + Vulkan hybrid backend.
+- **Embedded Vulkan 1.3 Ready**: Verified on Qualcomm Dragonwing QCS8275 / Adreno A623 (Arduino VENTUNO Q) and desktop Vulkan 1.3 GPUs.
+- **Multi-Language API**: Native C++17 headers, minimal C ABI (`vkrobo/c_api.h`), and a `pybind11` + NumPy/DLPack Python package (`vkrobo.*`) compatible with cuRobo `v0.9.0`.
+- **Parity Verified**: 21 CTest suites, 93 `pytest` tests, and 15-domain live A/B suites validated against cuRobo `v0.9.0` (`42498cf`).
+
+## Capabilities
+
+| Domain | Modules |
+| :--- | :--- |
+| **Kinematics & Dynamics** | FK, Jacobian, RNEA/CRBA forward & backward, dual-arm / multi-tool |
+| **Collision & Mapping** | Self, primitive, voxel, mesh BVH, swept collision; 3D TSDF/ESDF (`PBA3D`, `FilterDepth`) |
+| **Optimization & Planning** | Multi-seed IK, B-spline TrajOpt, IPM TimeOpt, MPC, BiRRT/PRM, MPPI/STOMP/ES, `MotionPlanner` |
+| **Perception & Calibration** | ICP + LM pose calibration, robot segmentation, depth filtering |
 
 ## Build & Test
 
