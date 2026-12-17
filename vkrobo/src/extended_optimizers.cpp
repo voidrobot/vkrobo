@@ -10,6 +10,7 @@
 #include <random>
 
 #include "vkrobo/compute_backend.h"
+#include "vkrobo/halton_utils.h"
 
 namespace vkrobo {
 namespace {
@@ -145,27 +146,17 @@ bool svd_damped_solve(const std::vector<double>& JtJ, const std::vector<double>&
   return true;
 }
 
-float halton(int index, int base) noexcept {
-  float f = 1.0f, r = 0.0f;
-  int i = index;
-  while (i > 0) {
-    f /= static_cast<float>(base);
-    r += f * static_cast<float>(i % base);
-    i /= base;
-  }
-  return r;
-}
-
 }  // namespace
 
 // --- 1. StompParticleProcessor ---
-StompParticleProcessor::StompParticleProcessor(std::int32_t horizon, std::int32_t action_dim)
+StompParticleProcessor::StompParticleProcessor(std::int32_t horizon, std::int32_t action_dim, double regularization)
     : horizon_(std::max(1, horizon)), action_dim_(std::max(1, action_dim)) {
   const int H = horizon_;
-  // 3-point finite difference stencil A -> R = A^T A + eps*I -> M = R^{-1} -> scale_tril = chol(M)
+  const double reg = (std::isfinite(regularization) && regularization > 0.0) ? regularization : 1.0e-4;
+  // 3-point finite difference stencil A -> R = A^T A + reg*I -> M = R^{-1} -> scale_tril = chol(M)
   std::vector<double> R(static_cast<std::size_t>(H * H), 0.0);
   for (int i = 0; i < H; ++i) {
-    R[i * H + i] += 1.0e-4;
+    R[i * H + i] += reg;
     auto add_stencil = [&](int c0, double v0, int c1, double v1, int c2, double v2) {
       const int cols[3] = {c0, c1, c2};
       const double vals[3] = {v0, v1, v2};
@@ -258,6 +249,12 @@ bool StompParticleProcessor::process_samples(
 
 // --- 2. MppiOptimizer ---
 MppiOptimizer::MppiOptimizer(MppiConfig config) : cfg_(std::move(config)) {
+  if (!std::isfinite(cfg_.min_cov) || !std::isfinite(cfg_.max_cov) || !std::isfinite(cfg_.init_cov) ||
+      cfg_.min_cov <= 0.0f || cfg_.min_cov > cfg_.max_cov) {
+    cfg_.min_cov = std::max(1.0e-4f, std::isfinite(cfg_.min_cov) ? cfg_.min_cov : 1.0e-4f);
+    cfg_.max_cov = std::max(cfg_.min_cov, std::isfinite(cfg_.max_cov) ? cfg_.max_cov : 1.0f);
+    cfg_.init_cov = std::isfinite(cfg_.init_cov) ? cfg_.init_cov : cfg_.min_cov;
+  }
   const std::size_t sz = static_cast<std::size_t>(std::max(1, cfg_.horizon) * std::max(1, cfg_.action_dim));
   mean_.assign(sz, 0.0f);
   cov_.assign(sz, std::clamp(cfg_.init_cov, cfg_.min_cov, cfg_.max_cov));
@@ -693,7 +690,7 @@ SeedIKResult SeedIKSolver::solve(
   else gq = {1.0f, 0.0f, 0.0f, 0.0f};
 
   std::vector<float> q_batch(static_cast<std::size_t>(S * D), 0.0f);
-  static constexpr int kPrimes[16] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53};
+  const std::vector<int> primes = generate_primes(D);
   if (initial_seeds != nullptr && initial_seeds->size() == q_batch.size()) {
     q_batch = *initial_seeds;
   } else {
@@ -704,7 +701,7 @@ SeedIKResult SeedIKSolver::solve(
         if (s == 0 && d < static_cast<int>(artifact_.default_joint_position.size())) {
           q_batch[s * D + d] = std::clamp(artifact_.default_joint_position[d], lo, hi);
         } else {
-          const float h = halton(s + 1 + static_cast<int>(cfg_.seed), kPrimes[d % 16]);
+          const float h = halton_radical_inverse(s + 1 + static_cast<int>(cfg_.seed), primes[static_cast<std::size_t>(d)]);
           q_batch[s * D + d] = lo + h * (hi - lo);
         }
       }

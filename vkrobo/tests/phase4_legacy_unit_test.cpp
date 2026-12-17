@@ -27,8 +27,6 @@
 #include "vkrobo/scene.h"
 #include "vkrobo/trajectory_optimization.h"
 
-static_assert(!vkrobo::TrajectoryOptimizationConfig{}.line_search_backtracking);
-
 namespace {
 
 using vkrobo_mpc_test::DOF;
@@ -984,6 +982,8 @@ bool run_suite4_mpc_e2e(
 }  // namespace
 
 int main(int argc, char** argv) {
+  REQUIRE(!vkrobo::TrajectoryOptimizationConfig{}.line_search_backtracking,
+          "TrajectoryOptimizationConfig::line_search_backtracking defaults to false");
   std::cout << std::unitbuf;
   if (argc < 5) {
     std::cerr << "Usage: " << argv[0]

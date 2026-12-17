@@ -32,6 +32,12 @@ struct MotionPlanningConfig {
     cfg.cspace_rank_weight = 5.0f;
     return cfg;
   }();
+
+  // Seed fitter & planning limits (matches MotionPlanningManifest).
+  TrajectorySeedFitterConfig seed_fitter{};
+  std::int32_t max_waypoints = 256;
+  std::int32_t linear_phase_max_attempts = 20;
+  std::int32_t linear_phase_outer_iterations = 1;
 };
 
 // Matches upstream motion_planner.h:42-50

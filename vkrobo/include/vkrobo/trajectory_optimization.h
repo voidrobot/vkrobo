@@ -42,6 +42,48 @@ struct TrajectoryOptimizationConfig {
   std::int32_t num_knots = 16;
   std::int32_t interpolation_steps = 4;
   float interpolation_dt = 0.02f;
+
+  // TimeOpt & buffer sizing (matches TrajectoryOptimizationManifest).
+  std::int32_t interpolation_buffer_size = 512;
+  std::int32_t timeopt_num_intervals = 511;
+  std::int32_t timeopt_max_iterations = 10;
+
+  // Cost weights & activation distances (matches TrajectoryOptimizationManifest).
+  std::array<float, 5> state_bound_weight{100.0f, 50.0f, 50.0f, 20.0f, 20.0f};
+  std::array<float, 5> state_regularization_weight{0.01f, 0.05f, 0.01f, 0.0f, 0.0f};
+  std::array<float, 5> state_activation_distance{0.02f, 0.02f, 0.02f, 0.02f, 0.02f};
+  float self_collision_weight = 50.0f;
+  float world_collision_weight = 200.0f;
+  std::array<float, 2> tool_pose_running_weight{80.0f, 20.0f};
+  std::array<float, 2> tool_pose_terminal_weight{120.0f, 30.0f};
+
+  // L-BFGS & line search hyperparameters (matches TrajectoryOptimizationManifest).
+  std::int32_t lbfgs_history_m = 12;
+  float lbfgs_epsilon = 0.1f;
+  float lbfgs_initial_step_scale = 0.1f;
+  float lbfgs_step_scale = 0.25f;
+  bool lbfgs_stable_mode = true;
+  bool lbfgs_use_geometric_scaling = true;
+  bool lbfgs_scale_step = true;
+  LineSearchMode line_search_mode = LineSearchMode::kApproxWolfe;
+  float line_search_c1 = 1.0e-4f;
+  float line_search_c2 = 0.9f;
+  std::vector<float> line_search_scales{0.0f, 0.1f, 0.5f, 1.0f};
+  std::int32_t convergence_iteration = 0;
+  float cost_delta_threshold = 0.0f;
+  float cost_relative_threshold = 0.0f;
+
+  // Seed / path / ranking tuning parameters.
+  float default_path_position_tolerance = 0.02f;
+  float default_path_orientation_tolerance = 0.174532925f;
+  float seed_perturbation_scale = 0.12f;
+  float dt_epsilon = 1.0e-3f;
+  float moving_start_dt_scale = 1.15f;
+  float effort_fd_epsilon = 1.0e-3f;
+  std::int32_t rank_horizon_trim = 8;
+  float rank_dt_weight = 1000.0f;
+  float rank_acc_weight = 0.01f;
+  float rank_jerk_weight = 0.001f;
 };
 
 struct TimeOptTrajectory {

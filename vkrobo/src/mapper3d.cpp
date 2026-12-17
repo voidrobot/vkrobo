@@ -375,6 +375,16 @@ struct Mapper3D::Impl {
 Mapper3D::Mapper3D(const Mapper3DConfig& cfg, ComputeBackend* backend)
     : cfg_(cfg), backend_(backend), impl_(std::make_unique<Impl>()) {
   if (cfg_.block_size <= 0) cfg_.block_size = 8;
+  if (!std::isfinite(cfg_.voxel_size) || cfg_.voxel_size <= 0.0f ||
+      !std::isfinite(cfg_.truncation_distance) || cfg_.truncation_distance <= 0.0f ||
+      !std::isfinite(cfg_.raycast_min_step_voxels) || cfg_.raycast_min_step_voxels <= 0.0f ||
+      !std::isfinite(cfg_.raycast_step_scale) || cfg_.raycast_step_scale <= 0.0f ||
+      !std::isfinite(cfg_.lidar_linear_max_diff_voxels) || cfg_.lidar_linear_max_diff_voxels < 0.0f ||
+      !std::isfinite(cfg_.lidar_nearest_max_perp_voxels) || cfg_.lidar_nearest_max_perp_voxels < 0.0f ||
+      !std::isfinite(cfg_.esdf_occupancy_threshold_voxels) ||
+      !std::isfinite(cfg_.esdf_default_distance)) {
+    throw std::invalid_argument("Mapper3D: invalid Mapper3DConfig parameters");
+  }
   impl_->block_voxels =
       static_cast<std::size_t>(cfg_.block_size) * static_cast<std::size_t>(cfg_.block_size) *
       static_cast<std::size_t>(cfg_.block_size);
@@ -575,8 +585,8 @@ bool Mapper3D::integrate_lidar(
     }
   }
 
-  const float linear_max_diff = 2.0f * vs;
-  const float nearest_max_perp = 0.5f * vs;
+  const float linear_max_diff = cfg_.lidar_linear_max_diff_voxels * vs;
+  const float nearest_max_perp = cfg_.lidar_nearest_max_perp_voxels * vs;
 
   for (const BlockKey& bk : visible_blocks) {
     TsdfBlock& blk = impl_->get_or_create(bk, cfg_);
@@ -886,7 +896,7 @@ bool Mapper3D::compute_esdf(
   const std::size_t total = static_cast<std::size_t>(nx) * ny * nz;
   std::vector<std::uint32_t> occ(total, 0u);
   std::vector<float> occ_tsdf(total, 1.0f);
-  const float occ_thresh = 0.5f * cfg_.voxel_size;
+  const float occ_thresh = cfg_.esdf_occupancy_threshold_voxels * cfg_.voxel_size;
 
   for (int x = 0; x < nx; ++x) {
     const float wx = cfg_.origin[0] - half_x + (static_cast<float>(x) + 0.5f) * evs;
@@ -919,7 +929,7 @@ bool Mapper3D::compute_esdf(
     if (occ[i] != 0u) {
       out_esdf[i] = std::min(occ_tsdf[i], 0.0f);
     } else if (!std::isfinite(out_esdf[i])) {
-      out_esdf[i] = 100.0f;
+      out_esdf[i] = cfg_.esdf_default_distance;
     }
   }
   return true;
@@ -996,7 +1006,7 @@ bool Mapper3D::render_depth(
   const float cx = intrinsics_fxfycxcy[2], cy = intrinsics_fxfycxcy[3];
   const auto q = normalize_quat_wxyz(cam_quat_wxyz);
   const Vec3 cpos{cam_pos[0], cam_pos[1], cam_pos[2]};
-  const float step_min = 0.5f * cfg_.voxel_size;
+  const float step_min = std::max(cfg_.raycast_min_step_voxels * cfg_.voxel_size, 1.0e-6f);
   const float eps = cfg_.voxel_size;
 
   for (std::int32_t py = 0; py < height; ++py) {
@@ -1025,7 +1035,7 @@ bool Mapper3D::render_depth(
           prev_sdf = s;
           prev_t = t;
           has_prev = true;
-          t += std::max(s * 0.8f, step_min);
+          t += std::max(s * cfg_.raycast_step_scale, step_min);
         } else {
           has_prev = false;
           t += cfg_.truncation_distance;
@@ -1122,7 +1132,7 @@ RaycastPoseRefinerResult Mapper3D::refine_pose(
       }
       const float inv2e = 0.5f / eps;
       const Vec3 g{(sxp - sxm) * inv2e, (syp - sym) * inv2e, (szp - szm) * inv2e};
-      const float huber_delta = 0.05f * ray_t[i] * ray_t[i];
+      const float huber_delta = std::max(0.0f, rcfg.huber_base) * ray_t[i] * ray_t[i];
       const float abs_r = std::fabs(sdf);
       const float h_scale = (abs_r > huber_delta && abs_r > 1.0e-8f) ? std::sqrt(huber_delta / abs_r) : 1.0f;
       const double rw = static_cast<double>(sdf * h_scale);
@@ -1201,7 +1211,10 @@ RaycastPoseRefinerResult Mapper3D::refine_pose(
       ++res.accepted_steps;
       double step_norm = 0.0;
       for (int r = 0; r < 6; ++r) step_norm += dx[r] * dx[r];
-      if (std::sqrt(step_norm) < 1.0e-5) break;
+      if (std::isfinite(rcfg.step_tolerance) && rcfg.step_tolerance > 0.0 &&
+          std::sqrt(step_norm) < rcfg.step_tolerance) {
+        break;
+      }
     } else {
       lambda = std::min(lambda * rcfg.lambda_factor, rcfg.lambda_max);
       if (lambda >= rcfg.lambda_max) break;
@@ -1410,8 +1423,7 @@ bool Mapper3D::load_checkpoint(const std::string& path, float import_weight, std
     return false;
   }
 
-  constexpr std::uint64_t kMaxCheckpointBlocks = (1ULL << 20);
-  if (num_blocks > kMaxCheckpointBlocks) {
+  if (num_blocks > cfg_.max_checkpoint_blocks) {
     error_out = "Mapper3D::load_checkpoint: num_blocks exceeds maximum allowed bound";
     return false;
   }

@@ -61,6 +61,8 @@ struct RaycastPoseRefinerConfig {
   float lambda_min = 1.0e-7f;
   float lambda_max = 1.0e7f;
   float rho_min = 0.25f;
+  float huber_base = 0.05f;
+  double step_tolerance = 1.0e-5;
 };
 
 struct RaycastPoseRefinerResult {
@@ -102,6 +104,15 @@ struct Mapper3DConfig {
   std::int32_t feature_dim = 0;  // 0 = disabled
   bool enable_instances = false;
   bool enable_rgb = true;
+
+  // LiDAR, ESDF, raycast, and checkpoint tuning parameters.
+  float lidar_linear_max_diff_voxels = 2.0f;
+  float lidar_nearest_max_perp_voxels = 0.5f;
+  float esdf_occupancy_threshold_voxels = 0.5f;
+  float esdf_default_distance = 100.0f;
+  float raycast_min_step_voxels = 0.5f;
+  float raycast_step_scale = 0.8f;
+  std::uint64_t max_checkpoint_blocks = (1ULL << 20);
 };
 
 // Block-sparse 8x8x8 TSDF/ESDF 3D Mapper (RGB-D + LiDAR + Static Stamp + PBA3D +

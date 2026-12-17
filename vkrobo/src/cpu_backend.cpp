@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 voidrobot / vkrobo contributors.
 // SPDX-License-Identifier: Apache-2.0
 #include "vkrobo/compute_backend.h"
+#include "vkrobo/target_limits.h"
 
 #include <algorithm>
 #include <array>
@@ -1623,7 +1624,7 @@ class CpuBackend final : public ComputeBackend {
       LineSearchState& state,
       std::string& error_out) override {
     const int K = static_cast<int>(params.scales.size());
-    if (batch_size <= 0 || opt_dim <= 0 || K <= 0 || K > 32) {
+    if (batch_size <= 0 || opt_dim <= 0 || K <= 0 || K > TargetLimits::kMaxLineSearchProbes) {
       error_out = "Invalid dimensions for compute_line_search_step";
       return false;
     }
@@ -1778,7 +1779,8 @@ class CpuBackend final : public ComputeBackend {
       std::string& error_out) override {
     const int M = params.history_m;
     const int K = static_cast<int>(params.candidate_scales.size());
-    if (batch_size <= 0 || opt_dim <= 0 || M <= 0 || M > 128 || K <= 0 || K > 32) {
+    if (batch_size <= 0 || opt_dim <= 0 || M <= 0 || M > TargetLimits::kMaxLbfgsHistory ||
+        K <= 0 || K > TargetLimits::kMaxLineSearchProbes) {
       error_out = "Invalid dimensions for compute_lbfgs_step";
       return false;
     }
@@ -1959,7 +1961,8 @@ class CpuBackend final : public ComputeBackend {
     const int K = static_cast<int>(config.line_search_scales.size());
     const int M = config.lbfgs_history_m;
     if (batch_size <= 0 || num_seeds <= 0 || num_goalset <= 0 || D <= 0 || T <= 0 ||
-        K <= 0 || K > 32 || M <= 0 || M > 128 || config.lbfgs_iterations < 0) {
+        K <= 0 || K > TargetLimits::kMaxLineSearchProbes || M <= 0 || M > TargetLimits::kMaxLbfgsHistory ||
+        config.lbfgs_iterations < 0) {
       error_out = "Invalid parameters for solve_ik_lbfgs_loop";
       return false;
     }
@@ -1990,6 +1993,7 @@ class CpuBackend final : public ComputeBackend {
     bound_params.bound_weight = config.bound_weight;
     bound_params.activation_distance = config.bound_activation_distance;
     bound_params.cspace_target_weight = config.cspace_target_weight;
+    bound_params.cspace_target_dof_weight = config.cspace_target_dof_weight;
 
     auto eval_ik_rollout = [&](const std::vector<float>& q_in, std::int32_t n_eval, std::int32_t seeds_per_goal,
                                std::vector<float>& total_cost, std::vector<float>& total_grad) -> bool {
@@ -2062,6 +2066,9 @@ class CpuBackend final : public ComputeBackend {
     ls_params.backtracking = config.line_search_backtracking;
     ls_params.c_1 = config.line_search_c1;
     ls_params.c_2 = config.line_search_c2;
+    ls_params.convergence_iteration = config.convergence_iteration;
+    ls_params.cost_delta_threshold = config.cost_delta_threshold;
+    ls_params.cost_relative_threshold = config.cost_relative_threshold;
     ls_params.scales = config.line_search_scales;
 
     LineSearchState ls_state{};

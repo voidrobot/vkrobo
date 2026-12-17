@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -16,6 +17,16 @@ struct UrdfLoadOptions {
   std::vector<std::string> tool_frames;     // Empty = auto-select leaf link(s)
   std::vector<std::pair<std::string, float>> locked_joints;
   std::string xrdf_or_yaml_path;            // Optional cuRobo YAML or Isaac XRDF file
+
+  // Configurable fallback limits & dynamics defaults when absent in URDF/XRDF.
+  float default_joint_lower = -3.14159265f;
+  float default_joint_upper = 3.14159265f;
+  float default_velocity_limit = 2.0f;
+  float default_acceleration_limit = 10.0f;
+  float default_jerk_limit = 100.0f;
+  float default_effort_limit = 100.0f;
+  std::array<float, 6> gravity{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 9.81f};
+  float placeholder_sphere_radius = 0.05f;
 };
 
 // Pure C++17 URDF XML (+ optional cuRobo YAML / Isaac XRDF) direct loader into RobotArtifact.

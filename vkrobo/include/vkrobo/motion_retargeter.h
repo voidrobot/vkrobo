@@ -28,6 +28,9 @@ struct MotionRetargeterConfig {
   float collision_activation_distance = 0.01f;
   std::int32_t steps_per_target = 4;
   bool track_orientation = true;
+  float local_ik_cspace_weight = 0.0f;
+  std::int32_t mpc_num_seeds = 4;
+  float mpc_max_trajectory_dt = 0.025f;
 };
 
 struct RetargetFrameTarget {

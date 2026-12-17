@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported 1:1 from cuRobo v0.9.0 cpp_runtime/robot/src/mpc.cpp and mpc_cuda.cu.
 #include "vkrobo/mpc.h"
+#include "vkrobo/target_limits.h"
 
 #include <algorithm>
 #include <array>
@@ -338,16 +339,37 @@ struct MpcController::Impl final {
         throw std::invalid_argument("MPC pose weights must be finite and positive");
       }
     }
+    bool ls_ok = !config.line_search_scales.empty() &&
+                 config.line_search_scales.size() <= static_cast<std::size_t>(TargetLimits::kMaxLineSearchProbes);
+    for (float s : config.line_search_scales) {
+      if (!std::isfinite(s) || s < 0.0f) ls_ok = false;
+    }
+    if (config.lbfgs_history_m <= 0 || config.lbfgs_history_m > TargetLimits::kMaxLbfgsHistory ||
+        !ls_ok ||
+        !std::isfinite(config.minimum_dt) || config.minimum_dt <= 0.0f ||
+        !std::isfinite(config.validation_interpolation_dt) || config.validation_interpolation_dt <= 0.0f ||
+        !std::isfinite(config.max_sphere_step_scale) || config.max_sphere_step_scale <= 0.0f ||
+        !std::isfinite(config.lbfgs_epsilon) || config.lbfgs_epsilon <= 0.0f ||
+        !std::isfinite(config.lbfgs_step_scale) || config.lbfgs_step_scale <= 0.0f ||
+        !std::isfinite(config.lbfgs_step_max_min) || config.lbfgs_step_max_min <= 0.0f ||
+        !std::isfinite(config.lbfgs_initial_step_scale) || config.lbfgs_initial_step_scale <= 0.0f ||
+        !std::isfinite(config.line_search_c1) || config.line_search_c1 < 0.0f ||
+        !std::isfinite(config.line_search_c2) || config.line_search_c2 < 0.0f ||
+        config.convergence_iteration < 0 ||
+        !std::isfinite(config.cost_delta_threshold) || config.cost_delta_threshold < 0.0f ||
+        !std::isfinite(config.cost_relative_threshold) || config.cost_relative_threshold < 0.0f) {
+      throw std::invalid_argument("MPC optimizer/timing config parameters invalid");
+    }
     weights_ = config.weights_file.empty()
                    ? default_mpc_weights()
                    : load_mpc_weights_file(config.weights_file);
 
     const auto& planner_cfg = planner.config().trajectory_optimization;
-    minimum_dt_ = std::min(planner_cfg.minimum_dt, 0.001f);
+    minimum_dt_ = std::min(planner_cfg.minimum_dt, config_.minimum_dt);
     maximum_dt_ = planner_cfg.maximum_dt;
     position_tolerance_ = planner_cfg.position_tolerance;
     orientation_tolerance_ = planner_cfg.orientation_tolerance;
-    interpolation_dt_ = std::min(planner_cfg.interpolation_dt, 0.004f);
+    interpolation_dt_ = std::min(planner_cfg.interpolation_dt, config_.validation_interpolation_dt);
 
     const auto& art = model_->artifact();
     info_.num_dof = art.num_dof;
@@ -697,31 +719,34 @@ struct MpcController::Impl final {
     std::vector<float> dt_cand(candidate_dts_.begin(), candidate_dts_.end());
 
     // 3. L-BFGS optimization loop with approx-Wolfe line search (4 candidates in parallel)
-    const std::vector<float> ls_scales{0.01f, 0.1f, 0.5f, 1.0f};
+    const std::vector<float>& ls_scales = config_.line_search_scales;
     const int num_alphas = static_cast<int>(ls_scales.size());
     const auto& art_bounds = model_->artifact().joint_position_bounds;
     std::vector<float> step_max(static_cast<std::size_t>(opt_dim), 1.0f);
     for (int k = 0; k < K; ++k) {
       for (int d = 0; d < D; ++d) {
         const float span = art_bounds[static_cast<std::size_t>(D + d)] - art_bounds[static_cast<std::size_t>(d)];
-        step_max[static_cast<std::size_t>(k * D + d)] = std::max(0.05f, 0.5f * 0.98f * span);
+        step_max[static_cast<std::size_t>(k * D + d)] =
+            std::max(config_.lbfgs_step_max_min, 0.5f * config_.lbfgs_step_scale * span);
       }
     }
 
     LineSearchParams ls_params;
     ls_params.scales = ls_scales;
-    ls_params.c_1 = 1.0e-3f;
-    ls_params.c_2 = 0.98f;
-    ls_params.mode = LineSearchMode::kApproxWolfe;
+    ls_params.c_1 = config_.line_search_c1;
+    ls_params.c_2 = config_.line_search_c2;
+    ls_params.mode = config_.line_search_mode;
     ls_params.backtracking = config_.line_search_backtracking;
-    ls_params.convergence_iteration = 0;
+    ls_params.convergence_iteration = config_.convergence_iteration;
+    ls_params.cost_delta_threshold = config_.cost_delta_threshold;
+    ls_params.cost_relative_threshold = config_.cost_relative_threshold;
 
     LbfgsParams lbfgs_params;
-    lbfgs_params.history_m = 27;
-    lbfgs_params.epsilon = 0.01f;
-    lbfgs_params.stable_mode = true;
-    lbfgs_params.use_geometric_scaling = true;
-    lbfgs_params.scale_step = true;
+    lbfgs_params.history_m = config_.lbfgs_history_m;
+    lbfgs_params.epsilon = config_.lbfgs_epsilon;
+    lbfgs_params.stable_mode = config_.lbfgs_stable_mode;
+    lbfgs_params.use_geometric_scaling = config_.lbfgs_use_geometric_scaling;
+    lbfgs_params.scale_step = config_.lbfgs_scale_step;
     lbfgs_params.step_max = step_max;
     lbfgs_params.candidate_scales = ls_scales;
 
@@ -756,12 +781,12 @@ struct MpcController::Impl final {
     for (int c = 0; c < kCandidates; ++c) {
       float max_ratio = 1.0f;
       for (int i = 0; i < opt_dim; ++i) {
-        const float raw = -lbfgs_params.epsilon * cur_grad[static_cast<std::size_t>(c * opt_dim + i)];
+        const float raw = -config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)];
         max_ratio = std::max(max_ratio, std::fabs(raw) / std::max(step_max[static_cast<std::size_t>(i)], 1.0e-6f));
       }
       for (int i = 0; i < opt_dim; ++i) {
         lbfgs_state.step_direction[static_cast<std::size_t>(c * opt_dim + i)] =
-            (-lbfgs_params.epsilon * cur_grad[static_cast<std::size_t>(c * opt_dim + i)]) / max_ratio;
+            (-config_.lbfgs_initial_step_scale * cur_grad[static_cast<std::size_t>(c * opt_dim + i)]) / max_ratio;
       }
     }
     lbfgs_state.candidates.assign(static_cast<std::size_t>(kCandidates * num_alphas * opt_dim), 0.0f);
@@ -1002,7 +1027,7 @@ struct MpcController::Impl final {
             art.joint_acceleration_bounds.data(),
             art.joint_jerk_bounds.data(),
             dworld.data(), dself.data(), dkin.robot_spheres.data(),
-            S, config_.collision_activation_distance * 2.0f,
+            S, config_.collision_activation_distance * config_.max_sphere_step_scale,
             &dense_viol, dense_n, D, 1);
       }
 
@@ -1120,7 +1145,7 @@ struct MpcController::Impl final {
         self_out.distances.data(),
         kin_out.robot_spheres.data(),
         S,
-        config_.collision_activation_distance * 2.0f,
+        config_.collision_activation_distance * config_.max_sphere_step_scale,
         &violation,
         H, D, 1);
     return violation == 0;

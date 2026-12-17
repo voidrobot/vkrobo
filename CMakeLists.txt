@@ -401,6 +401,16 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
             "${VKROBO_SPIRV_DIR}"
   )
 
+  add_executable(vkrobo_config_overrides_test vkrobo/tests/config_overrides_test.cpp)
+  target_link_libraries(vkrobo_config_overrides_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_config_overrides_test
+    COMMAND vkrobo_config_overrides_test
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase1_franka_v090/robot_artifact"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/phase3a_trajopt_franka_v090"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
   add_executable(vkrobo_ab_bench vkrobo/tools/vkrobo_ab_bench.cpp)
   target_link_libraries(vkrobo_ab_bench PRIVATE vkrobo::vkrobo)
 endif()

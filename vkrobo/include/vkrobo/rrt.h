@@ -15,13 +15,29 @@
 
 namespace vkrobo {
 
-// Matches upstream rrt.h:24-33
+// Matches upstream rrt.h:24-33 + RrtManifest / BiRRTConfig parameters.
 struct RrtConfig {
   std::int32_t max_iterations = 32;
   std::int32_t max_plans = 32;
   bool check_self_collision = true;
   bool check_effort_limits = false;
   float collision_activation_distance = 0.0f;
+
+  // RrtManifest / BiRRTConfig tunable parameters (defaults match cuRobo v0.9.0).
+  std::int32_t samples_per_iteration = 24;
+  std::int32_t max_nodes_per_tree = 1024;
+  std::int32_t max_path_nodes = 1024;
+  std::int32_t fixed_steer_steps = 64;
+  std::int32_t direct_steer_steps = 256;
+  std::int32_t shortcut_path_capacity = 16;
+  std::int32_t shortcut_state_capacity = 2048;
+  std::int32_t sample_buffer_size = 4096;
+  float cspace_resolution = 0.02f;
+  // If <= 0, auto-derived as (fixed_steer_steps - 2) * cspace_resolution.
+  float max_extension_distance = 0.0f;
+  float similarity_threshold = 1.0e-4f;
+  // Optional per-DOF distance weight [num_dof]; empty uses all 1.0f.
+  std::vector<float> distance_weight;
 };
 
 // Matches upstream rrt.h:36-43
@@ -96,6 +112,7 @@ class RrtPlanner final {
   std::vector<float> halton_samples_;   // [storage_rows * num_dof]
   std::int32_t sample_buffer_size_ = 4096;
   std::int32_t storage_rows_ = 8192;
+  float max_extension_distance_ = 1.24f;
   mutable std::int32_t sample_cursor_ = 0;
   mutable std::int32_t large_sample_cursor_ = 0;
 };

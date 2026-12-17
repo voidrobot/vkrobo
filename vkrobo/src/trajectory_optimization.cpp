@@ -3,6 +3,7 @@
 // Ported 1:1 from cuRobo v0.9.0 TrajectoryOptimizerRuntime, trajectory_waypoints_cuda.cu,
 // wp_tool_pose.py, wp_pose_metric.py, and trajopt.py.
 #include "vkrobo/trajectory_optimization.h"
+#include "vkrobo/target_limits.h"
 #include "vkrobo/attachment.h"
 
 #include <algorithm>
@@ -338,15 +339,56 @@ TrajectoryOptimizer::TrajectoryOptimizer(
     const TrajectoryOptimizationConfig& config,
     const SceneRuntime* scene)
     : artifact_(artifact), backend_(backend), config_(config), scene_(scene) {
+  auto is_finite_nonneg = [](float v) { return std::isfinite(v) && v >= 0.0f; };
+  auto is_finite_pos = [](float v) { return std::isfinite(v) && v > 0.0f; };
+  bool arrays_ok = true;
+  for (float v : config_.state_bound_weight) arrays_ok = arrays_ok && is_finite_nonneg(v);
+  for (float v : config_.state_regularization_weight) arrays_ok = arrays_ok && is_finite_nonneg(v);
+  for (float v : config_.state_activation_distance) arrays_ok = arrays_ok && is_finite_nonneg(v);
+  for (float v : config_.tool_pose_running_weight) arrays_ok = arrays_ok && is_finite_nonneg(v);
+  for (float v : config_.tool_pose_terminal_weight) arrays_ok = arrays_ok && is_finite_nonneg(v);
+  for (float v : config_.line_search_scales) arrays_ok = arrays_ok && is_finite_nonneg(v);
+
   if (config_.num_seeds <= 0 || config_.num_knots < 12 || config_.num_knots > 1024 ||
+      config_.interpolation_steps <= 0 ||
       config_.max_iterations <= 0 || config_.initial_check_interval <= 0 ||
-      !(config_.trajectory_dt > 0.0f) ||
-      !(config_.execution_speed_scale > 0.0f && config_.execution_speed_scale <= 1.0f)) {
+      !is_finite_pos(config_.trajectory_dt) ||
+      !is_finite_pos(config_.minimum_dt) || !is_finite_pos(config_.maximum_dt) ||
+      config_.minimum_dt > config_.maximum_dt ||
+      !(std::isfinite(config_.execution_speed_scale) &&
+        config_.execution_speed_scale > 0.0f && config_.execution_speed_scale <= 1.0f) ||
+      config_.interpolation_buffer_size <= 0 || config_.timeopt_num_intervals <= 0 ||
+      config_.timeopt_max_iterations <= 0 ||
+      config_.lbfgs_history_m <= 0 || config_.lbfgs_history_m > TargetLimits::kMaxLbfgsHistory ||
+      config_.line_search_scales.empty() ||
+      config_.line_search_scales.size() > static_cast<std::size_t>(TargetLimits::kMaxLineSearchProbes) ||
+      !is_finite_pos(config_.lbfgs_epsilon) ||
+      !is_finite_pos(config_.lbfgs_step_scale) ||
+      !is_finite_pos(config_.lbfgs_initial_step_scale) ||
+      !is_finite_nonneg(config_.line_search_c1) || !is_finite_nonneg(config_.line_search_c2) ||
+      config_.convergence_iteration < 0 ||
+      !is_finite_nonneg(config_.cost_delta_threshold) ||
+      !is_finite_nonneg(config_.cost_relative_threshold) ||
+      !is_finite_nonneg(config_.self_collision_weight) ||
+      !is_finite_nonneg(config_.world_collision_weight) ||
+      !is_finite_pos(config_.default_path_position_tolerance) ||
+      !is_finite_pos(config_.default_path_orientation_tolerance) ||
+      !std::isfinite(config_.seed_perturbation_scale) ||
+      !is_finite_pos(config_.dt_epsilon) ||
+      !is_finite_pos(config_.moving_start_dt_scale) ||
+      !is_finite_pos(config_.effort_fd_epsilon) ||
+      config_.rank_horizon_trim < 0 ||
+      !is_finite_nonneg(config_.rank_dt_weight) ||
+      !is_finite_nonneg(config_.rank_acc_weight) ||
+      !is_finite_nonneg(config_.rank_jerk_weight) ||
+      !arrays_ok) {
     throw std::invalid_argument("TrajectoryOptimizer: invalid configuration");
   }
   if (artifact_.num_dof <= 0 || !artifact_.has_dynamics) {
     throw std::invalid_argument("TrajectoryOptimizer: artifact must have dynamics/limits loaded");
   }
+
+  timeopt_capacity_ = config_.interpolation_buffer_size;
 
   info_.num_dof = artifact_.num_dof;
   info_.num_knots = config_.num_knots;
@@ -360,8 +402,8 @@ TrajectoryOptimizer::TrajectoryOptimizer(
     TrajectoryTimeOptConfig to_cfg;
     to_cfg.num_seeds = config_.num_seeds;
     to_cfg.num_knots = config_.num_knots;
-    to_cfg.num_intervals = 511;
-    to_cfg.max_iterations = 10;
+    to_cfg.num_intervals = config_.timeopt_num_intervals;
+    to_cfg.max_iterations = config_.timeopt_max_iterations;
     to_cfg.sample_count = timeopt_capacity_;
     to_cfg.reference_timing = true;
     timeopt_ = std::make_unique<TrajectoryTimeOpt>(artifact_, backend_, to_cfg);
@@ -383,7 +425,7 @@ TrajectoryOptimizer::TrajectoryOptimizer(
   to_vel_.assign(static_cast<std::size_t>(timeopt_capacity_) * D, 0.0f);
   to_acc_.assign(static_cast<std::size_t>(timeopt_capacity_) * D, 0.0f);
   to_jerk_.assign(static_cast<std::size_t>(timeopt_capacity_) * D, 0.0f);
-  to_timing_controls_.assign(32u, 0.0f);
+  to_timing_controls_.assign(static_cast<std::size_t>(kTimeOptControlCount), 0.0f);
   to_spatial_controls_.assign((K + 6u) * D, 0.0f);
 }
 
@@ -645,7 +687,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     error_out = "TrajectoryOptimizer::optimize: finetune_dt_scale out of (0, 1]";
     return false;
   }
-  const float path_ori_tol = (req.path_orientation_tolerance > 0.0f) ? req.path_orientation_tolerance : 0.174532925f;
+  const float path_ori_tol =
+      (req.path_orientation_tolerance > 0.0f) ? req.path_orientation_tolerance
+                                              : config_.default_path_orientation_tolerance;
   const float final_ori_tol = (req.final_orientation_tolerance > 0.0f) ? req.final_orientation_tolerance : config_.orientation_tolerance;
   if (path_ori_tol > kPi || final_ori_tol > kPi) {
     error_out = "TrajectoryOptimizer::optimize: orientation tolerance exceeds pi";
@@ -680,7 +724,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
   else if (req.constrain_tool_path) path_settings.mode = ToolPathMode::kLine;
   else path_settings.mode = ToolPathMode::kDisabled;
   path_settings.track_orientation = req.track_orientation;
-  path_settings.path_position_tolerance = (req.path_position_tolerance > 0.0f) ? req.path_position_tolerance : 0.02f;
+  path_settings.path_position_tolerance =
+      (req.path_position_tolerance > 0.0f) ? req.path_position_tolerance
+                                           : config_.default_path_position_tolerance;
   path_settings.path_orientation_tolerance = path_ori_tol;
   path_settings.final_position_tolerance = (req.final_position_tolerance > 0.0f) ? req.final_position_tolerance : config_.position_tolerance;
   path_settings.final_orientation_tolerance = final_ori_tol;
@@ -732,7 +778,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
           float offset = 0.0f;
           if (b > 0 && req.seed_knots == nullptr) {
             const float sign = ((b + d) % 2 == 0) ? 1.0f : -1.0f;
-            offset = sign * 0.12f * static_cast<float>(b) * std::sin(kPi * alpha);
+            offset = sign * config_.seed_perturbation_scale * static_cast<float>(b) * std::sin(kPi * alpha);
           }
           const float qv = s0 + alpha * (g0 - s0) + offset;
           seed_actions[b * opt_dim + k * D + d] = std::min(
@@ -764,7 +810,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     dtp.degree = 3;
     dtp.interpolation_steps = config_.interpolation_steps;
     dtp.padded_horizon = H;
-    dtp.epsilon = 1.0e-3f;
+    dtp.epsilon = config_.dt_epsilon;
     dtp.minimum_dt = config_.minimum_dt;
     dtp.maximum_dt = config_.maximum_dt;
     std::vector<float> per_step;
@@ -793,7 +839,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
           break;
         }
       }
-      if (moving) traj_dt[b] = std::min(config_.maximum_dt, std::max(traj_dt[b] * 1.15f, config_.trajectory_dt));
+      if (moving) traj_dt[b] = std::min(config_.maximum_dt, std::max(traj_dt[b] * config_.moving_start_dt_scale, config_.trajectory_dt));
     }
   }
 
@@ -831,9 +877,11 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     CspaceStateCostParams csp;
     csp.batch_size = M;
     csp.horizon = H;
-    csp.bound_weights = {100.0f, 50.0f, 50.0f, 20.0f, config_.check_effort_limits ? 20.0f : 0.0f};
-    csp.reg_weights = {0.01f, 0.05f, 0.01f, 0.0f, 0.0f};
-    csp.activation_distance = {0.02f, 0.02f, 0.02f, 0.02f, 0.02f};
+    csp.bound_weights = {
+        config_.state_bound_weight[0], config_.state_bound_weight[1], config_.state_bound_weight[2],
+        config_.state_bound_weight[3], config_.check_effort_limits ? config_.state_bound_weight[4] : 0.0f};
+    csp.reg_weights = config_.state_regularization_weight;
+    csp.activation_distance = config_.state_activation_distance;
     csp.compute_effort = config_.check_effort_limits;
     csp.write_state_grad = need_grad;
     csp.write_effort_grad = (need_grad && config_.check_effort_limits);
@@ -865,7 +913,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
 
     if (config_.check_self_collision) {
       SelfCollisionOutput sc;
-      const float sc_w = 50.0f / static_cast<float>(config_.interpolation_steps);
+      const float sc_w = config_.self_collision_weight / static_cast<float>(config_.interpolation_steps);
       if (!backend_.compute_self_collision(fk.robot_spheres, M * H, sc_w, SelfCollisionMode::kSum, sc, error_out)) {
         return false;
       }
@@ -886,7 +934,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
       sopt.accumulate = false;
       sopt.sphere_collision_mask = active_sphere_collision_mask();
       SceneCollisionOutput wc;
-      if (!backend_.compute_scene_collision(fk.robot_spheres, M * H, *scene_, 200.0f, world_eta, sopt, wc, error_out)) {
+      if (!backend_.compute_scene_collision(fk.robot_spheres, M * H, *scene_, config_.world_collision_weight, world_eta, sopt, wc, error_out)) {
         return false;
       }
       world_coll_cost = std::move(wc.distances);
@@ -901,7 +949,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
       eval_trajectory_pose_cost(
           fk.tool_positions, fk.tool_quaternions_wxyz,
           ref_tool_pos, ref_tool_quat, path_settings,
-          M, H, T, 80.0f, 20.0f, 120.0f, 30.0f,
+          M, H, T,
+          config_.tool_pose_running_weight[0], config_.tool_pose_running_weight[1],
+          config_.tool_pose_terminal_weight[0], config_.tool_pose_terminal_weight[1],
           pose_pos_cost, pose_rot_cost, grad_tool_pos, grad_tool_quat);
     } else if (need_grad) {
       grad_tool_pos.assign(static_cast<std::size_t>(M) * H * T * 3u, 0.0f);
@@ -952,7 +1002,7 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
           eff_gp.assign(state_sz, 0.0f);
           eff_gv.assign(state_sz, 0.0f);
           eff_ga.assign(state_sz, 0.0f);
-          const float eps = 1.0e-3f;
+          const float eps = config_.effort_fd_epsilon;
           const std::int32_t N_act = static_cast<std::int32_t>(active_steps.size());
           // 3 * D perturbed evaluations per active step (q+eps, qd+eps, qdd+eps)
           const std::int32_t pert_batch = N_act * 3 * D;
@@ -1022,30 +1072,33 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
   };
 
   // L-BFGS state across passes
-  constexpr std::int32_t kHistoryM = 12;
-  constexpr std::int32_t kLineSearchK = 4;
-  const std::vector<float> ls_scales = {0.0f, 0.1f, 0.5f, 1.0f};
+  const std::int32_t history_m = config_.lbfgs_history_m;
+  const std::vector<float>& ls_scales = config_.line_search_scales;
+  const std::int32_t ls_k = static_cast<std::int32_t>(ls_scales.size());
   std::vector<float> step_max(static_cast<std::size_t>(opt_dim), 0.5f);
   for (std::int32_t k = 0; k < K; ++k) {
     for (std::int32_t d = 0; d < D; ++d) {
-      step_max[k * D + d] = 0.25f * (artifact_.joint_position_bounds[D + d] - artifact_.joint_position_bounds[d]);
+      step_max[k * D + d] =
+          config_.lbfgs_step_scale * (artifact_.joint_position_bounds[D + d] - artifact_.joint_position_bounds[d]);
     }
   }
 
   LineSearchParams ls_params;
   ls_params.scales = ls_scales;
-  ls_params.c_1 = 1.0e-4f;
-  ls_params.c_2 = 0.9f;
-  ls_params.mode = LineSearchMode::kApproxWolfe;
+  ls_params.c_1 = config_.line_search_c1;
+  ls_params.c_2 = config_.line_search_c2;
+  ls_params.mode = config_.line_search_mode;
   ls_params.backtracking = config_.line_search_backtracking;
-  ls_params.convergence_iteration = 0;
+  ls_params.convergence_iteration = config_.convergence_iteration;
+  ls_params.cost_delta_threshold = config_.cost_delta_threshold;
+  ls_params.cost_relative_threshold = config_.cost_relative_threshold;
 
   LbfgsParams lbfgs_params;
-  lbfgs_params.history_m = kHistoryM;
-  lbfgs_params.epsilon = 0.1f;
-  lbfgs_params.stable_mode = true;
-  lbfgs_params.use_geometric_scaling = true;
-  lbfgs_params.scale_step = true;
+  lbfgs_params.history_m = history_m;
+  lbfgs_params.epsilon = config_.lbfgs_epsilon;
+  lbfgs_params.stable_mode = config_.lbfgs_stable_mode;
+  lbfgs_params.use_geometric_scaling = config_.lbfgs_use_geometric_scaling;
+  lbfgs_params.scale_step = config_.lbfgs_scale_step;
   lbfgs_params.step_max = step_max;
   lbfgs_params.candidate_scales = ls_scales;
 
@@ -1078,26 +1131,26 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     for (std::int32_t b = 0; b < B; ++b) {
       float max_ratio = 1.0f;
       for (std::int32_t i = 0; i < opt_dim; ++i) {
-        const float raw = -0.1f * g0[b * opt_dim + i];
+        const float raw = -config_.lbfgs_initial_step_scale * g0[b * opt_dim + i];
         max_ratio = std::max(max_ratio, std::fabs(raw) / std::max(step_max[i], 1.0e-6f));
       }
       for (std::int32_t i = 0; i < opt_dim; ++i) {
-        lbfgs_state.step_direction[b * opt_dim + i] = (-0.1f * g0[b * opt_dim + i]) / max_ratio;
+        lbfgs_state.step_direction[b * opt_dim + i] = (-config_.lbfgs_initial_step_scale * g0[b * opt_dim + i]) / max_ratio;
       }
     }
     if (clear_history || lbfgs_state.rho_buffer.empty()) {
-      lbfgs_state.rho_buffer.assign(static_cast<std::size_t>(kHistoryM) * B, 0.0f);
-      lbfgs_state.y_buffer.assign(static_cast<std::size_t>(kHistoryM) * B * opt_dim, 0.0f);
-      lbfgs_state.s_buffer.assign(static_cast<std::size_t>(kHistoryM) * B * opt_dim, 0.0f);
+      lbfgs_state.rho_buffer.assign(static_cast<std::size_t>(history_m) * B, 0.0f);
+      lbfgs_state.y_buffer.assign(static_cast<std::size_t>(history_m) * B * opt_dim, 0.0f);
+      lbfgs_state.s_buffer.assign(static_cast<std::size_t>(history_m) * B * opt_dim, 0.0f);
       lbfgs_state.history_head.assign(static_cast<std::size_t>(B), 0);
       lbfgs_state.history_count.assign(static_cast<std::size_t>(B), 0);
     }
-    lbfgs_state.candidates.assign(static_cast<std::size_t>(B) * kLineSearchK * opt_dim, 0.0f);
+    lbfgs_state.candidates.assign(static_cast<std::size_t>(B) * ls_k * opt_dim, 0.0f);
     for (std::int32_t b = 0; b < B; ++b) {
-      for (std::int32_t k = 0; k < kLineSearchK; ++k) {
+      for (std::int32_t k = 0; k < ls_k; ++k) {
         const float alpha = ls_state.beta[b] * ls_scales[k];
         for (std::int32_t i = 0; i < opt_dim; ++i) {
-          lbfgs_state.candidates[(b * kLineSearchK + k) * opt_dim + i] =
+          lbfgs_state.candidates[(b * ls_k + k) * opt_dim + i] =
               actions[b * opt_dim + i] + alpha * lbfgs_state.step_direction[b * opt_dim + i];
         }
       }
@@ -1105,9 +1158,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
     return true;
   };
 
-  std::vector<std::int32_t> cand_seed_map(static_cast<std::size_t>(B) * kLineSearchK);
+  std::vector<std::int32_t> cand_seed_map(static_cast<std::size_t>(B) * ls_k);
   for (std::int32_t b = 0; b < B; ++b) {
-    for (std::int32_t k = 0; k < kLineSearchK; ++k) cand_seed_map[b * kLineSearchK + k] = b;
+    for (std::int32_t k = 0; k < ls_k; ++k) cand_seed_map[b * ls_k + k] = b;
   }
 
   auto run_lbfgs_iterations = [&](std::int32_t iterations, const std::vector<float>& dt_cur) -> bool {
@@ -1183,8 +1236,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
       float rank = c_eval[b];
       if (feasible) {
         float acc_sum = 0.0f, jerk_sum = 0.0f;
-        const std::int32_t h_lo = std::min<std::int32_t>(8, H);
-        const std::int32_t h_hi = std::max<std::int32_t>(h_lo + 1, H - 8);
+        const std::int32_t trim = std::max<std::int32_t>(0, config_.rank_horizon_trim);
+        const std::int32_t h_lo = std::min<std::int32_t>(trim, std::max<std::int32_t>(0, H - 1));
+        const std::int32_t h_hi = std::min<std::int32_t>(H, std::max<std::int32_t>(h_lo + 1, H - trim));
         for (std::int32_t h = h_lo; h < h_hi; ++h) {
           for (std::int32_t d = 0; d < D; ++d) {
             const std::size_t idx = (static_cast<std::size_t>(b) * H + h) * D + d;
@@ -1193,7 +1247,9 @@ bool TrajectoryOptimizer::optimize(const TrajectoryOptimizationRequest& req, std
           }
         }
         const float denom = static_cast<float>(std::max<std::int32_t>(1, (h_hi - h_lo) * D));
-        rank = dt_cur[b] * 1000.0f + (acc_sum / denom) * 0.01f + (jerk_sum / denom) * 0.001f;
+        rank = dt_cur[b] * config_.rank_dt_weight +
+               (acc_sum / denom) * config_.rank_acc_weight +
+               (jerk_sum / denom) * config_.rank_jerk_weight;
       }
 
       const bool take = first_pass ||

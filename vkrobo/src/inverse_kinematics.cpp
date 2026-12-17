@@ -13,24 +13,10 @@
 
 #include "vkrobo/attachment.h"
 #include "vkrobo/compute_backend.h"
+#include "vkrobo/halton_utils.h"
 
 namespace vkrobo {
 namespace {
-
-constexpr int kHaltonTemplateCount = 256;
-constexpr int kSmallPrimes[16] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53};
-
-float halton_radical_inverse(int index, int base) noexcept {
-  float f = 1.0f;
-  float r = 0.0f;
-  int i = index;
-  while (i > 0) {
-    f /= static_cast<float>(base);
-    r += f * static_cast<float>(i % base);
-    i /= base;
-  }
-  return r;
-}
 
 // Cholesky factorization & solve for small SPD system A * x = b (row-major D x D).
 bool cholesky_solve(const std::vector<float>& A, const std::vector<float>& b, int D, std::vector<float>& x) {
@@ -94,16 +80,45 @@ const RobotArtifact& InverseKinematics::active_artifact() const noexcept {
 }
 
 void InverseKinematics::init_halton_seeds() {
+  if (config_.num_seed_samples <= 0 || config_.num_seed_samples > 1000000) {
+    throw std::invalid_argument("InverseKinematics: num_seed_samples must be in [1, 1000000]");
+  }
+  if (config_.convergence_iteration < 0 ||
+      !std::isfinite(config_.cost_delta_threshold) || config_.cost_delta_threshold < 0.0f ||
+      !std::isfinite(config_.cost_relative_threshold) || config_.cost_relative_threshold < 0.0f) {
+    throw std::invalid_argument("InverseKinematics: invalid convergence_iteration or cost thresholds");
+  }
   const RobotArtifact& art = active_artifact();
   const int D = art.num_dof;
-  halton_template_seeds_.resize(static_cast<std::size_t>(kHaltonTemplateCount) * D, 0.0f);
+  if (!config_.cspace_target_dof_weight.empty()) {
+    if (config_.cspace_target_dof_weight.size() != static_cast<std::size_t>(D)) {
+      throw std::invalid_argument("InverseKinematics: cspace_target_dof_weight size must match num_dof");
+    }
+    for (float w : config_.cspace_target_dof_weight) {
+      if (!std::isfinite(w) || w < 0.0f) {
+        throw std::invalid_argument("InverseKinematics: cspace_target_dof_weight must be finite >= 0");
+      }
+    }
+  }
+  if (!config_.cspace_rank_dof_weight.empty()) {
+    if (config_.cspace_rank_dof_weight.size() != static_cast<std::size_t>(D)) {
+      throw std::invalid_argument("InverseKinematics: cspace_rank_dof_weight size must match num_dof");
+    }
+    for (float w : config_.cspace_rank_dof_weight) {
+      if (!std::isfinite(w) || w < 0.0f) {
+        throw std::invalid_argument("InverseKinematics: cspace_rank_dof_weight must be finite >= 0");
+      }
+    }
+  }
+  const int seed_count = config_.num_seed_samples;
+  halton_template_seeds_.resize(static_cast<std::size_t>(seed_count) * D, 0.0f);
   if (D > 0 && art.joint_position_bounds.size() == static_cast<std::size_t>(2 * D)) {
+    const std::vector<int> primes = generate_primes(D);
     const float* lo = art.joint_position_bounds.data();
     const float* hi = art.joint_position_bounds.data() + D;
-    for (int s = 0; s < kHaltonTemplateCount; ++s) {
+    for (int s = 0; s < seed_count; ++s) {
       for (int j = 0; j < D; ++j) {
-        const int prime = kSmallPrimes[j % 16];
-        const float u = halton_radical_inverse(s + 1, prime);
+        const float u = halton_radical_inverse(s + 1, primes[static_cast<std::size_t>(j)]);
         halton_template_seeds_[static_cast<std::size_t>(s) * D + j] = lo[j] + u * (hi[j] - lo[j]);
       }
     }
@@ -186,8 +201,9 @@ bool InverseKinematics::solve(
       }
       int tmpl_idx = seed_idx;
       if (use_cur_pos && seed_idx > 0) tmpl_idx = seed_idx - 1;
-      const int seed_off = request.seed_offset % kHaltonTemplateCount;
-      tmpl_idx = (tmpl_idx % kHaltonTemplateCount + seed_off) % kHaltonTemplateCount;
+      const int seed_pool = std::max(1, config_.num_seed_samples);
+      const int seed_off = request.seed_offset % seed_pool;
+      tmpl_idx = (tmpl_idx % seed_pool + seed_off) % seed_pool;
       for (int j = 0; j < D; ++j) {
         float val = halton_template_seeds_[static_cast<std::size_t>(tmpl_idx) * D + j];
         if (use_cur_pos && seed_idx == 0) {
@@ -286,10 +302,12 @@ bool InverseKinematics::solve(
 
       float cspace = 0.0f;
       if (use_cur_pos) {
+        const bool has_rank_w = config_.cspace_rank_dof_weight.size() == static_cast<std::size_t>(D);
         for (int j = 0; j < D; ++j) {
           const float delta = q_cand[static_cast<std::size_t>(p) * D + j] -
                               request.current_positions[static_cast<std::size_t>(batch_idx) * D + j];
-          cspace += delta * delta;
+          const float dw = has_rank_w ? config_.cspace_rank_dof_weight[static_cast<std::size_t>(j)] : 1.0f;
+          cspace += dw * delta * delta;
         }
       }
       float score =

@@ -21,7 +21,10 @@ struct JointServoLimits {
   std::vector<float> jerk_lower;          // [dof]
   std::vector<float> jerk_upper;          // [dof]
 
-  static JointServoLimits from_artifact(const RobotArtifact& artifact);
+  static JointServoLimits from_artifact(
+      const RobotArtifact& artifact,
+      float default_max_acceleration = 15.0f,
+      float default_max_jerk = 500.0f);
 };
 
 struct JointTargetServoConfig {

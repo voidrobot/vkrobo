@@ -17,6 +17,10 @@ struct TargetLimits {
   static constexpr std::uint32_t kSubgroupSize = 128u;
   static constexpr std::uint32_t kPreferredWorkGroupSizeX = 128u;
   static constexpr std::int32_t kMaxSelfCollisionSpheres = 256;
+  static constexpr std::int32_t kMaxKinematicsLinks = 64;
+  static constexpr std::int32_t kMaxDynamicsLinks = 32;
+  static constexpr std::int32_t kMaxLineSearchProbes = 32;
+  static constexpr std::int32_t kMaxLbfgsHistory = 128;
   static constexpr bool kHasShaderAtomicFloat = false;
   static constexpr bool kHas8BitStorage = false;
   static constexpr bool kHas16BitStorage = true;

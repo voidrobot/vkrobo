@@ -377,7 +377,7 @@ class VulkanBackend final : public ComputeBackend {
   ~VulkanBackend() override { cleanup(); }
 
   bool init(const std::string& spirv_dir, bool enable_validation, std::string& err) {
-    if (artifact_.num_links > 64) {
+    if (artifact_.num_links > TargetLimits::kMaxKinematicsLinks) {
       err = "num_links exceeds shader register array limit (64)";
       return false;
     }
@@ -1001,7 +1001,7 @@ class VulkanBackend final : public ComputeBackend {
       LineSearchState& state,
       std::string& err) override {
     const int K = static_cast<int>(params.scales.size());
-    if (batch_size <= 0 || opt_dim <= 0 || K <= 0 || K > 32) {
+    if (batch_size <= 0 || opt_dim <= 0 || K <= 0 || K > TargetLimits::kMaxLineSearchProbes) {
       err = "Invalid dimensions for Vulkan compute_line_search_step";
       return false;
     }
@@ -1094,7 +1094,8 @@ class VulkanBackend final : public ComputeBackend {
       std::string& err) override {
     const int M = params.history_m;
     const int K = static_cast<int>(params.candidate_scales.size());
-    if (batch_size <= 0 || opt_dim <= 0 || M <= 0 || M > 128 || K <= 0 || K > 32) {
+    if (batch_size <= 0 || opt_dim <= 0 || M <= 0 || M > TargetLimits::kMaxLbfgsHistory ||
+        K <= 0 || K > TargetLimits::kMaxLineSearchProbes) {
       err = "Invalid dimensions for Vulkan compute_lbfgs_step";
       return false;
     }
@@ -1188,7 +1189,8 @@ class VulkanBackend final : public ComputeBackend {
     const int K = static_cast<int>(config.line_search_scales.size());
     const int M = config.lbfgs_history_m;
     if (batch_size <= 0 || num_seeds <= 0 || num_goalset <= 0 || D <= 0 || T <= 0 ||
-        K <= 0 || K > 32 || M <= 0 || M > 128 || config.lbfgs_iterations < 0) {
+        K <= 0 || K > TargetLimits::kMaxLineSearchProbes || M <= 0 || M > TargetLimits::kMaxLbfgsHistory ||
+        config.lbfgs_iterations < 0) {
       err = "Invalid parameters for Vulkan solve_ik_lbfgs_loop";
       return false;
     }
@@ -1240,8 +1242,15 @@ class VulkanBackend final : public ComputeBackend {
                                ? artifact_.default_joint_position.data()
                                : zero_retract.data();
     safe_memcpy(ik_retract_q_.mapped, ret_ptr, static_cast<std::size_t>(D) * sizeof(float));
-    std::vector<float> ones_dof(static_cast<std::size_t>(D), 1.0f);
-    safe_memcpy(ik_dof_w_.mapped, ones_dof.data(), static_cast<std::size_t>(D) * sizeof(float));
+    std::vector<float> dof_w(static_cast<std::size_t>(D), 1.0f);
+    if (!config.cspace_target_dof_weight.empty()) {
+      if (config.cspace_target_dof_weight.size() != static_cast<std::size_t>(D)) {
+        err = "Invalid cspace_target_dof_weight size for Vulkan solve_ik_lbfgs_loop";
+        return false;
+      }
+      dof_w = config.cspace_target_dof_weight;
+    }
+    safe_memcpy(ik_dof_w_.mapped, dof_w.data(), static_cast<std::size_t>(D) * sizeof(float));
     std::vector<float> step_max(static_cast<std::size_t>(D), 0.0f);
     for (int j = 0; j < D; ++j) {
       const float range = std::fabs(artifact_.joint_position_bounds[D + j] - artifact_.joint_position_bounds[j]);
@@ -1347,8 +1356,9 @@ class VulkanBackend final : public ComputeBackend {
 
     const LineSearchPushConstants ls_pc{
         P, D, K, static_cast<std::int32_t>(config.line_search_mode),
-        config.line_search_backtracking ? 1 : 0, 10,
-        config.line_search_c1, config.line_search_c2, 0.0f, 0.0f};
+        config.line_search_backtracking ? 1 : 0, config.convergence_iteration,
+        config.line_search_c1, config.line_search_c2,
+        config.cost_delta_threshold, config.cost_relative_threshold};
     const LbfgsStepPushConstants step_pc{
         P, M, D, K, config.lbfgs_stable_mode ? 1 : 0,
         config.lbfgs_use_geometric_scaling ? 1 : 0, config.lbfgs_scale_step ? 1 : 0,
@@ -1853,7 +1863,7 @@ class VulkanBackend final : public ComputeBackend {
     }
     const std::int32_t D = artifact_.num_dof;
     const std::int32_t L = artifact_.num_links;
-    if (batch_size <= 0 || L > 32 ||
+    if (batch_size <= 0 || L > TargetLimits::kMaxDynamicsLinks ||
         q.size() != static_cast<std::size_t>(batch_size) * D ||
         qd.size() != static_cast<std::size_t>(batch_size) * D ||
         qdd.size() != static_cast<std::size_t>(batch_size) * D) {
@@ -2278,7 +2288,7 @@ class VulkanBackend final : public ComputeBackend {
       std::string& err) override {
     const int L = artifact_.num_links;
     const int D = artifact_.num_dof;
-    if (batch_size <= 0 || L > 32 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+    if (batch_size <= 0 || L > TargetLimits::kMaxDynamicsLinks || q.size() != static_cast<std::size_t>(batch_size) * D ||
         artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
         artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
       err = "Vulkan compute_crba_forward: invalid dimensions or missing dynamics extension";
@@ -2316,7 +2326,7 @@ class VulkanBackend final : public ComputeBackend {
       std::string& err) override {
     const int L = artifact_.num_links;
     const int D = artifact_.num_dof;
-    if (batch_size <= 0 || L > 32 || q.size() != static_cast<std::size_t>(batch_size) * D ||
+    if (batch_size <= 0 || L > TargetLimits::kMaxDynamicsLinks || q.size() != static_cast<std::size_t>(batch_size) * D ||
         grad_mass_matrix.size() != static_cast<std::size_t>(batch_size) * D * D ||
         artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
         artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
@@ -2362,7 +2372,7 @@ class VulkanBackend final : public ComputeBackend {
     const int D = artifact_.num_dof;
     const std::size_t q_sz = static_cast<std::size_t>(batch_size) * D;
     const std::size_t c_sz = static_cast<std::size_t>(batch_size) * L * 20u;
-    if (batch_size <= 0 || L > 32 || q.size() != q_sz || qd.size() != q_sz ||
+    if (batch_size <= 0 || L > TargetLimits::kMaxDynamicsLinks || q.size() != q_sz || qd.size() != q_sz ||
         grad_tau.size() != q_sz || forward_cache.size() != c_sz ||
         artifact_.link_masses_com.size() != static_cast<std::size_t>(L) * 4u ||
         artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {

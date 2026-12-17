@@ -14,10 +14,9 @@
 namespace vkrobo {
 namespace {
 
-constexpr std::int32_t kTimingControls = 32;
+constexpr std::int32_t kTimingControls = kTimeOptControlCount;
 constexpr std::int32_t kTimingSpans = kTimingControls - 3;  // 29
 constexpr std::int32_t kTimingKnots = kTimingControls + 4;  // 36
-constexpr std::int32_t kLineSearchSteps = 8;
 
 // 6-point Gauss-Legendre nodes and weights mapped to [0, 1]
 constexpr double kGlNodes01[6] = {
@@ -166,7 +165,7 @@ void eval_spatial_path_1d(
 }
 
 // Banded Cholesky (32x32 symmetric positive definite, lower bandwidth 4: col in [row-3..row]).
-bool factor_banded4(const double H[32][4], std::int32_t fixed_controls, double L[32][4], double Dscale[32]) {
+bool factor_banded4(const double H[32][4], std::int32_t fixed_controls, double hessian_reg, double L[32][4], double Dscale[32]) {
   double Hs[32][4] = {};
   for (int i = 0; i < 32; ++i) {
     const double d = (i < fixed_controls) ? 1.0 : std::max(H[i][0], 1.0e-12);
@@ -180,7 +179,7 @@ bool factor_banded4(const double H[32][4], std::int32_t fixed_controls, double L
         Hs[i][off] = (i == j) ? 1.0 : 0.0;
       } else {
         Hs[i][off] = H[i][off] * Dscale[i] * Dscale[j];
-        if (off == 0) Hs[i][0] += 1.0e-6;
+        if (off == 0) Hs[i][0] += hessian_reg;
       }
     }
   }
@@ -356,8 +355,16 @@ TrajectoryTimeOpt::TrajectoryTimeOpt(
       config_.num_knots < 2 || config_.num_knots > 1024 ||
       config_.num_intervals < 1 || config_.max_iterations < 1 ||
       config_.sample_count < 1 || config_.sample_count > 1000000 ||
-      !(config_.limit_scale > 0.0f && config_.limit_scale <= 1.0f) ||
-      !(config_.jerk_limit_scale > 0.0f && config_.jerk_limit_scale <= 1.0f)) {
+      !(std::isfinite(config_.limit_scale) && config_.limit_scale > 0.0f && config_.limit_scale <= 1.0f) ||
+      !(std::isfinite(config_.jerk_limit_scale) && config_.jerk_limit_scale > 0.0f && config_.jerk_limit_scale <= 1.0f) ||
+      config_.line_search_steps < 1 || config_.sample_newton_iterations < 1 ||
+      !std::isfinite(config_.hessian_regularization) || config_.hessian_regularization < 0.0 ||
+      !std::isfinite(config_.stationary_tolerance) || config_.stationary_tolerance < 0.0f ||
+      !std::isfinite(config_.validation_tolerance) || config_.validation_tolerance < 0.0 ||
+      !std::isfinite(config_.init_bound_margin) || config_.init_bound_margin <= 0.0 || config_.init_bound_margin >= 0.5 ||
+      !std::isfinite(config_.initial_dual) || config_.initial_dual <= 0.0 ||
+      !std::isfinite(config_.fraction_to_boundary) || config_.fraction_to_boundary <= 0.0 || config_.fraction_to_boundary > 1.0 ||
+      !std::isfinite(config_.line_search_shrink) || config_.line_search_shrink <= 0.0 || config_.line_search_shrink >= 1.0) {
     throw std::invalid_argument("TrajectoryTimeOpt: invalid configuration");
   }
   dof_ = artifact_.num_dof;
@@ -530,7 +537,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         ok = false;
       }
       if (sv != 0.0f || sa != 0.0f || sj != 0.0f) is_static_start = false;
-      if (std::fabs(gp - sp) > 1.0e-7f) is_stationary = false;
+      if (std::fabs(gp - sp) > config_.stationary_tolerance) is_stationary = false;
 
       for (int i = 0; i < 4; ++i) {
         sc[i * D + j] = sp + c_vel[i] * sv * kdt + c_acc[i] * sa * kdt2 + c_jerk[i] * sj * kdt3;
@@ -538,7 +545,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       for (std::int32_t k = 0; k < K - 1; ++k) {
         const float kv = req.knots[(b * K + k) * D + j];
         if (!std::isfinite(kv)) ok = false;
-        if (std::fabs(kv - sp) > 1.0e-7f) is_stationary = false;
+        if (std::fabs(kv - sp) > config_.stationary_tolerance) is_stationary = false;
         sc[(4 + k) * D + j] = kv;
       }
       for (int i = 0; i < 3; ++i) {
@@ -675,12 +682,12 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       base = ref_speed[b];
       y0 = 1.0;
     } else if (config_.reference_timing) {
-      const double margin = 1.0e-4 * (hi - lo);
+      const double margin = config_.init_bound_margin * (hi - lo);
       base = std::min(std::max(ref_speed[b], std::max(lo + margin, 1.0e-12)), hi - margin);
       y0 = 1.0;
     } else {
       base = std::max(0.5 * (hi + lo), 1.0e-12);
-      y0 = (hi - 1.0e-4 * (hi - lo)) / base;
+      y0 = (hi - config_.init_bound_margin * (hi - lo)) / base;
     }
     if (!std::isfinite(base) || base <= 0.0 || !std::isfinite(y0) || y0 <= 0.0) {
       last_status_[b] = 1;
@@ -805,9 +812,9 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       continue;
     }
     double best_cost = eval_duration_cost(y);
-    std::vector<double> dual_rows(n_ineq_rows, 1.0e-4);
+    std::vector<double> dual_rows(n_ineq_rows, config_.initial_dual);
     double dual_pos[32];
-    for (int i = 0; i < 32; ++i) dual_pos[i] = 1.0e-4;
+    for (int i = 0; i < 32; ++i) dual_pos[i] = config_.initial_dual;
 
     // IPM iterations (Mehrotra Predictor-Corrector)
     for (std::int32_t iter = 0; iter < config_.max_iterations; ++iter) {
@@ -887,7 +894,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
 
       double L[32][4] = {};
       double Dscale[32] = {};
-      if (!factor_banded4(H, n_fixed, L, Dscale)) break;
+      if (!factor_banded4(H, n_fixed, config_.hessian_regularization, L, Dscale)) break;
 
       // Predictor solve: H dy_aff = -grad
       double neg_grad[32];
@@ -1070,8 +1077,8 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
           }
         }
       }
-      const double alpha_p0 = std::min(0.995 * ap_max, 1.0);
-      const double alpha_d = std::min(0.995 * ad_max, 1.0);
+      const double alpha_p0 = std::min(config_.fraction_to_boundary * ap_max, 1.0);
+      const double alpha_d = std::min(config_.fraction_to_boundary * ad_max, 1.0);
 
       // 8-step halving line search for strict feasibility
       bool accepted = false;
@@ -1079,13 +1086,14 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       double cand_sl_pos[32] = {};
       double cand_y[32] = {};
       double step = alpha_p0;
-      for (int ls = 0; ls < kLineSearchSteps; ++ls) {
+      const int ls_steps = std::max(1, config_.line_search_steps);
+      for (int ls = 0; ls < ls_steps; ++ls) {
         for (int i = 0; i < 32; ++i) cand_y[i] = y[i] + step * dy[i];
         if (eval_slacks(cand_y, cand_sl_rows, cand_sl_pos)) {
           accepted = true;
           break;
         }
-        step *= 0.5;
+        step *= config_.line_search_shrink;
       }
       if (!accepted) break;
 
@@ -1138,7 +1146,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         const double acc = qpp * x + 0.5 * qp * xp;
         const double jerk = sx * (qppp * x + 1.5 * qpp * xp + 0.5 * qp * xpp);
         const double tau = dyn_g[p * D + j] + 0.5 * dyn_a[p * D + j] * xp + dyn_b[p * D + j] * x;
-        const double tol = 2.0e-5;
+        const double tol = config_.validation_tolerance;
         const double tau_dyn = 0.5 * dyn_a[p * D + j] * xp + dyn_b[p * D + j] * x;
         const double tau_tol = (std::fabs(tau_dyn) > 0.0) ? (std::fabs(tau_dyn) * tol) : 0.0;
         if (!std::isfinite(vel) || !std::isfinite(acc) || !std::isfinite(jerk) || !std::isfinite(tau) ||
@@ -1284,7 +1292,8 @@ TrajectoryTimeOptSamples TrajectoryTimeOpt::sample(const float* times, std::int3
         s = s_lo + frac * (s_hi - s_lo);
 
         // 5 Newton iterations with 6-point Gauss-Legendre sub-cell integration
-        for (int it = 0; it < 5; ++it) {
+        const int newton_iters = std::max(1, config_.sample_newton_iterations);
+        for (int it = 0; it < newton_iters; ++it) {
           const double ds = s - s_lo;
           double t_cur = t_lo;
           if (ds > 0.0) {

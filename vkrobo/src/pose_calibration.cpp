@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -236,7 +237,9 @@ IcpOutcome run_point_to_plane_icp(
     Mat4 T,
     int max_iters,
     float max_dist,
-    float huber_delta) {
+    float huber_delta,
+    float icp_damping,
+    float icp_step_tolerance) {
   IcpOutcome out;
   out.T = T;
   const float max_dist_sq = max_dist * max_dist;
@@ -300,7 +303,7 @@ IcpOutcome run_point_to_plane_icp(
     for (int r = 0; r < 6; ++r) {
       rhs[r] = -Jtr[r];
       for (int c = 0; c < 6; ++c) A[r][c] = JtJ[r][c];
-      A[r][r] += 1.0e-4 * std::max(JtJ[r][r], 1.0e-6);
+      A[r][r] += static_cast<double>(icp_damping) * std::max(JtJ[r][r], 1.0e-6);
     }
     if (!solve_6x6(A, rhs, dx)) break;
     T = mul_mat4(exp_se3(dx), T);
@@ -308,7 +311,7 @@ IcpOutcome run_point_to_plane_icp(
 
     double sn = 0.0;
     for (int r = 0; r < 6; ++r) sn += dx[r] * dx[r];
-    if (std::sqrt(sn) < 1.0e-5) break;
+    if (std::sqrt(sn) < static_cast<double>(icp_step_tolerance)) break;
   }
   return out;
 }
@@ -335,7 +338,16 @@ std::vector<std::array<float, 4>> generate_so3_hypotheses(int count) {
 }  // namespace
 
 PoseCalibration::PoseCalibration(PoseCalibrationConfig config, ComputeBackend* backend)
-    : config_(config), backend_(backend) {}
+    : config_(config), backend_(backend) {
+  if (!std::isfinite(config_.icp_damping) || config_.icp_damping < 0.0f ||
+      !std::isfinite(config_.icp_step_tolerance) || config_.icp_step_tolerance < 0.0f ||
+      !std::isfinite(config_.surface_lambda_initial) || config_.surface_lambda_initial <= 0.0f ||
+      !std::isfinite(config_.surface_lambda_factor) || config_.surface_lambda_factor <= 1.0f ||
+      !std::isfinite(config_.surface_lambda_min) || config_.surface_lambda_min <= 0.0f ||
+      !std::isfinite(config_.surface_lambda_max) || config_.surface_lambda_min > config_.surface_lambda_max) {
+    throw std::invalid_argument("PoseCalibration: invalid solver damping/tolerance config");
+  }
+}
 
 PoseCalibrationResult PoseCalibration::detect(
     const CalibrationMesh& mesh,
@@ -387,7 +399,8 @@ PoseCalibrationResult PoseCalibration::detect(
     best_coarse = run_point_to_plane_icp(
         coarse_model_pts, coarse_model_norms, coarse_obs,
         *camera_from_base_seed, config_.coarse_iterations,
-        config_.coarse_distance, config_.icp_huber_delta);
+        config_.coarse_distance, config_.icp_huber_delta,
+        config_.icp_damping, config_.icp_step_tolerance);
     best_hyp = 0;
   } else {
     const Point c_model = centroid(coarse_model_pts);
@@ -402,7 +415,8 @@ PoseCalibrationResult PoseCalibration::detect(
       R0[11] = c_obs[2] - rc[2];
       const IcpOutcome cand = run_point_to_plane_icp(
           coarse_model_pts, coarse_model_norms, coarse_obs,
-          R0, config_.coarse_iterations, config_.coarse_distance, config_.icp_huber_delta);
+          R0, config_.coarse_iterations, config_.coarse_distance, config_.icp_huber_delta,
+          config_.icp_damping, config_.icp_step_tolerance);
       const float score = (cand.valid_ratio >= config_.minimum_valid_ratio)
                               ? cand.mean_dist
                               : (cand.mean_dist + 10.0f);
@@ -418,7 +432,8 @@ PoseCalibrationResult PoseCalibration::detect(
   const IcpOutcome fine = run_point_to_plane_icp(
       fine_model_pts, fine_model_norms, fine_obs,
       best_coarse.T, config_.fine_iterations,
-      config_.fine_distance, config_.icp_huber_delta);
+      config_.fine_distance, config_.icp_huber_delta,
+      config_.icp_damping, config_.icp_step_tolerance);
 
   res.camera_from_base = fine.T;
   res.icp_mean_distance = fine.mean_dist;
@@ -526,7 +541,8 @@ PoseCalibrationResult PoseCalibration::detect(
     float cur_err = 0.0f;
     int cur_valid = 0;
     if (eval_mesh_lm(T, JtJ, Jtr, cur_err, cur_valid) && cur_valid >= 6) {
-      float lambda = 1.0e-3f;
+      float lambda = config_.surface_lambda_initial;
+      const float lam_factor = (config_.surface_lambda_factor > 1.0f) ? config_.surface_lambda_factor : 10.0f;
       for (int iter = 0; iter < config_.surface_iterations; ++iter) {
         res.surface_iterations = iter + 1;
         double A[6][6], rhs[6], dx[6];
@@ -536,7 +552,7 @@ PoseCalibrationResult PoseCalibration::detect(
           A[r][r] += static_cast<double>(lambda) * std::max(JtJ[r][r], 1.0e-6);
         }
         if (!solve_6x6(A, rhs, dx)) {
-          lambda = std::min(lambda * 10.0f, 1.0e7f);
+          lambda = std::min(lambda * lam_factor, config_.surface_lambda_max);
           continue;
         }
         const Mat4 cand_T = mul_mat4(exp_se3(dx), T);
@@ -550,9 +566,9 @@ PoseCalibrationResult PoseCalibration::detect(
           cur_valid = cand_valid;
           std::memcpy(JtJ, cand_JtJ, sizeof(JtJ));
           std::memcpy(Jtr, cand_Jtr, sizeof(Jtr));
-          lambda = std::max(lambda * 0.1f, 1.0e-7f);
+          lambda = std::max(lambda / lam_factor, config_.surface_lambda_min);
         } else {
-          lambda = std::min(lambda * 10.0f, 1.0e7f);
+          lambda = std::min(lambda * lam_factor, config_.surface_lambda_max);
         }
       }
       res.camera_from_base = T;

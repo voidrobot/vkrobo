@@ -12,6 +12,9 @@
 
 namespace vkrobo {
 
+// Matches upstream TIMEOPT_CONTROL_COUNT (trajectory_timeopt.h:19).
+inline constexpr std::int32_t kTimeOptControlCount = 32;
+
 struct TrajectoryTimeOptConfig {
   std::int32_t num_seeds = 4;
   std::int32_t num_knots = 16;          // [2, 1024]
@@ -21,6 +24,17 @@ struct TrajectoryTimeOptConfig {
   float limit_scale = 0.95f;            // (0, 1]
   float jerk_limit_scale = 0.95f;       // (0, 1]
   bool reference_timing = true;
+
+  // IPM solver & sampling tuning parameters.
+  std::int32_t line_search_steps = 8;
+  double hessian_regularization = 1.0e-6;
+  float stationary_tolerance = 1.0e-7f;
+  double validation_tolerance = 2.0e-5;
+  double init_bound_margin = 1.0e-4;
+  double initial_dual = 1.0e-4;
+  double fraction_to_boundary = 0.995;
+  double line_search_shrink = 0.5;
+  std::int32_t sample_newton_iterations = 5;
 };
 
 struct TrajectoryTimeOptRequest {

@@ -7,6 +7,7 @@
 #include <limits>
 #include <queue>
 #include <random>
+#include <stdexcept>
 
 #include "vkrobo/compute_backend.h"
 
@@ -418,7 +419,16 @@ SupportPolygonResult SupportPolygon2D::evaluate(
 
 // --- 5. PrmGraphPlanner ---
 PrmGraphPlanner::PrmGraphPlanner(const RobotArtifact& artifact, ComputeBackend& backend, PrmConfig config)
-    : artifact_(artifact), backend_(backend), cfg_(config) {}
+    : artifact_(artifact), backend_(backend), cfg_(config) {
+  if (!std::isfinite(cfg_.collision_tolerance) || cfg_.collision_tolerance < 0.0f ||
+      !std::isfinite(cfg_.collision_eta) || cfg_.collision_eta < 0.0f ||
+      !std::isfinite(cfg_.edge_check_step) || cfg_.edge_check_step <= 0.0f ||
+      !std::isfinite(cfg_.max_edge_length) || cfg_.max_edge_length <= 0.0f ||
+      cfg_.num_roadmap_nodes <= 0 || cfg_.k_neighbors <= 0 ||
+      cfg_.max_sampling_attempt_multiplier <= 0 || cfg_.query_neighbor_multiplier <= 0) {
+    throw std::invalid_argument("PrmGraphPlanner: invalid PrmConfig parameters");
+  }
+}
 
 bool PrmGraphPlanner::is_state_valid(const std::vector<float>& q, const SceneRuntime& scene) const {
   KinematicsOutput ko;
@@ -429,11 +439,11 @@ bool PrmGraphPlanner::is_state_valid(const std::vector<float>& q, const SceneRun
   std::string err;
   if (!backend_.compute_kinematics(q, 1, ko, err)) return false;
   if (!backend_.compute_self_collision(ko.robot_spheres, 1, 1.0f, SelfCollisionMode::kMax, sco, err)) return false;
-  if (!sco.distances.empty() && sco.distances[0] > 1.0e-5f) return false;
+  if (!sco.distances.empty() && !(sco.distances[0] <= cfg_.collision_tolerance)) return false;
   if (!backend_.compute_scene_collision(ko.robot_spheres, 1, scene, 1.0f, cfg_.collision_eta, sopts, wco, err)) {
     return false;
   }
-  return wco.distances.empty() || wco.distances[0] <= 1.0e-5f;
+  return wco.distances.empty() || wco.distances[0] <= cfg_.collision_tolerance;
 }
 
 bool PrmGraphPlanner::is_edge_valid(
@@ -444,7 +454,13 @@ bool PrmGraphPlanner::is_edge_valid(
   float dist = 0.0f;
   for (int d = 0; d < D; ++d) dist += (qb[d] - qa[d]) * (qb[d] - qa[d]);
   dist = std::sqrt(dist);
-  const int steps = std::max(2, static_cast<int>(std::ceil(dist / std::max(cfg_.edge_check_step, 1.0e-3f))));
+  const float step_sz = (std::isfinite(cfg_.edge_check_step) && cfg_.edge_check_step > 1.0e-3f)
+                            ? cfg_.edge_check_step
+                            : 1.0e-3f;
+  const double raw_steps = std::ceil(static_cast<double>(dist) / static_cast<double>(step_sz));
+  const int steps = (!std::isfinite(raw_steps) || raw_steps >= 10000.0)
+                        ? 10000
+                        : std::max(2, static_cast<int>(raw_steps));
   std::vector<float> q_batch(static_cast<std::size_t>((steps - 1) * D));
   for (int s = 1; s < steps; ++s) {
     const float t = static_cast<float>(s) / static_cast<float>(steps);
@@ -459,11 +475,11 @@ bool PrmGraphPlanner::is_edge_valid(
   const int B = steps - 1;
   if (!backend_.compute_kinematics(q_batch, B, ko, err)) return false;
   if (!backend_.compute_self_collision(ko.robot_spheres, B, 1.0f, SelfCollisionMode::kMax, sco, err)) return false;
-  for (float v : sco.distances) if (v > 1.0e-5f) return false;
+  for (float v : sco.distances) if (!(v <= cfg_.collision_tolerance)) return false;
   if (!backend_.compute_scene_collision(ko.robot_spheres, B, scene, 1.0f, cfg_.collision_eta, sopts, wco, err)) {
     return false;
   }
-  for (float v : wco.distances) if (v > 1.0e-5f) return false;
+  for (float v : wco.distances) if (!(v <= cfg_.collision_tolerance)) return false;
   return true;
 }
 
@@ -478,9 +494,11 @@ bool PrmGraphPlanner::build_roadmap(const SceneRuntime& scene, std::string& erro
   std::mt19937 rng(cfg_.seed);
   std::uniform_real_distribution<float> uni(0.0f, 1.0f);
 
-  const int max_attempts = cfg_.num_roadmap_nodes * 6;
+  const std::int64_t max_attempts =
+      static_cast<std::int64_t>(std::max<std::int32_t>(0, cfg_.num_roadmap_nodes)) *
+      static_cast<std::int64_t>(std::max<std::int32_t>(1, cfg_.max_sampling_attempt_multiplier));
   std::vector<float> cand(static_cast<std::size_t>(D));
-  for (int att = 0; att < max_attempts && static_cast<int>(nodes_.size()) < cfg_.num_roadmap_nodes; ++att) {
+  for (std::int64_t att = 0; att < max_attempts && static_cast<int>(nodes_.size()) < cfg_.num_roadmap_nodes; ++att) {
     for (int d = 0; d < D; ++d) {
       const float lo = artifact_.joint_position_bounds[d];
       const float hi = artifact_.joint_position_bounds[D + d];
@@ -556,7 +574,12 @@ PrmPlanResult PrmGraphPlanner::query(
     std::vector<std::pair<float, int>> nbrs;
     for (int i = 0; i < N; ++i) nbrs.push_back({l2(q, nodes_[i]), i});
     std::sort(nbrs.begin(), nbrs.end());
-    const int lim = std::min(cfg_.k_neighbors * 2, N);
+    const std::int64_t lim64 =
+        std::min<std::int64_t>(
+            static_cast<std::int64_t>(std::max<std::int32_t>(0, cfg_.k_neighbors)) *
+                static_cast<std::int64_t>(std::max<std::int32_t>(1, cfg_.query_neighbor_multiplier)),
+            static_cast<std::int64_t>(N));
+    const int lim = static_cast<int>(lim64);
     for (int k = 0; k < lim; ++k) {
       if (is_edge_valid(q, nodes_[nbrs[k].second], scene)) {
         graph[qid].push_back({nbrs[k].second, nbrs[k].first});

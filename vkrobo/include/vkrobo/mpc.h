@@ -32,6 +32,28 @@ struct MpcConfig {
   std::int32_t interpolation_buffer_size = 2000;
   // Optional path to mpc_cost_weights.f32; empty uses lbfgs_mpc.yml defaults.
   std::string weights_file;
+
+  // Timing & validation overrides.
+  float minimum_dt = 0.001f;
+  float validation_interpolation_dt = 0.004f;
+  float max_sphere_step_scale = 2.0f;
+
+  // L-BFGS & line search hyperparameters (defaults match lbfgs_mpc.yml).
+  std::int32_t lbfgs_history_m = 27;
+  float lbfgs_epsilon = 0.01f;
+  float lbfgs_initial_step_scale = 0.01f;
+  float lbfgs_step_scale = 0.98f;
+  float lbfgs_step_max_min = 0.05f;
+  bool lbfgs_stable_mode = true;
+  bool lbfgs_use_geometric_scaling = true;
+  bool lbfgs_scale_step = true;
+  LineSearchMode line_search_mode = LineSearchMode::kApproxWolfe;
+  float line_search_c1 = 1.0e-3f;
+  float line_search_c2 = 0.98f;
+  std::vector<float> line_search_scales{0.01f, 0.1f, 0.5f, 1.0f};
+  std::int32_t convergence_iteration = 0;
+  float cost_delta_threshold = 0.0f;
+  float cost_relative_threshold = 0.0f;
 };
 
 // Matches upstream mpc.h:33-41

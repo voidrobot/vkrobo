@@ -160,7 +160,16 @@ struct InverseKinematicsConfig {
   bool line_search_backtracking = false;
   float line_search_c1 = 1.0e-5f;
   float line_search_c2 = 0.9f;
+  std::int32_t convergence_iteration = 10;
+  float cost_delta_threshold = 0.0f;
+  float cost_relative_threshold = 0.0f;
   std::vector<float> line_search_scales = {0.1f, 0.5f, 1.0f};
+
+  // Halton seed pool size (matches IkManifest::num_seed_samples).
+  std::int32_t num_seed_samples = 256;
+  // Optional per-DOF weights [num_dof]; empty uses uniform 1.0f.
+  std::vector<float> cspace_target_dof_weight;
+  std::vector<float> cspace_rank_dof_weight;
 
   // Ranking weights
   float position_rank_weight = 200.0f;
@@ -239,7 +248,7 @@ class InverseKinematics final {
   ComputeBackend& backend_;
   InverseKinematicsConfig config_;
   const SceneRuntime* default_scene_ = nullptr;
-  std::vector<float> halton_template_seeds_;  // [kHaltonTemplateCount * num_dof]
+  std::vector<float> halton_template_seeds_;  // [num_seed_samples * num_dof]
 };
 
 }  // namespace vkrobo

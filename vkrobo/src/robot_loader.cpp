@@ -309,6 +309,22 @@ bool load_robot_from_urdf(
     const UrdfLoadOptions& options,
     RobotArtifact& out,
     std::string& error_out) {
+  if (!std::isfinite(options.default_joint_lower) || !std::isfinite(options.default_joint_upper) ||
+      options.default_joint_lower > options.default_joint_upper ||
+      !std::isfinite(options.default_velocity_limit) || options.default_velocity_limit <= 0.0f ||
+      !std::isfinite(options.default_acceleration_limit) || options.default_acceleration_limit <= 0.0f ||
+      !std::isfinite(options.default_jerk_limit) || options.default_jerk_limit <= 0.0f ||
+      !std::isfinite(options.default_effort_limit) || options.default_effort_limit <= 0.0f ||
+      !std::isfinite(options.placeholder_sphere_radius) || options.placeholder_sphere_radius <= 0.0f) {
+    error_out = "load_robot_from_urdf: invalid UrdfLoadOptions fallback limits";
+    return false;
+  }
+  for (float g : options.gravity) {
+    if (!std::isfinite(g)) {
+      error_out = "load_robot_from_urdf: non-finite gravity in UrdfLoadOptions";
+      return false;
+    }
+  }
   std::ifstream ifs(urdf_path);
   if (!ifs) {
     error_out = "load_robot_from_urdf: failed to open " + urdf_path;
@@ -444,6 +460,10 @@ bool load_robot_from_urdf(
     const std::string open_tag = xml.substr(pos, tag_end - pos + 1);
     const std::string body = xml.substr(tag_end + 1, close_pos - tag_end - 1);
     ParsedJoint j;
+    j.lower = options.default_joint_lower;
+    j.upper = options.default_joint_upper;
+    j.velocity = options.default_velocity_limit;
+    j.effort = options.default_effort_limit;
     j.name = extract_attr(open_tag, "name");
     j.type = extract_attr(open_tag, "type");
     auto find_tag = [&](const std::string& tname) -> std::string {
@@ -461,10 +481,10 @@ bool load_robot_from_urdf(
     if (!ax.empty()) j.axis = parse_vec3(extract_attr(ax, "xyz"), {1, 0, 0});
     const std::string lim = find_tag("limit");
     if (!lim.empty()) {
-      j.lower = parse_float(extract_attr(lim, "lower"), -3.14159265f);
-      j.upper = parse_float(extract_attr(lim, "upper"), 3.14159265f);
-      j.velocity = parse_float(extract_attr(lim, "velocity"), 2.0f);
-      j.effort = parse_float(extract_attr(lim, "effort"), 100.0f);
+      j.lower = parse_float(extract_attr(lim, "lower"), options.default_joint_lower);
+      j.upper = parse_float(extract_attr(lim, "upper"), options.default_joint_upper);
+      j.velocity = parse_float(extract_attr(lim, "velocity"), options.default_velocity_limit);
+      j.effort = parse_float(extract_attr(lim, "effort"), options.default_effort_limit);
     }
     const std::string mim = find_tag("mimic");
     if (!mim.empty()) {
@@ -552,7 +572,7 @@ bool load_robot_from_urdf(
   out.joint_offset_map.assign(static_cast<std::size_t>(L) * 2u, 0.0f);
   out.link_masses_com.assign(static_cast<std::size_t>(L) * 4u, 0.0f);
   out.link_inertias.assign(static_cast<std::size_t>(L) * 8u, 0.0f);
-  out.gravity = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 9.81f};
+  out.gravity.assign(options.gravity.begin(), options.gravity.end());
 
   for (int l = 0; l < L; ++l) {
     const std::string& lname = ordered_links[l];
@@ -637,10 +657,10 @@ bool load_robot_from_urdf(
     out.joint_position_bounds[D + d] = j->upper;
     out.joint_velocity_bounds[d] = -j->velocity;
     out.joint_velocity_bounds[D + d] = j->velocity;
-    out.joint_acceleration_bounds[d] = -10.0f;
-    out.joint_acceleration_bounds[D + d] = 10.0f;
-    out.joint_jerk_bounds[d] = -100.0f;
-    out.joint_jerk_bounds[D + d] = 100.0f;
+    out.joint_acceleration_bounds[d] = -options.default_acceleration_limit;
+    out.joint_acceleration_bounds[D + d] = options.default_acceleration_limit;
+    out.joint_jerk_bounds[d] = -options.default_jerk_limit;
+    out.joint_jerk_bounds[D + d] = options.default_jerk_limit;
     out.joint_effort_bounds[d] = -j->effort;
     out.joint_effort_bounds[D + d] = j->effort;
     out.default_joint_position[d] = 0.5f * (j->lower + j->upper);
@@ -664,7 +684,7 @@ bool load_robot_from_urdf(
   // Minimal 1-sphere placeholder if no spheres parsed from XRDF/YAML
   out.num_spheres = 1;
   out.link_sphere_map = {out.tool_frame_map[0]};
-  out.link_spheres = {0.0f, 0.0f, 0.0f, 0.05f};
+  out.link_spheres = {0.0f, 0.0f, 0.0f, options.placeholder_sphere_radius};
   out.num_self_collision_pairs = 0;
   out.self_collision_offsets = {0.0f};
   out.self_collision_pairs.clear();

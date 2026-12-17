@@ -17,7 +17,6 @@ namespace vkrobo {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
-constexpr std::int32_t kMaxWaypoints = 256;
 
 // Arc-length polyline resampling (matches kernels/motion.py:42-100).
 void resample_rrt_path(
@@ -116,7 +115,7 @@ void zero_phase_output(const GraspPhaseOutput& out, std::int32_t num_knots, std:
     std::fill_n(out.spatial_controls, static_cast<std::size_t>(num_knots + 6) * num_dof, 0.0f);
   }
   if (out.timing_controls != nullptr) {
-    std::fill_n(out.timing_controls, 32u, 0.0f);
+    std::fill_n(out.timing_controls, static_cast<std::size_t>(kTimeOptControlCount), 0.0f);
   }
   if (out.timeopt_duration != nullptr) *out.timeopt_duration = 0.0f;
 }
@@ -166,10 +165,10 @@ MotionPlanner::MotionPlanner(
       model_, backend_, config_.trajectory_optimization, scene_);
 
   const auto to_info = trajopt_->info();
-  TrajectorySeedFitterConfig sf_cfg{};
+  TrajectorySeedFitterConfig sf_cfg = config_.seed_fitter;
   sf_cfg.num_seeds = config_.trajectory_optimization.num_seeds;
   sf_cfg.num_knots = to_info.num_knots;
-  sf_cfg.degree = 3;
+  sf_cfg.degree = to_info.spline_layout.degree;
   sf_cfg.interpolation_steps = config_.trajectory_optimization.interpolation_steps;
   sf_cfg.trajectory_dt = config_.trajectory_optimization.trajectory_dt;
   seed_fitter_ = std::make_unique<TrajectorySeedFitter>(model_->artifact(), backend_, sf_cfg);
@@ -647,7 +646,7 @@ bool MotionPlanner::plan_pose_waypoints(
     error_out = "MotionPlanner::plan_pose_waypoints: requires attempt_direct_trajectory_optimization";
     return false;
   }
-  const std::int32_t max_wp = std::min(kMaxWaypoints, info_.spline_layout.reference_intervals);
+  const std::int32_t max_wp = std::min(std::max<std::int32_t>(1, config_.max_waypoints), info_.spline_layout.reference_intervals);
   if (request.num_waypoints < 1 || request.num_waypoints > max_wp ||
       request.positions == nullptr || request.quaternions == nullptr ||
       request.motion.current_position == nullptr || request.outer_iterations <= 0) {
@@ -770,11 +769,11 @@ bool MotionPlanner::plan_linear_phase(
   wp.motion.rrt_iterations = out.rrt_iterations;
   wp.motion.selected_seed = out.selected_seed;
   wp.motion.planning_attempts = out.planning_attempts;
-  wp.motion.max_attempts = 20;
-  wp.motion.enable_graph_attempt = 20;
+  wp.motion.max_attempts = std::max<std::int32_t>(1, config_.linear_phase_max_attempts);
+  wp.motion.enable_graph_attempt = std::max<std::int32_t>(1, config_.linear_phase_max_attempts);
   wp.motion.finetune_attempts = finetune_attempts;
   wp.motion.finetune_dt_scale = config_.trajectory_optimization.finetune_dt_scale;
-  wp.motion.outer_iterations = 1;
+  wp.motion.outer_iterations = std::max<std::int32_t>(1, config_.linear_phase_outer_iterations);
   wp.positions = goal_tool_pos;
   wp.quaternions = goal_tool_quat;
   wp.num_waypoints = 1;
@@ -783,7 +782,7 @@ bool MotionPlanner::plan_linear_phase(
   wp.final_position_tolerance = config_.trajectory_optimization.position_tolerance;
   wp.final_orientation_tolerance = config_.trajectory_optimization.orientation_tolerance;
   wp.track_orientation = true;
-  wp.outer_iterations = 1;
+  wp.outer_iterations = std::max<std::int32_t>(1, config_.linear_phase_outer_iterations);
 
   if (!plan_pose_impl(wp.motion, &wp, &ref_pos, &ref_quat, error_out)) return false;
   if (*out.success != 0u) {
@@ -1004,7 +1003,7 @@ GraspPlanningStatus MotionPlanner::plan_grasp(
     sel_req.used_rrt = &tmp_rrt;
     sel_req.rrt_iterations = &tmp_rrt_it;
     sel_req.selected_seed = &tmp_sel;
-    sel_req.finetune_attempts = 1;
+    sel_req.finetune_attempts = config_.trajectory_optimization.finetune_attempts;
     sel_req.allow_rrt = true;
     if (!plan_impl(sel_req, /*activate_repaired_seeds=*/true, error_out) ||
         tmp_ok == 0u || tmp_sel < 0 || tmp_sel >= S) {

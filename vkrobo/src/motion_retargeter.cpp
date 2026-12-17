@@ -17,6 +17,9 @@ MotionRetargeter::MotionRetargeter(
     : artifact_(artifact), backend_(backend), config_(config), scene_(scene) {
   if (config_.num_seeds_global <= 0 || config_.num_seeds_local <= 0 ||
       !std::isfinite(config_.optimization_dt) || config_.optimization_dt <= 0.0f ||
+      !std::isfinite(config_.mpc_max_trajectory_dt) || config_.mpc_max_trajectory_dt <= 0.0f ||
+      !std::isfinite(config_.local_ik_cspace_weight) || config_.local_ik_cspace_weight < 0.0f ||
+      config_.mpc_num_seeds <= 0 ||
       config_.steps_per_target <= 0) {
     throw std::invalid_argument("MotionRetargeter: invalid configuration");
   }
@@ -38,19 +41,20 @@ MotionRetargeter::MotionRetargeter(
   lcfg.orientation_tolerance = config_.orientation_tolerance;
   lcfg.collision_activation_distance = config_.collision_activation_distance;
   lcfg.check_self_collision = config_.self_collision_check;
-  lcfg.cspace_target_weight = 0.0f;
+  lcfg.cspace_target_weight = config_.local_ik_cspace_weight;
   local_ik_ = std::make_unique<InverseKinematics>(shared_model, backend_, lcfg, scene_);
 
   if (config_.use_mpc) {
+    const float mpc_dt = std::min(config_.optimization_dt, config_.mpc_max_trajectory_dt);
     MotionPlanningConfig mpc_plan_cfg;
-    mpc_plan_cfg.trajectory_optimization.num_seeds = 4;
+    mpc_plan_cfg.trajectory_optimization.num_seeds = std::max<std::int32_t>(1, config_.mpc_num_seeds);
     mpc_plan_cfg.trajectory_optimization.finetune_attempts = 0;
     mpc_plan_cfg.trajectory_optimization.enable_timeopt = false;
-    mpc_plan_cfg.trajectory_optimization.trajectory_dt = std::min(config_.optimization_dt, 0.025f);
+    mpc_plan_cfg.trajectory_optimization.trajectory_dt = mpc_dt;
     planner_ = std::make_unique<MotionPlanner>(artifact_, backend_, mpc_plan_cfg, scene_);
 
     MpcConfig mcfg;
-    mcfg.trajectory_dt = std::min(config_.optimization_dt, 0.025f);
+    mcfg.trajectory_dt = mpc_dt;
     mcfg.collision_activation_distance = config_.collision_activation_distance;
     mpc_ = std::make_unique<MpcController>(*planner_, mcfg);
   }

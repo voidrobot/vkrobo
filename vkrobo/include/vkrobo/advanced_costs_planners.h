@@ -133,6 +133,9 @@ struct PrmConfig {
   float max_edge_length = 2.0f;
   float edge_check_step = 0.1f;
   float collision_eta = 0.01f;
+  float collision_tolerance = 1.0e-5f;
+  std::int32_t max_sampling_attempt_multiplier = 6;
+  std::int32_t query_neighbor_multiplier = 2;
   std::uint32_t seed = 2026u;
 };
 

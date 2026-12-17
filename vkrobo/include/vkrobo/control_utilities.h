@@ -185,6 +185,8 @@ struct MorphItConfig {
   float radius_threshold_ratio = 0.01f;
   float coverage_threshold_ratio = 0.05f;
   uint32_t max_spheres = 0;  // 0 -> max(num_spheres, 300)
+  float temperature_ratio = 0.01f;
+  uint32_t interior_sample_max_attempts = 4;
 
   bool use_clip_plane = false;
   std::array<float, 3> clip_plane_normal = {0.0f, 0.0f, 1.0f};

@@ -527,8 +527,11 @@ MorphItResult morphit_sphere_fit(
   if (mesh_extent < 1e-8f) {
     return result;
   }
+  if (!std::isfinite(cfg.temperature_ratio) || cfg.temperature_ratio <= 0.0f) {
+    throw std::invalid_argument("morphit_sphere_fit: temperature_ratio must be finite > 0");
+  }
   const float mesh_extent_sq = mesh_extent * mesh_extent;
-  const float temperature = mesh_extent * 0.01f;
+  const float temperature = mesh_extent * cfg.temperature_ratio;
   const float radius_threshold = cfg.radius_threshold_ratio * mesh_extent;
   const float coverage_threshold = cfg.coverage_threshold_ratio * mesh_extent;
   const uint32_t max_spheres =
@@ -544,7 +547,8 @@ MorphItResult morphit_sphere_fit(
 
   const uint32_t batch_cand = target_inside * 4;
   std::vector<float> cand_xyz(static_cast<size_t>(batch_cand) * 3);
-  for (uint32_t attempt = 0; attempt < 4 && inside_samples.size() < target_inside; ++attempt) {
+  const uint32_t max_attempts = std::max<uint32_t>(1, cfg.interior_sample_max_attempts);
+  for (uint32_t attempt = 0; attempt < max_attempts && inside_samples.size() < target_inside; ++attempt) {
     for (uint32_t i = 0; i < batch_cand; ++i) {
       cand_xyz[3 * i + 0] = bmin[0] + u01(rng) * dx;
       cand_xyz[3 * i + 1] = bmin[1] + u01(rng) * dy;

@@ -58,7 +58,14 @@ void scale_to_limit_per_row(
 
 }  // namespace
 
-JointServoLimits JointServoLimits::from_artifact(const RobotArtifact& artifact) {
+JointServoLimits JointServoLimits::from_artifact(
+    const RobotArtifact& artifact,
+    float default_max_acceleration,
+    float default_max_jerk) {
+  if (!std::isfinite(default_max_acceleration) || default_max_acceleration <= 0.0f ||
+      !std::isfinite(default_max_jerk) || default_max_jerk <= 0.0f) {
+    throw std::invalid_argument("JointServoLimits::from_artifact: fallback accel/jerk limits must be finite > 0");
+  }
   const std::int32_t D = artifact.num_dof;
   if (D <= 0 ||
       artifact.joint_position_bounds.size() != static_cast<std::size_t>(2 * D) ||
@@ -75,15 +82,15 @@ JointServoLimits JointServoLimits::from_artifact(const RobotArtifact& artifact) 
     lim.acceleration_lower.assign(artifact.joint_acceleration_bounds.begin(), artifact.joint_acceleration_bounds.begin() + D);
     lim.acceleration_upper.assign(artifact.joint_acceleration_bounds.begin() + D, artifact.joint_acceleration_bounds.end());
   } else {
-    lim.acceleration_lower.assign(static_cast<std::size_t>(D), -15.0f);
-    lim.acceleration_upper.assign(static_cast<std::size_t>(D), 15.0f);
+    lim.acceleration_lower.assign(static_cast<std::size_t>(D), -default_max_acceleration);
+    lim.acceleration_upper.assign(static_cast<std::size_t>(D), default_max_acceleration);
   }
   if (artifact.joint_jerk_bounds.size() == static_cast<std::size_t>(2 * D)) {
     lim.jerk_lower.assign(artifact.joint_jerk_bounds.begin(), artifact.joint_jerk_bounds.begin() + D);
     lim.jerk_upper.assign(artifact.joint_jerk_bounds.begin() + D, artifact.joint_jerk_bounds.end());
   } else {
-    lim.jerk_lower.assign(static_cast<std::size_t>(D), -500.0f);
-    lim.jerk_upper.assign(static_cast<std::size_t>(D), 500.0f);
+    lim.jerk_lower.assign(static_cast<std::size_t>(D), -default_max_jerk);
+    lim.jerk_upper.assign(static_cast<std::size_t>(D), default_max_jerk);
   }
   return lim;
 }

@@ -34,7 +34,7 @@ using ValueGradFn = std::function<bool(
 // --- 1. STOMP Particle Processor (processor_stomp.py parity) ---
 class StompParticleProcessor {
  public:
-  StompParticleProcessor(std::int32_t horizon, std::int32_t action_dim);
+  StompParticleProcessor(std::int32_t horizon, std::int32_t action_dim, double regularization = 1.0e-4);
 
   // Transform Gaussian samples [batch * horizon * action_dim] in-place into smooth STOMP trajectories.
   bool process_samples(std::vector<float>& samples, std::int32_t batch_size, std::string& error_out) const;

@@ -3,6 +3,7 @@
 // Ported 1:1 from cuRobo v0.9.0 rrt_runtime.cpp, kernel_rrt_runtime.py,
 // rrt_tree_kernel.py, and rrt_path_shortcut.py.
 #include "vkrobo/rrt.h"
+#include "vkrobo/halton_utils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,31 +17,8 @@ namespace vkrobo {
 
 namespace {
 
+// Matches upstream rrt_runtime.cpp:28 (MAX_RRT_PLANS = 128).
 constexpr std::int32_t kMaxRrtPlans = 128;
-constexpr std::int32_t kSamplesPerIteration = 24;
-constexpr std::int32_t kMaxNodesPerTree = 1024;
-constexpr std::int32_t kMaxPathNodes = 1024;
-constexpr std::int32_t kFixedSteerSteps = 64;
-constexpr std::int32_t kDirectSteerSteps = 256;
-constexpr std::int32_t kShortcutPathCapacity = 16;
-constexpr std::int32_t kShortcutStateCapacityPerPlan = 2048;
-constexpr float kCspaceResolution = 0.02f;
-constexpr float kMaxExtensionDistance = static_cast<float>(kFixedSteerSteps - 2) * kCspaceResolution;
-constexpr float kSimilarityThreshold = 1.0e-4f;
-
-constexpr int kSmallPrimes[16] = {2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53};
-
-float halton_radical_inverse(int index, int base) noexcept {
-  float f = 1.0f;
-  float r = 0.0f;
-  int i = index;
-  while (i > 0) {
-    f /= static_cast<float>(base);
-    r += f * static_cast<float>(i % base);
-    i /= base;
-  }
-  return r;
-}
 
 bool scene_has_obstacles(const SceneRuntime* scene) noexcept {
   if (scene == nullptr) return false;
@@ -94,10 +72,59 @@ void RrtPlanner::init_sampler_and_validate() {
   if (config_.max_plans <= 0 || config_.max_plans > kMaxRrtPlans) {
     throw std::invalid_argument("RrtPlanner: max_plans must be in [1, 128]");
   }
+  if (config_.samples_per_iteration <= 0 || config_.samples_per_iteration > 256) {
+    throw std::invalid_argument("RrtPlanner: samples_per_iteration must be in [1, 256]");
+  }
+  if (config_.max_nodes_per_tree < 2) {
+    throw std::invalid_argument("RrtPlanner: max_nodes_per_tree must be >= 2");
+  }
+  if (config_.max_path_nodes < 2) {
+    throw std::invalid_argument("RrtPlanner: max_path_nodes must be >= 2");
+  }
+  if (config_.fixed_steer_steps < 3) {
+    throw std::invalid_argument("RrtPlanner: fixed_steer_steps must be >= 3");
+  }
+  if (config_.direct_steer_steps < 2) {
+    throw std::invalid_argument("RrtPlanner: direct_steer_steps must be >= 2");
+  }
+  if (config_.shortcut_path_capacity < 3) {
+    throw std::invalid_argument("RrtPlanner: shortcut_path_capacity must be >= 3");
+  }
+  if (config_.shortcut_state_capacity < 2) {
+    throw std::invalid_argument("RrtPlanner: shortcut_state_capacity must be >= 2");
+  }
+  if (config_.sample_buffer_size <= 0 ||
+      config_.sample_buffer_size > std::numeric_limits<std::int32_t>::max() / 2) {
+    throw std::invalid_argument("RrtPlanner: sample_buffer_size must be in [1, INT32_MAX / 2]");
+  }
+  if (static_cast<std::int64_t>(config_.sample_buffer_size) * 2 <
+      static_cast<std::int64_t>(config_.max_plans) * config_.samples_per_iteration) {
+    throw std::invalid_argument(
+        "RrtPlanner: 2 * sample_buffer_size must be >= max_plans * samples_per_iteration");
+  }
+  if (!std::isfinite(config_.cspace_resolution) || config_.cspace_resolution <= 0.0f) {
+    throw std::invalid_argument("RrtPlanner: cspace_resolution must be finite > 0");
+  }
+  if (!std::isfinite(config_.max_extension_distance) || config_.max_extension_distance < 0.0f) {
+    throw std::invalid_argument("RrtPlanner: max_extension_distance must be finite >= 0 (0 = auto)");
+  }
+  if (!std::isfinite(config_.similarity_threshold) || config_.similarity_threshold < 0.0f) {
+    throw std::invalid_argument("RrtPlanner: similarity_threshold must be finite >= 0");
+  }
   const RobotArtifact& art = model_->artifact();
   const std::int32_t D = art.num_dof;
   if (D <= 0 || art.joint_position_bounds.size() != static_cast<std::size_t>(2 * D)) {
     throw std::runtime_error("RrtPlanner: robot artifact missing DOF or joint_position_bounds");
+  }
+  if (!config_.distance_weight.empty()) {
+    if (config_.distance_weight.size() != static_cast<std::size_t>(D)) {
+      throw std::invalid_argument("RrtPlanner: distance_weight size must match num_dof");
+    }
+    for (float w : config_.distance_weight) {
+      if (!std::isfinite(w) || w <= 0.0f) {
+        throw std::invalid_argument("RrtPlanner: distance_weight entries must be finite > 0");
+      }
+    }
   }
   if (config_.check_effort_limits &&
       (!art.has_dynamics || art.joint_effort_bounds.size() != static_cast<std::size_t>(2 * D))) {
@@ -105,21 +132,33 @@ void RrtPlanner::init_sampler_and_validate() {
   }
 
   info_.num_dof = D;
-  info_.samples_per_iteration = kSamplesPerIteration;
+  info_.samples_per_iteration = config_.samples_per_iteration;
   info_.max_iterations = config_.max_iterations;
-  info_.max_nodes_per_tree = kMaxNodesPerTree;
-  info_.max_path_nodes = kMaxPathNodes;
+  info_.max_nodes_per_tree = config_.max_nodes_per_tree;
+  info_.max_path_nodes = config_.max_path_nodes;
   info_.max_plans = config_.max_plans;
 
-  distance_weight_.assign(static_cast<std::size_t>(D), 1.0f);
+  sample_buffer_size_ = config_.sample_buffer_size;
+  storage_rows_ = sample_buffer_size_ * 2;
+  max_extension_distance_ =
+      (config_.max_extension_distance > 0.0f)
+          ? config_.max_extension_distance
+          : static_cast<float>(config_.fixed_steer_steps - 2) * config_.cspace_resolution;
 
-  // Precompute deterministic Halton sample buffer across joint bounds.
+  if (!config_.distance_weight.empty()) {
+    distance_weight_ = config_.distance_weight;
+  } else {
+    distance_weight_.assign(static_cast<std::size_t>(D), 1.0f);
+  }
+
+  // Precompute deterministic Halton sample buffer across joint bounds (no 16-DoF cap).
+  const std::vector<int> primes = generate_primes(D);
   halton_samples_.resize(static_cast<std::size_t>(storage_rows_) * D, 0.0f);
   const float* lo = art.joint_position_bounds.data();
   const float* hi = art.joint_position_bounds.data() + D;
   for (std::int32_t r = 0; r < storage_rows_; ++r) {
     for (std::int32_t j = 0; j < D; ++j) {
-      const float u = halton_radical_inverse(r + 1, kSmallPrimes[j % 16]);
+      const float u = halton_radical_inverse(r + 1, primes[static_cast<std::size_t>(j)]);
       halton_samples_[static_cast<std::size_t>(r) * D + j] = lo[j] + u * (hi[j] - lo[j]);
     }
   }
@@ -314,10 +353,11 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       }
     }
   }
-  const std::int32_t direct_count = std::clamp(
-      static_cast<std::int32_t>(std::ceil(global_wmax / kCspaceResolution)) + 1,
-      2,
-      kDirectSteerSteps);
+  const double raw_direct = std::ceil(static_cast<double>(global_wmax) / static_cast<double>(config_.cspace_resolution)) + 1.0;
+  const std::int32_t direct_count =
+      (!std::isfinite(raw_direct) || raw_direct >= static_cast<double>(config_.direct_steer_steps))
+          ? config_.direct_steer_steps
+          : std::max<std::int32_t>(2, static_cast<std::int32_t>(raw_direct));
 
   std::vector<float> direct_states(
       static_cast<std::size_t>(num_direct_edges) * direct_count * D, 0.0f);
@@ -372,7 +412,7 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       for (std::int32_t j = 0; j < D; ++j) {
         wprog = std::max(wprog, std::abs(ep[j] - sp[j]) * distance_weight_[static_cast<std::size_t>(j)]);
       }
-      if (wprog > kSimilarityThreshold && start_tree.count[static_cast<std::size_t>(p)] < N_tree) {
+      if (wprog > config_.similarity_threshold && start_tree.count[static_cast<std::size_t>(p)] < N_tree) {
         const std::int32_t slot = start_tree.count[static_cast<std::size_t>(p)]++;
         std::copy_n(ep, D, start_tree.nodes.data() + (static_cast<std::size_t>(p) * N_tree + slot) * D);
         start_tree.parent[static_cast<std::size_t>(p) * N_tree + slot] = 0;
@@ -395,7 +435,7 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       for (std::int32_t j = 0; j < D; ++j) {
         wprog = std::max(wprog, std::abs(ep[j] - gp[j]) * distance_weight_[static_cast<std::size_t>(j)]);
       }
-      if (wprog > kSimilarityThreshold && goal_tree.count[static_cast<std::size_t>(p)] < N_tree) {
+      if (wprog > config_.similarity_threshold && goal_tree.count[static_cast<std::size_t>(p)] < N_tree) {
         const std::int32_t slot = goal_tree.count[static_cast<std::size_t>(p)]++;
         std::copy_n(ep, D, goal_tree.nodes.data() + (static_cast<std::size_t>(p) * N_tree + slot) * D);
         goal_tree.parent[static_cast<std::size_t>(p) * N_tree + slot] = 0;
@@ -476,9 +516,10 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
     }
     if (active_edges.empty()) return true;
 
-    // Pack only active edges * kFixedSteerSteps for minimal backend work.
+    // Pack only active edges * fixed_steer_steps for minimal backend work.
+    const std::int32_t fixed_steer_steps = config_.fixed_steer_steps;
     const std::int32_t A = static_cast<std::int32_t>(active_edges.size());
-    std::vector<float> packed_states(static_cast<std::size_t>(A) * kFixedSteerSteps * D, 0.0f);
+    std::vector<float> packed_states(static_cast<std::size_t>(A) * fixed_steer_steps * D, 0.0f);
 
     for (std::int32_t a = 0; a < A; ++a) {
       const std::int32_t e = active_edges[static_cast<std::size_t>(a)];
@@ -488,20 +529,21 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       for (std::int32_t j = 0; j < D; ++j) {
         wmax = std::max(wmax, std::abs(des[j] - st[j]) * distance_weight_[static_cast<std::size_t>(j)]);
       }
-      const float scale = std::min(kMaxExtensionDistance / std::max(wmax, 1.0e-12f), 1.0f);
+      const float scale = std::min(max_extension_distance_ / std::max(wmax, 1.0e-12f), 1.0f);
       float* tgt = targets.data() + static_cast<std::size_t>(e) * D;
       for (std::int32_t j = 0; j < D; ++j) {
         tgt[j] = st[j] + scale * (des[j] - st[j]);
       }
       const float limited = wmax * scale;
-      const std::int32_t rsteps = std::clamp(
-          static_cast<std::int32_t>(std::ceil(limited / kCspaceResolution)) + 1,
-          2,
-          kFixedSteerSteps);
+      const double raw_rsteps = std::ceil(static_cast<double>(limited) / static_cast<double>(config_.cspace_resolution)) + 1.0;
+      const std::int32_t rsteps =
+          (!std::isfinite(raw_rsteps) || raw_rsteps >= static_cast<double>(fixed_steer_steps))
+              ? fixed_steer_steps
+              : std::max<std::int32_t>(2, static_cast<std::int32_t>(raw_rsteps));
       req_steps[static_cast<std::size_t>(e)] = rsteps;
-      for (std::int32_t k = 0; k < kFixedSteerSteps; ++k) {
+      for (std::int32_t k = 0; k < fixed_steer_steps; ++k) {
         const float alpha = std::min(static_cast<float>(k) / static_cast<float>(rsteps - 1), 1.0f);
-        float* dst = packed_states.data() + (static_cast<std::size_t>(a) * kFixedSteerSteps + k) * D;
+        float* dst = packed_states.data() + (static_cast<std::size_t>(a) * fixed_steer_steps + k) * D;
         for (std::int32_t j = 0; j < D; ++j) {
           dst[j] = st[j] + alpha * (tgt[j] - st[j]);
         }
@@ -509,21 +551,21 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
     }
 
     std::vector<std::uint8_t> feas;
-    if (!evaluate_states(packed_states, A * kFixedSteerSteps, feas, error_out)) return false;
+    if (!evaluate_states(packed_states, A * fixed_steer_steps, feas, error_out)) return false;
 
-    const float sim_sq = kSimilarityThreshold * kSimilarityThreshold;
+    const float sim_sq = config_.similarity_threshold * config_.similarity_threshold;
     for (std::int32_t a = 0; a < A; ++a) {
       const std::int32_t e = active_edges[static_cast<std::size_t>(a)];
       const std::int32_t rsteps = req_steps[static_cast<std::size_t>(e)];
-      std::int32_t first_bad = kFixedSteerSteps;
+      std::int32_t first_bad = fixed_steer_steps;
       for (std::int32_t k = 0; k < rsteps; ++k) {
-        if (feas[static_cast<std::size_t>(a) * kFixedSteerSteps + k] == 0u) {
+        if (feas[static_cast<std::size_t>(a) * fixed_steer_steps + k] == 0u) {
           first_bad = k;
           break;
         }
       }
-      const std::int32_t ep_idx = (first_bad == kFixedSteerSteps) ? (rsteps - 1) : std::max(first_bad - 1, 0);
-      const float* ep = packed_states.data() + (static_cast<std::size_t>(a) * kFixedSteerSteps + ep_idx) * D;
+      const std::int32_t ep_idx = (first_bad == fixed_steer_steps) ? (rsteps - 1) : std::max(first_bad - 1, 0);
+      const float* ep = packed_states.data() + (static_cast<std::size_t>(a) * fixed_steer_steps + ep_idx) * D;
       std::copy_n(ep, D, out_endpoints.data() + static_cast<std::size_t>(e) * D);
 
       const float* st = starts.data() + static_cast<std::size_t>(e) * D;
@@ -539,7 +581,7 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
         prog_d2 += pd * pd;
       }
       out_reached[static_cast<std::size_t>(e)] =
-          (first_bad == kFixedSteerSteps && des_d2 <= sim_sq) ? 1u : 0u;
+          (first_bad == fixed_steer_steps && des_d2 <= sim_sq) ? 1u : 0u;
       out_progressed[static_cast<std::size_t>(e)] = (prog_d2 > sim_sq) ? 1u : 0u;
     }
     return true;
@@ -648,9 +690,11 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       std::int32_t src;
       std::int32_t dst;
     };
+    const std::int32_t shortcut_cap = config_.shortcut_path_capacity;
+    const std::int32_t shortcut_state_cap = config_.shortcut_state_capacity;
     std::vector<Pair> pair_table;
-    for (std::int32_t gap = kShortcutPathCapacity - 1; gap >= 2; --gap) {
-      for (std::int32_t s = 0; s <= kShortcutPathCapacity - gap - 1; ++s) {
+    for (std::int32_t gap = shortcut_cap - 1; gap >= 2; --gap) {
+      for (std::int32_t s = 0; s <= shortcut_cap - gap - 1; ++s) {
         pair_table.push_back({s, s + gap});
       }
     }
@@ -667,7 +711,7 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
 
     for (std::int32_t p = 0; p < P; ++p) {
       const std::int32_t n = raw_counts[static_cast<std::size_t>(p)];
-      if (n < 2 || n > kShortcutPathCapacity) continue;
+      if (n < 2 || n > shortcut_cap) continue;
       std::int32_t used_states = 0;
       const auto& rp = raw_paths[static_cast<std::size_t>(p)];
       for (const auto& pr : pair_table) {
@@ -678,9 +722,12 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
         for (std::int32_t j = 0; j < D; ++j) {
           wmax = std::max(wmax, std::abs(b[j] - a[j]) * distance_weight_[static_cast<std::size_t>(j)]);
         }
-        const std::int32_t steps =
-            std::max(static_cast<std::int32_t>(std::ceil(wmax / kCspaceResolution)) - 1, 0);
-        if (used_states + steps > kShortcutStateCapacityPerPlan) continue;
+        const double raw_steps =
+            std::ceil(static_cast<double>(wmax) / static_cast<double>(config_.cspace_resolution)) - 1.0;
+        if (!std::isfinite(raw_steps) || raw_steps > static_cast<double>(shortcut_state_cap - used_states)) {
+          continue;
+        }
+        const std::int32_t steps = std::max<std::int32_t>(0, static_cast<std::int32_t>(raw_steps));
         const std::int32_t off = static_cast<std::int32_t>(shortcut_states.size() / static_cast<std::size_t>(D));
         for (std::int32_t k = 0; k < steps; ++k) {
           const float alpha = static_cast<float>(k + 1) / static_cast<float>(steps + 1);
@@ -708,7 +755,7 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
       float* out_p = req.path + static_cast<std::size_t>(p) * N_path * D;
       const auto& rp = raw_paths[static_cast<std::size_t>(p)];
 
-      if (n > kShortcutPathCapacity) {
+      if (n > shortcut_cap) {
         std::copy_n(rp.data(), static_cast<std::size_t>(n) * D, out_p);
         req.path_count[p] = n;
         req.success[p] = 1u;
@@ -812,6 +859,10 @@ bool RrtPlanner::plan(const RrtRequest& req, std::string& error_out) const {
     const std::int32_t rows = P * S_iter;
     std::int32_t* cursor = (rows <= sample_buffer_size_ / 2) ? &sample_cursor_ : &large_sample_cursor_;
     const std::int32_t cycle = (rows <= sample_buffer_size_ / 2) ? sample_buffer_size_ : storage_rows_;
+    if (rows > cycle) {
+      error_out = "RrtPlanner::plan: sample request exceeds Halton storage capacity";
+      return false;
+    }
     if (*cursor + rows > cycle) *cursor = 0;
     std::copy_n(
         halton_samples_.data() + static_cast<std::size_t>(*cursor) * D,

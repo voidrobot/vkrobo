@@ -31,6 +31,14 @@ struct PoseCalibrationConfig {
   float surface_huber_delta = 0.1f;
   float minimum_valid_ratio = 0.1f;
   unsigned int random_seed = 0u;
+
+  // Solver damping & convergence tolerances.
+  float icp_damping = 1.0e-4f;
+  float icp_step_tolerance = 1.0e-5f;
+  float surface_lambda_initial = 1.0e-3f;
+  float surface_lambda_factor = 10.0f;
+  float surface_lambda_min = 1.0e-7f;
+  float surface_lambda_max = 1.0e7f;
 };
 
 struct CalibrationMesh {
