@@ -29,8 +29,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     mesa-vulkan-drivers \
     ninja-build \
     pkg-config \
+    pybind11-dev \
     python3-colcon-common-extensions \
+    python3-dev \
     python3-numpy \
+    python3-pytest \
+    python3-scipy \
     python3-yaml \
     ros-jazzy-rmw-fastrtps-cpp \
     ros-jazzy-rosbag2-storage-sqlite3 \

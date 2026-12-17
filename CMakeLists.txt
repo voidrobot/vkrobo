@@ -13,6 +13,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(VKROBO_ENABLE_VULKAN "Enable Vulkan Compute backend" ON)
 option(VKROBO_COMPILE_SHADERS "Compile compute shaders to SPIR-V offline" ON)
 option(VKROBO_BUILD_TESTS "Build vkrobo C++ unit and golden tests" ON)
+option(VKROBO_BUILD_PYTHON "Build pybind11 Python native extension (_vkrobo_native)" ON)
 
 set(VKROBO_SPIRV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${VKROBO_SPIRV_DIR}")
@@ -413,6 +414,28 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
 
   add_executable(vkrobo_ab_bench vkrobo/tools/vkrobo_ab_bench.cpp)
   target_link_libraries(vkrobo_ab_bench PRIVATE vkrobo::vkrobo)
+endif()
+
+# ---------------------------------------------------------------------------
+# Python Native Extension (_vkrobo_native via pybind11, zero PyTorch/CUDA)
+# ---------------------------------------------------------------------------
+if(VKROBO_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING)
+  find_package(Python3 COMPONENTS Interpreter Development.Module REQUIRED)
+  find_package(pybind11 CONFIG REQUIRED)
+  pybind11_add_module(_vkrobo_native
+    vkrobo/python_bindings/bindings_module.cpp
+    vkrobo/python_bindings/bindings_core.cpp
+    vkrobo/python_bindings/bindings_solvers.cpp
+    vkrobo/python_bindings/bindings_perception.cpp
+  )
+  target_link_libraries(_vkrobo_native PRIVATE vkrobo::vkrobo)
+  target_compile_definitions(_vkrobo_native PRIVATE
+    VKROBO_DEFAULT_SPIRV_DIR="${VKROBO_SPIRV_DIR}"
+  )
+  set_target_properties(_vkrobo_native PROPERTIES
+    BUILD_RPATH "$ORIGIN"
+    INSTALL_RPATH "$ORIGIN"
+  )
 endif()
 
 # ---------------------------------------------------------------------------
