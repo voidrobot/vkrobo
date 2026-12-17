@@ -3,6 +3,7 @@
 // Ported 1:1 from cuRobo v0.9.0 TrajectoryTimeOpt (timeopt_io_kernel.cuh, timeopt_path_kernel.cuh,
 // timeopt_solver_kernel.cuh, trajectory_timeopt.cpp, trajectory_timeopt_cuda.cu).
 #include "vkrobo/trajectory_timeopt.h"
+#include "internal/thread_pool.h"
 
 #include <algorithm>
 #include <array>
@@ -431,6 +432,20 @@ void TrajectoryTimeOpt::precompute_tables() {
   }
   gl_nodes_.assign(kGlNodes01, kGlNodes01 + 6);
   gl_weights_.assign(kGlWeights01, kGlWeights01 + 6);
+  const std::int32_t N_int = config_.num_intervals;
+  gl_int_first_.resize(static_cast<std::size_t>(N_int) * 6u);
+  gl_int_N0_.resize(static_cast<std::size_t>(N_int) * 6u * 4u);
+  const double ds = 1.0 / static_cast<double>(N_int);
+  for (std::int32_t i = 0; i < N_int; ++i) {
+    const double s0 = static_cast<double>(i) * ds;
+    for (int q = 0; q < 6; ++q) {
+      const std::size_t idx = static_cast<std::size_t>(i) * 6u + q;
+      float n1_unused[4], n2_unused[4];
+      gl_int_first_[idx] = eval_clamped_cubic_basis(
+          s0 + ds * kGlNodes01[q], &gl_int_N0_[idx * 4u], n1_unused, n2_unused);
+    }
+  }
+  seed_scratch_.resize(static_cast<std::size_t>(config_.num_seeds));
 }
 
 bool TrajectoryTimeOpt::update_links_inertial(const LinkInertialUpdates& updates, std::string& error_out) {
@@ -499,93 +514,135 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
   constexpr float c_jerk[4] = {0.0f, 0.0f, 0.0f, 1.0f};
 
   // Step 1: Validate inputs, build spatial controls, evaluate spatial path, pack 3-pass RNEA
-  std::vector<bool> input_ok(static_cast<std::size_t>(B), true);
-  std::vector<bool> moving_start(static_cast<std::size_t>(B), false);
+  std::vector<std::uint8_t> input_ok(static_cast<std::size_t>(B), 1u);
+  std::vector<std::uint8_t> moving_start(static_cast<std::size_t>(B), 0u);
   std::vector<double> ref_speed(static_cast<std::size_t>(B), 0.0);
 
   const std::size_t path_elems = static_cast<std::size_t>(B) * points_ * D;
-  std::vector<float> path_q(path_elems, 0.0f);
-  std::vector<float> path_qp(path_elems, 0.0f);
-  std::vector<float> path_qpp(path_elems, 0.0f);
-  std::vector<float> path_qppp(path_elems, 0.0f);
+  scratch_path_q_.resize(path_elems);
+  scratch_path_qp_.resize(path_elems);
+  scratch_path_qpp_.resize(path_elems);
+  scratch_path_qppp_.resize(path_elems);
+  auto& path_q = scratch_path_q_;
+  auto& path_qp = scratch_path_qp_;
+  auto& path_qpp = scratch_path_qpp_;
+  auto& path_qppp = scratch_path_qppp_;
 
   const std::int32_t rnea_batch = B * 3 * points_;
-  std::vector<float> rnea_q(static_cast<std::size_t>(rnea_batch) * D, 0.0f);
-  std::vector<float> rnea_qd(static_cast<std::size_t>(rnea_batch) * D, 0.0f);
-  std::vector<float> rnea_qdd(static_cast<std::size_t>(rnea_batch) * D, 0.0f);
+  const std::size_t rnea_elems = static_cast<std::size_t>(rnea_batch) * D;
+  scratch_rnea_q_.assign(rnea_elems, 0.0f);
+  scratch_rnea_qd_.assign(rnea_elems, 0.0f);
+  scratch_rnea_qdd_.assign(rnea_elems, 0.0f);
+  auto& rnea_q = scratch_rnea_q_;
+  auto& rnea_qd = scratch_rnea_qd_;
+  auto& rnea_qdd = scratch_rnea_qdd_;
 
-  for (std::int32_t b = 0; b < B; ++b) {
-    float kdt = config_.reference_timing ? req.knot_dt[b] : 1.0f;
-    if (config_.reference_timing && (!std::isfinite(kdt) || kdt <= 0.0f)) {
-      input_ok[b] = false;
-      continue;
-    }
-    const float kdt2 = kdt * kdt;
-    const float kdt3 = kdt2 * kdt;
-    bool ok = true;
-    bool is_static_start = true;
-    bool is_stationary = true;
-    float* sc = &last_spatial_controls_[static_cast<std::size_t>(b) * num_spatial * D];
-
-    for (std::int32_t j = 0; j < D; ++j) {
-      const float sp = req.start_position[b * D + j];
-      const float gp = req.goal_position[b * D + j];
-      const float sv = req.start_velocity ? req.start_velocity[b * D + j] : 0.0f;
-      const float sa = req.start_acceleration ? req.start_acceleration[b * D + j] : 0.0f;
-      const float sj = req.start_jerk ? req.start_jerk[b * D + j] : 0.0f;
-      if (!std::isfinite(sp) || !std::isfinite(gp) || !std::isfinite(sv) || !std::isfinite(sa) || !std::isfinite(sj)) {
-        ok = false;
+  internal::cpu_thread_pool().parallel_for(B, 2, [&](int b_begin, int b_end) {
+    const double sp_d = static_cast<double>(spans_);
+    const double sp2 = sp_d * sp_d;
+    const double sp3 = sp2 * sp_d;
+    constexpr double inv6 = 1.0 / 6.0;
+    for (std::int32_t b = b_begin; b < b_end; ++b) {
+      float kdt = config_.reference_timing ? req.knot_dt[b] : 1.0f;
+      if (config_.reference_timing && (!std::isfinite(kdt) || kdt <= 0.0f)) {
+        input_ok[b] = 0u;
+        continue;
       }
-      if (sv != 0.0f || sa != 0.0f || sj != 0.0f) is_static_start = false;
-      if (std::fabs(gp - sp) > config_.stationary_tolerance) is_stationary = false;
+      const float kdt2 = kdt * kdt;
+      const float kdt3 = kdt2 * kdt;
+      bool ok = true;
+      bool is_static_start = true;
+      bool is_stationary = true;
+      float* sc = &last_spatial_controls_[static_cast<std::size_t>(b) * num_spatial * D];
 
-      for (int i = 0; i < 4; ++i) {
-        sc[i * D + j] = sp + c_vel[i] * sv * kdt + c_acc[i] * sa * kdt2 + c_jerk[i] * sj * kdt3;
-      }
-      for (std::int32_t k = 0; k < K - 1; ++k) {
-        const float kv = req.knots[(b * K + k) * D + j];
-        if (!std::isfinite(kv)) ok = false;
-        if (std::fabs(kv - sp) > config_.stationary_tolerance) is_stationary = false;
-        sc[(4 + k) * D + j] = kv;
-      }
-      for (int i = 0; i < 3; ++i) {
-        sc[(4 + (K - 1) + i) * D + j] = gp;
-      }
-    }
-    input_ok[b] = ok;
-    if (!ok) continue;
-
-    moving_start[b] = (!is_static_start && config_.reference_timing);
-    last_stationary_[b] = (is_stationary && is_static_start) ? 1u : 0u;
-    if (config_.reference_timing) {
-      const double ref_dur = static_cast<double>(kdt) * static_cast<double>(spans_);
-      ref_speed[b] = 1.0 / (ref_dur * ref_dur);
-    }
-
-    for (std::int32_t p = 0; p < points_; ++p) {
-      const std::size_t po = (static_cast<std::size_t>(b) * points_ + p) * D;
-      const std::size_t r0 = ((static_cast<std::size_t>(b) * 3 + 0) * points_ + p) * D;
-      const std::size_t r1 = ((static_cast<std::size_t>(b) * 3 + 1) * points_ + p) * D;
-      const std::size_t r2 = ((static_cast<std::size_t>(b) * 3 + 2) * points_ + p) * D;
       for (std::int32_t j = 0; j < D; ++j) {
-        float q = 0.0f, qp = 0.0f, qpp = 0.0f, qppp = 0.0f;
-        eval_spatial_path_1d(sc, D, j, spans_, start_offset, static_cast<double>(coll_s_[p]), q, qp, qpp, qppp);
-        path_q[po + j] = q;
-        path_qp[po + j] = qp;
-        path_qpp[po + j] = qpp;
-        path_qppp[po + j] = qppp;
-        // Pass 0: (q, 0, 0) -> g(q)
-        rnea_q[r0 + j] = q;
-        // Pass 1: (q, 0, q') -> g(q) + M(q) q'
-        rnea_q[r1 + j] = q;
-        rnea_qdd[r1 + j] = qp;
-        // Pass 2: (q, q', q'') -> g(q) + M(q) q'' + C(q, q') q'
-        rnea_q[r2 + j] = q;
-        rnea_qd[r2 + j] = qp;
-        rnea_qdd[r2 + j] = qpp;
+        const float sp = req.start_position[b * D + j];
+        const float gp = req.goal_position[b * D + j];
+        const float sv = req.start_velocity ? req.start_velocity[b * D + j] : 0.0f;
+        const float sa = req.start_acceleration ? req.start_acceleration[b * D + j] : 0.0f;
+        const float sj = req.start_jerk ? req.start_jerk[b * D + j] : 0.0f;
+        if (!std::isfinite(sp) || !std::isfinite(gp) || !std::isfinite(sv) || !std::isfinite(sa) || !std::isfinite(sj)) {
+          ok = false;
+        }
+        if (sv != 0.0f || sa != 0.0f || sj != 0.0f) is_static_start = false;
+        if (std::fabs(gp - sp) > config_.stationary_tolerance) is_stationary = false;
+
+        for (int i = 0; i < 4; ++i) {
+          sc[i * D + j] = sp + c_vel[i] * sv * kdt + c_acc[i] * sa * kdt2 + c_jerk[i] * sj * kdt3;
+        }
+        for (std::int32_t k = 0; k < K - 1; ++k) {
+          const float kv = req.knots[(b * K + k) * D + j];
+          if (!std::isfinite(kv)) ok = false;
+          if (std::fabs(kv - sp) > config_.stationary_tolerance) is_stationary = false;
+          sc[(4 + k) * D + j] = kv;
+        }
+        for (int i = 0; i < 3; ++i) {
+          sc[(4 + (K - 1) + i) * D + j] = gp;
+        }
+      }
+      input_ok[b] = ok ? 1u : 0u;
+      if (!ok) continue;
+
+      moving_start[b] = (!is_static_start && config_.reference_timing) ? 1u : 0u;
+      last_stationary_[b] = (is_stationary && is_static_start) ? 1u : 0u;
+      if (config_.reference_timing) {
+        const double ref_dur = static_cast<double>(kdt) * sp_d;
+        ref_speed[b] = 1.0 / (ref_dur * ref_dur);
+      }
+
+      for (std::int32_t p = 0; p < points_; ++p) {
+        const double s = std::min(std::max(static_cast<double>(coll_s_[p]), 0.0), 1.0);
+        const double u_tot = s * sp_d;
+        std::int32_t seg = static_cast<std::int32_t>(std::floor(u_tot));
+        double t = u_tot - static_cast<double>(seg);
+        if (seg >= spans_) {
+          seg = spans_ - 1;
+          t = 1.0;
+        }
+        const std::int32_t base_idx = seg + start_offset;
+        const double t2 = t * t;
+        const double t3 = t2 * t;
+        const double b0 = (-t3 + 3.0 * t2 - 3.0 * t + 1.0) * inv6;
+        const double b1 = (3.0 * t3 - 6.0 * t2 + 4.0) * inv6;
+        const double b2 = (-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) * inv6;
+        const double b3 = t3 * inv6;
+        const double v0 = (-3.0 * t2 + 6.0 * t - 3.0) * inv6 * sp_d;
+        const double v1 = (9.0 * t2 - 12.0 * t) * inv6 * sp_d;
+        const double v2 = (-9.0 * t2 + 6.0 * t + 3.0) * inv6 * sp_d;
+        const double v3 = (3.0 * t2) * inv6 * sp_d;
+        const double a0 = (1.0 - t) * sp2;
+        const double a1 = (3.0 * t - 2.0) * sp2;
+        const double a2 = (-3.0 * t + 1.0) * sp2;
+        const double a3 = t * sp2;
+
+        const std::size_t po = (static_cast<std::size_t>(b) * points_ + p) * D;
+        const std::size_t r0 = ((static_cast<std::size_t>(b) * 3 + 0) * points_ + p) * D;
+        const std::size_t r1 = ((static_cast<std::size_t>(b) * 3 + 1) * points_ + p) * D;
+        const std::size_t r2 = ((static_cast<std::size_t>(b) * 3 + 2) * points_ + p) * D;
+        const float* sc0 = sc + (base_idx + 0) * D;
+        const float* sc1 = sc + (base_idx + 1) * D;
+        const float* sc2 = sc + (base_idx + 2) * D;
+        const float* sc3 = sc + (base_idx + 3) * D;
+        for (std::int32_t j = 0; j < D; ++j) {
+          const double c0 = sc0[j], c1 = sc1[j], c2 = sc2[j], c3 = sc3[j];
+          const float q = static_cast<float>(c0 * b0 + c1 * b1 + c2 * b2 + c3 * b3);
+          const float qp = static_cast<float>(c0 * v0 + c1 * v1 + c2 * v2 + c3 * v3);
+          const float qpp = static_cast<float>(c0 * a0 + c1 * a1 + c2 * a2 + c3 * a3);
+          const float qppp = static_cast<float>((-c0 + 3.0 * c1 - 3.0 * c2 + c3) * sp3);
+          path_q[po + j] = q;
+          path_qp[po + j] = qp;
+          path_qpp[po + j] = qpp;
+          path_qppp[po + j] = qppp;
+          rnea_q[r0 + j] = q;
+          rnea_q[r1 + j] = q;
+          rnea_qdd[r1 + j] = qp;
+          rnea_q[r2 + j] = q;
+          rnea_qd[r2 + j] = qp;
+          rnea_qdd[r2 + j] = qpp;
+        }
       }
     }
-  }
+  });
 
   // Step 2: Batched 3-pass RNEA forward inverse dynamics
   RneaOutput rnea_out;
@@ -594,17 +651,24 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
     throw std::runtime_error("TrajectoryTimeOpt: RNEA failed: " + err);
   }
 
-  // Step 3-6: Per-seed Mehrotra Predictor-Corrector IPM + Validation + Time Integration
-  for (std::int32_t b = 0; b < B; ++b) {
-    if (!input_ok[b]) {
+  // Step 3-6: Per-seed Mehrotra Predictor-Corrector IPM + Validation + Time Integration (parallel across seeds)
+  internal::cpu_thread_pool().parallel_for(B, 2, [&](int b_begin, int b_end) {
+  for (std::int32_t b = b_begin; b < b_end; ++b) {
+    if (input_ok[b] == 0u) {
       last_status_[b] = 3;
       last_success_[b] = 0u;
       continue;
     }
 
     // Extract (g, a, b) dynamics coefficients and compute uniform feasible interval [lo, hi]
+    SeedScratch& sc_buf = seed_scratch_[static_cast<std::size_t>(b)];
     const std::size_t pd = static_cast<std::size_t>(points_) * D;
-    std::vector<float> dyn_g(pd), dyn_a(pd), dyn_b(pd);
+    sc_buf.dyn_g.resize(pd);
+    sc_buf.dyn_a.resize(pd);
+    sc_buf.dyn_b.resize(pd);
+    auto& dyn_g = sc_buf.dyn_g;
+    auto& dyn_a = sc_buf.dyn_a;
+    auto& dyn_b = sc_buf.dyn_b;
     double lo = 0.0;
     double hi = std::numeric_limits<double>::infinity();
     bool gravity_feasible = true;
@@ -668,7 +732,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       continue;
     }
 
-    const bool fixed_start = moving_start[b];
+    const bool fixed_start = (moving_start[b] != 0u);
     const std::int32_t n_fixed = fixed_start ? 2 : 0;
     if (!gravity_feasible || !std::isfinite(hi) || hi <= 0.0 || (!fixed_start && lo >= hi)) {
       last_status_[b] = 1;
@@ -697,48 +761,39 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
     last_uniform_duration_[b] = static_cast<float>(1.0 / std::sqrt(y0 * base));
 
     // Precompute normalized constraint row vectors for all (point, joint)
-    // 7 inequalities per (p, j): [0] vel^2 <= 1, [1] +acc <= 1, [2] -acc <= 1,
-    // [3] +tau <= tau_hi_n, [4] -tau <= tau_lo_n, [5] +jerk <= 1, [6] -jerk <= 1.
-    struct RowData {
-      double a_v[4];
-      double a_a[4];
-      double a_t[4];
-      double a_j[4];
-      double t_hi_rhs;
-      double t_lo_rhs;
-      bool skip_012;
-    };
-    std::vector<RowData> rows(pd);
+    // Flat layout [pd * 18]: a_v[0..3], a_a[4..7], a_t[8..11], a_j[12..15], t_hi_rhs[16], t_lo_rhs[17]
+    sc_buf.rows_data.resize(pd * 18u);
+    sc_buf.rows_skip.resize(pd);
+    double* rows_data = sc_buf.rows_data.data();
+    std::uint8_t* rows_skip = sc_buf.rows_skip.data();
     for (std::int32_t p = 0; p < points_; ++p) {
       const std::size_t po = (static_cast<std::size_t>(b) * points_ + p) * D;
       const float* N0 = &coll_N0_[p * 4];
       const float* N1 = &coll_N1_[p * 4];
       const float* N2 = &coll_N2_[p * 4];
       for (std::int32_t j = 0; j < D; ++j) {
-        RowData& rd = rows[p * D + j];
+        const std::size_t pj = static_cast<std::size_t>(p) * D + j;
+        double* rd = rows_data + pj * 18u;
         const double qp = path_qp[po + j];
         const double qpp = path_qpp[po + j];
         const double qppp = path_qppp[po + j];
-        const double g = dyn_g[p * D + j];
-        const double a = dyn_a[p * D + j];
-        const double bc = dyn_b[p * D + j];
+        const double g = dyn_g[pj];
+        const double a = dyn_a[pj];
+        const double bc = dyn_b[pj];
         const double vl2 = static_cast<double>(v_lim_[j]) * v_lim_[j];
         const double al = a_lim_[j];
         const double jl = j_lim_[j];
         const double tscale = std::max({std::fabs(static_cast<double>(tau_lo_[j])),
                                         std::fabs(static_cast<double>(tau_hi_[j])), 1.0e-12});
-        rd.t_hi_rhs = (static_cast<double>(tau_hi_[j]) - g) / tscale;
-        rd.t_lo_rhs = (g - static_cast<double>(tau_lo_[j])) / tscale;
-        rd.skip_012 = (p == 0 && fixed_start);
-        if (rd.skip_012) {
-          rd.t_hi_rhs = 1.0;
-          rd.t_lo_rhs = 1.0;
-        }
+        const bool skip_012 = (p == 0 && fixed_start);
+        rows_skip[pj] = skip_012 ? 1u : 0u;
+        rd[16] = skip_012 ? 1.0 : ((static_cast<double>(tau_hi_[j]) - g) / tscale);
+        rd[17] = skip_012 ? 1.0 : ((g - static_cast<double>(tau_lo_[j])) / tscale);
         for (int k = 0; k < 4; ++k) {
-          rd.a_v[k] = rd.skip_012 ? 0.0 : (base * qp * qp * N0[k] / vl2);
-          rd.a_a[k] = rd.skip_012 ? 0.0 : (base * (qpp * N0[k] + 0.5 * qp * N1[k]) / al);
-          rd.a_t[k] = rd.skip_012 ? 0.0 : (base * (bc * N0[k] + 0.5 * a * N1[k]) / tscale);
-          rd.a_j[k] = base * (qppp * N0[k] + 1.5 * qpp * N1[k] + 0.5 * qp * N2[k]) / jl;
+          rd[0 + k] = skip_012 ? 0.0 : (base * qp * qp * N0[k] / vl2);
+          rd[4 + k] = skip_012 ? 0.0 : (base * (qpp * N0[k] + 0.5 * qp * N1[k]) / al);
+          rd[8 + k] = skip_012 ? 0.0 : (base * (bc * N0[k] + 0.5 * a * N1[k]) / tscale);
+          rd[12 + k] = base * (qppp * N0[k] + 1.5 * qpp * N1[k] + 0.5 * qp * N2[k]) / jl;
         }
       }
     }
@@ -756,8 +811,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       for (std::int32_t p = 0; p < N_dur; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * yc[f + k];
+        const double z = N0[0] * yc[f + 0] + N0[1] * yc[f + 1] + N0[2] * yc[f + 2] + N0[3] * yc[f + 3];
         s += 1.0 / std::sqrt(std::max(z, 1.0e-20));
       }
       return s / static_cast<double>(N_dur);
@@ -771,27 +825,24 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * yc[f + k];
+        const double y0f = yc[f + 0], y1f = yc[f + 1], y2f = yc[f + 2], y3f = yc[f + 3];
+        const double z = N0[0] * y0f + N0[1] * y1f + N0[2] * y2f + N0[3] * y3f;
         if (!(z > 0.0) || !std::isfinite(z)) return false;
         const double sqrt_bx = std::sqrt(base * z);
         for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          double cv = 0.0, ca = 0.0, ct = 0.0, cj = 0.0;
-          for (int k = 0; k < 4; ++k) {
-            const double yk = yc[f + k];
-            cv += rd.a_v[k] * yk;
-            ca += rd.a_a[k] * yk;
-            ct += rd.a_t[k] * yk;
-            cj += rd.a_j[k] * yk;
-          }
+          const std::size_t pj = static_cast<std::size_t>(p) * D + j;
+          const double* rd = rows_data + pj * 18u;
+          const double cv = rd[0] * y0f + rd[1] * y1f + rd[2] * y2f + rd[3] * y3f;
+          const double ca = rd[4] * y0f + rd[5] * y1f + rd[6] * y2f + rd[7] * y3f;
+          const double ct = rd[8] * y0f + rd[9] * y1f + rd[10] * y2f + rd[11] * y3f;
+          const double cj = rd[12] * y0f + rd[13] * y1f + rd[14] * y2f + rd[15] * y3f;
           const double jval = sqrt_bx * cj;
-          double* sl = &sl_rows[(p * D + j) * 7];
+          double* sl = &sl_rows[pj * 7u];
           sl[0] = 1.0 - cv;
           sl[1] = 1.0 - ca;
           sl[2] = 1.0 + ca;
-          sl[3] = rd.t_hi_rhs - ct;
-          sl[4] = rd.t_lo_rhs + ct;
+          sl[3] = rd[16] - ct;
+          sl[4] = rd[17] + ct;
           sl[5] = 1.0 - jval;
           sl[6] = 1.0 + jval;
           for (int m = 0; m < 7; ++m) {
@@ -804,7 +855,8 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
 
     const std::size_t n_ineq_rows = pd * 7u;
     const double m_total = static_cast<double>(n_ineq_rows + 32u);
-    std::vector<double> sl_rows(n_ineq_rows, 1.0);
+    sc_buf.sl_rows.resize(n_ineq_rows);
+    auto& sl_rows = sc_buf.sl_rows;
     double sl_pos[32] = {};
     if (!eval_slacks(y, sl_rows, sl_pos)) {
       last_status_[b] = fixed_start ? 2 : 1;
@@ -812,28 +864,54 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       continue;
     }
     double best_cost = eval_duration_cost(y);
-    std::vector<double> dual_rows(n_ineq_rows, config_.initial_dual);
+    sc_buf.dual_rows.assign(n_ineq_rows, config_.initial_dual);
+    auto& dual_rows = sc_buf.dual_rows;
     double dual_pos[32];
     for (int i = 0; i < 32; ++i) dual_pos[i] = config_.initial_dual;
 
-    // IPM iterations (Mehrotra Predictor-Corrector)
-    // Reusable per-seed IPM scratch buffers (eliminates 600 KB/iter heap churn)
-    std::vector<double> aff_prod_rows(n_ineq_rows, 0.0);
-    std::vector<double> dd_rows(n_ineq_rows, 0.0);
-    std::vector<double> cand_sl_rows(n_ineq_rows);
+    // IPM iterations (Mehrotra Predictor-Corrector, algebraically fused Pass 3 & Pass 4, zero-alloc)
+    sc_buf.aff_prod_rows.resize(n_ineq_rows);
+    sc_buf.dd_rows.resize(n_ineq_rows);
+    sc_buf.cand_sl_rows.resize(n_ineq_rows);
+    sc_buf.z_cache.resize(static_cast<std::size_t>(points_));
+    sc_buf.sqrt_bx_cache.resize(static_cast<std::size_t>(points_));
+    sc_buf.c_half_cache.resize(static_cast<std::size_t>(points_));
+    sc_buf.cj_cache.resize(pd);
+    auto& aff_prod_rows = sc_buf.aff_prod_rows;
+    auto& dd_rows = sc_buf.dd_rows;
+    auto& cand_sl_rows = sc_buf.cand_sl_rows;
+    auto& z_cache = sc_buf.z_cache;
+    auto& sqrt_bx_cache = sc_buf.sqrt_bx_cache;
+    auto& c_half_cache = sc_buf.c_half_cache;
+    auto& cj_cache = sc_buf.cj_cache;
     for (std::int32_t iter = 0; iter < config_.max_iterations; ++iter) {
       double grad[32] = {};
       double H[32][4] = {};
+      double rhs_sigma[32] = {};
+      double rhs_aff[32] = {};
+
+      // Precompute per-point z, sqrt(base*z), c_half once per iteration
+      for (std::int32_t p = 0; p < points_; ++p) {
+        const int f = coll_timing_first_[p];
+        const float* N0 = &coll_N0_[p * 4];
+        const double z = std::max(
+            static_cast<double>(N0[0]) * y[f + 0] + static_cast<double>(N0[1]) * y[f + 1] +
+            static_cast<double>(N0[2]) * y[f + 2] + static_cast<double>(N0[3]) * y[f + 3],
+            1.0e-20);
+        const double sqrt_bx = std::sqrt(base * z);
+        z_cache[p] = z;
+        sqrt_bx_cache[p] = sqrt_bx;
+        c_half_cache[p] = 0.5 * sqrt_bx / z;
+      }
 
       // Objective gradient & Hessian over N_dur
+      const double inv_n_dur = 1.0 / static_cast<double>(N_dur);
       for (std::int32_t p = 0; p < N_dur; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
+        const double z = z_cache[p];
         const double inv_sqrt = 1.0 / std::sqrt(z);
-        const double gq = -0.5 * inv_sqrt / (z * static_cast<double>(N_dur));
+        const double gq = -0.5 * inv_sqrt * inv_n_dur / z;
         const double hq = -1.5 * gq / z;
         for (int k = 0; k < 4; ++k) {
           grad[f + k] += gq * N0[k];
@@ -848,47 +926,57 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         H[i][0] += dual_pos[i] / std::max(sl_pos[i], 1.0e-12);
       }
 
-      // Constraint rows barrier (dual cancels in Schur complement; grad holds objective gradient only)
+      // Pass 1: Constraint rows barrier Hessian + rhs_sigma accumulation + cj caching
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
-        const double sqrt_bx = std::sqrt(base * z);
-        const double c_half = 0.5 * sqrt_bx / z;
+        const double z = z_cache[p];
+        const double sqrt_bx = sqrt_bx_cache[p];
+        const double c_half = c_half_cache[p];
         for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          const double* sl = &sl_rows[(p * D + j) * 7];
-          const double* dl = &dual_rows[(p * D + j) * 7];
-          double cj = 0.0;
-          for (int k = 0; k < 4; ++k) cj += rd.a_j[k] * y[f + k];
+          const std::size_t pj = static_cast<std::size_t>(p) * D + j;
+          const double* rd = rows_data + pj * 18u;
+          const double* a_v = rd + 0;
+          const double* a_a = rd + 4;
+          const double* a_t = rd + 8;
+          const double* a_j = rd + 12;
+          const double* sl = &sl_rows[pj * 7u];
+          const double* dl = &dual_rows[pj * 7u];
+          const double cj = a_j[0] * y[f + 0] + a_j[1] * y[f + 1] +
+                            a_j[2] * y[f + 2] + a_j[3] * y[f + 3];
+          cj_cache[pj] = cj;
           double Jj[4];
-          for (int k = 0; k < 4; ++k) Jj[k] = sqrt_bx * rd.a_j[k] + c_half * cj * N0[k];
+          for (int k = 0; k < 4; ++k) Jj[k] = sqrt_bx * a_j[k] + c_half * cj * N0[k];
 
           auto add_lin = [&](const double J[4], double d_pos, double s_pos, double d_neg, double s_neg) {
-            const double dh = (d_pos / std::max(s_pos, 1.0e-12)) + (d_neg / std::max(s_neg, 1.0e-12));
+            const double inv_sp = 1.0 / std::max(s_pos, 1.0e-12);
+            const double inv_sn = 1.0 / std::max(s_neg, 1.0e-12);
+            const double dh = d_pos * inv_sp + d_neg * inv_sn;
+            const double ws = inv_sp - inv_sn;
             for (int k = 0; k < 4; ++k) {
-              for (int l = 0; l <= k; ++l) H[f + k][k - l] += dh * J[k] * J[l];
+              rhs_sigma[f + k] += ws * J[k];
+              const double dhJk = dh * J[k];
+              for (int l = 0; l <= k; ++l) H[f + k][k - l] += dhJk * J[l];
             }
           };
-          // Velocity (upper only)
-          if (!rd.skip_012) {
-            const double dh0 = dl[0] / std::max(sl[0], 1.0e-12);
+          if (rows_skip[pj] == 0u) {
+            const double inv_s0 = 1.0 / std::max(sl[0], 1.0e-12);
+            const double dh0 = dl[0] * inv_s0;
             for (int k = 0; k < 4; ++k) {
-              for (int l = 0; l <= k; ++l) H[f + k][k - l] += dh0 * rd.a_v[k] * rd.a_v[l];
+              rhs_sigma[f + k] += inv_s0 * a_v[k];
+              const double dh0av = dh0 * a_v[k];
+              for (int l = 0; l <= k; ++l) H[f + k][k - l] += dh0av * a_v[l];
             }
-            add_lin(rd.a_a, dl[1], sl[1], dl[2], sl[2]);
-            add_lin(rd.a_t, dl[3], sl[3], dl[4], sl[4]);
+            add_lin(a_a, dl[1], sl[1], dl[2], sl[2]);
+            add_lin(a_t, dl[3], sl[3], dl[4], sl[4]);
           }
           add_lin(Jj, dl[5], sl[5], dl[6], sl[6]);
-          // Exact 2nd-order jerk Hessian term (timeopt_solver_kernel.cuh:124-154)
           const double lam_j = dl[5] - dl[6];
           if (lam_j != 0.0) {
             const double c_nn = -0.25 * sqrt_bx * cj / (z * z);
             for (int k = 0; k < 4; ++k) {
               for (int l = 0; l <= k; ++l) {
-                const double h2 = c_half * (rd.a_j[k] * N0[l] + N0[k] * rd.a_j[l]) + c_nn * N0[k] * N0[l];
+                const double h2 = c_half * (a_j[k] * N0[l] + N0[k] * a_j[l]) + c_nn * N0[k] * N0[l];
                 H[f + k][k - l] += lam_j * h2;
               }
             }
@@ -906,134 +994,89 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       double dy_aff[32] = {};
       solve_banded4(L, Dscale, n_fixed, neg_grad, dy_aff);
 
-      // Compute affine step limits & Mehrotra centering sigma * mu
+      // Pass 2: Affine step limits + O(1) mu_aff bilinear moments + rhs_aff accumulation
       double alpha_p_aff = 1.0, alpha_d_aff = 1.0;
-      double mu = 0.0;
+      double sum_sd = 0.0, sum_ds_d = 0.0, sum_s_dd = 0.0, sum_ds_dd = 0.0;
       double aff_prod_pos[32] = {};
       for (int i = 0; i < 32; ++i) {
         const double ds = dy_aff[i];
         const double dd = -dual_pos[i] - (dual_pos[i] / sl_pos[i]) * ds;
         if (ds < 0.0) alpha_p_aff = std::min(alpha_p_aff, -sl_pos[i] / ds);
         if (dd < 0.0) alpha_d_aff = std::min(alpha_d_aff, -dual_pos[i] / dd);
-        mu += sl_pos[i] * dual_pos[i];
-        aff_prod_pos[i] = ds * dd;
+        const double ap = ds * dd;
+        aff_prod_pos[i] = ap;
+        sum_sd += sl_pos[i] * dual_pos[i];
+        sum_ds_d += ds * dual_pos[i];
+        sum_s_dd += sl_pos[i] * dd;
+        sum_ds_dd += ap;
       }
-      std::fill(aff_prod_rows.begin(), aff_prod_rows.end(), 0.0);
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
-        const double sqrt_bx = std::sqrt(base * z);
-        const double c_half = 0.5 * sqrt_bx / z;
+        const double sqrt_bx = sqrt_bx_cache[p];
+        const double c_half = c_half_cache[p];
+        const double dy0 = dy_aff[f + 0], dy1 = dy_aff[f + 1], dy2 = dy_aff[f + 2], dy3 = dy_aff[f + 3];
+        const double n0_dy = static_cast<double>(N0[0]) * dy0 + static_cast<double>(N0[1]) * dy1 +
+                             static_cast<double>(N0[2]) * dy2 + static_cast<double>(N0[3]) * dy3;
         for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          const double* sl = &sl_rows[(p * D + j) * 7];
-          const double* dl = &dual_rows[(p * D + j) * 7];
-          double* ap = &aff_prod_rows[(p * D + j) * 7];
-          double dv = 0.0, da = 0.0, dt = 0.0, dj = 0.0, cj = 0.0;
-          for (int k = 0; k < 4; ++k) {
-            const double dyk = dy_aff[f + k];
-            dv += rd.a_v[k] * dyk;
-            da += rd.a_a[k] * dyk;
-            dt += rd.a_t[k] * dyk;
-            cj += rd.a_j[k] * y[f + k];
-          }
-          for (int k = 0; k < 4; ++k) {
-            dj += (sqrt_bx * rd.a_j[k] + c_half * cj * N0[k]) * dy_aff[f + k];
-          }
+          const std::size_t pj = static_cast<std::size_t>(p) * D + j;
+          const double* rd = rows_data + pj * 18u;
+          const double* a_v = rd + 0;
+          const double* a_a = rd + 4;
+          const double* a_t = rd + 8;
+          const double* a_j = rd + 12;
+          const double* sl = &sl_rows[pj * 7u];
+          const double* dl = &dual_rows[pj * 7u];
+          double* ap = &aff_prod_rows[pj * 7u];
+          const double dv = a_v[0] * dy0 + a_v[1] * dy1 + a_v[2] * dy2 + a_v[3] * dy3;
+          const double da = a_a[0] * dy0 + a_a[1] * dy1 + a_a[2] * dy2 + a_a[3] * dy3;
+          const double dt = a_t[0] * dy0 + a_t[1] * dy1 + a_t[2] * dy2 + a_t[3] * dy3;
+          const double aj_dy = a_j[0] * dy0 + a_j[1] * dy1 + a_j[2] * dy2 + a_j[3] * dy3;
+          const double cj = cj_cache[pj];
+          const double dj = sqrt_bx * aj_dy + c_half * cj * n0_dy;
           const double ds_arr[7] = {-dv, -da, da, -dt, dt, -dj, dj};
+          double inv_s[7];
           for (int m = 0; m < 7; ++m) {
             const double ds = ds_arr[m];
-            const double safe_sl = std::max(sl[m], 1.0e-12);
-            const double dd = -dl[m] - (dl[m] / safe_sl) * ds;
+            const double inv_sl = 1.0 / std::max(sl[m], 1.0e-12);
+            inv_s[m] = inv_sl;
+            const double dd = -dl[m] - (dl[m] * inv_sl) * ds;
             if (ds < 0.0) alpha_p_aff = std::min(alpha_p_aff, -sl[m] / ds);
             if (dd < 0.0) alpha_d_aff = std::min(alpha_d_aff, -dl[m] / dd);
-            mu += sl[m] * dl[m];
-            ap[m] = ds * dd;
+            const double apm = ds * dd;
+            ap[m] = apm;
+            sum_sd += sl[m] * dl[m];
+            sum_ds_d += ds * dl[m];
+            sum_s_dd += sl[m] * dd;
+            sum_ds_dd += apm;
           }
-        }
-      }
-      mu /= m_total;
-
-      double mu_aff = 0.0;
-      for (int i = 0; i < 32; ++i) {
-        const double ds = dy_aff[i];
-        const double dd = -dual_pos[i] - (dual_pos[i] / sl_pos[i]) * ds;
-        mu_aff += (sl_pos[i] + alpha_p_aff * ds) * (dual_pos[i] + alpha_d_aff * dd);
-      }
-      for (std::int32_t p = 0; p < points_; ++p) {
-        const int f = coll_timing_first_[p];
-        const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
-        const double sqrt_bx = std::sqrt(base * z);
-        const double c_half = 0.5 * sqrt_bx / z;
-        for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          const double* sl = &sl_rows[(p * D + j) * 7];
-          const double* dl = &dual_rows[(p * D + j) * 7];
-          double dv = 0.0, da = 0.0, dt = 0.0, dj = 0.0, cj = 0.0;
+          if (rows_skip[pj] == 0u) {
+            const double w0 = ap[0] * inv_s[0];
+            const double wa = ap[1] * inv_s[1] - ap[2] * inv_s[2];
+            const double wt = ap[3] * inv_s[3] - ap[4] * inv_s[4];
+            for (int k = 0; k < 4; ++k) {
+              rhs_aff[f + k] += w0 * a_v[k] + wa * a_a[k] + wt * a_t[k];
+            }
+          }
+          const double wj = ap[5] * inv_s[5] - ap[6] * inv_s[6];
+          const double wj_sbx = wj * sqrt_bx;
+          const double wj_chc = wj * c_half * cj;
           for (int k = 0; k < 4; ++k) {
-            const double dyk = dy_aff[f + k];
-            dv += rd.a_v[k] * dyk;
-            da += rd.a_a[k] * dyk;
-            dt += rd.a_t[k] * dyk;
-            cj += rd.a_j[k] * y[f + k];
-          }
-          for (int k = 0; k < 4; ++k) dj += (sqrt_bx * rd.a_j[k] + c_half * cj * N0[k]) * dy_aff[f + k];
-          const double ds_arr[7] = {-dv, -da, da, -dt, dt, -dj, dj};
-          for (int m = 0; m < 7; ++m) {
-            const double ds = ds_arr[m];
-            const double safe_sl = std::max(sl[m], 1.0e-12);
-            const double dd = -dl[m] - (dl[m] / safe_sl) * ds;
-            mu_aff += (sl[m] + alpha_p_aff * ds) * (dl[m] + alpha_d_aff * dd);
+            rhs_aff[f + k] += wj_sbx * a_j[k] + wj_chc * N0[k];
           }
         }
       }
-      mu_aff /= m_total;
+      const double mu = sum_sd / m_total;
+      const double mu_aff =
+          (sum_sd + alpha_p_aff * sum_ds_d + alpha_d_aff * sum_s_dd + (alpha_p_aff * alpha_d_aff) * sum_ds_dd) / m_total;
       const double ratio = std::min(std::max(mu_aff / std::max(mu, 1.0e-30), 0.0), 1.0);
       const double sigma_mu = ratio * ratio * ratio * mu;
 
-      // Corrector RHS = -grad + left - sigma_mu * right (timeopt_solver_kernel.cuh:364-375, 448)
+      // Corrector RHS assembled in O(1) from pre-accumulated rhs_aff and rhs_sigma
       double corr_rhs[32];
       for (int i = 0; i < 32; ++i) {
-        corr_rhs[i] = -grad[i] + (sigma_mu - aff_prod_pos[i]) / std::max(sl_pos[i], 1.0e-12);
-      }
-      for (std::int32_t p = 0; p < points_; ++p) {
-        const int f = coll_timing_first_[p];
-        const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
-        const double sqrt_bx = std::sqrt(base * z);
-        const double c_half = 0.5 * sqrt_bx / z;
-        for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          const double* sl = &sl_rows[(p * D + j) * 7];
-          const double* ap = &aff_prod_rows[(p * D + j) * 7];
-          double cj = 0.0;
-          for (int k = 0; k < 4; ++k) cj += rd.a_j[k] * y[f + k];
-          double Jj[4];
-          for (int k = 0; k < 4; ++k) Jj[k] = sqrt_bx * rd.a_j[k] + c_half * cj * N0[k];
-
-          auto add_rhs = [&](const double J[4], double c_pos, double c_neg) {
-            const double w = c_pos - c_neg;
-            for (int k = 0; k < 4; ++k) corr_rhs[f + k] += w * J[k];
-          };
-          if (!rd.skip_012) {
-            const double c0 = (ap[0] - sigma_mu) / std::max(sl[0], 1.0e-12);
-            for (int k = 0; k < 4; ++k) corr_rhs[f + k] += c0 * rd.a_v[k];
-            add_rhs(rd.a_a, (ap[1] - sigma_mu) / std::max(sl[1], 1.0e-12),
-                            (ap[2] - sigma_mu) / std::max(sl[2], 1.0e-12));
-            add_rhs(rd.a_t, (ap[3] - sigma_mu) / std::max(sl[3], 1.0e-12),
-                            (ap[4] - sigma_mu) / std::max(sl[4], 1.0e-12));
-          }
-          add_rhs(Jj, (ap[5] - sigma_mu) / std::max(sl[5], 1.0e-12),
-                      (ap[6] - sigma_mu) / std::max(sl[6], 1.0e-12));
-        }
+        corr_rhs[i] = -grad[i] + (sigma_mu - aff_prod_pos[i]) / std::max(sl_pos[i], 1.0e-12) +
+                      rhs_aff[i] - sigma_mu * rhs_sigma[i];
       }
 
       double dy[32] = {};
@@ -1048,29 +1091,30 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
         if (ds < 0.0) ap_max = std::min(ap_max, -sl_pos[i] / ds);
         if (dd_pos[i] < 0.0) ad_max = std::min(ad_max, -dual_pos[i] / dd_pos[i]);
       }
-      std::fill(dd_rows.begin(), dd_rows.end(), 0.0);
       for (std::int32_t p = 0; p < points_; ++p) {
         const int f = coll_timing_first_[p];
         const float* N0 = &coll_N0_[p * 4];
-        double z = 0.0;
-        for (int k = 0; k < 4; ++k) z += N0[k] * y[f + k];
-        z = std::max(z, 1.0e-20);
-        const double sqrt_bx = std::sqrt(base * z);
-        const double c_half = 0.5 * sqrt_bx / z;
+        const double sqrt_bx = sqrt_bx_cache[p];
+        const double c_half = c_half_cache[p];
+        const double dy0 = dy[f + 0], dy1 = dy[f + 1], dy2 = dy[f + 2], dy3 = dy[f + 3];
+        const double n0_dy = static_cast<double>(N0[0]) * dy0 + static_cast<double>(N0[1]) * dy1 +
+                             static_cast<double>(N0[2]) * dy2 + static_cast<double>(N0[3]) * dy3;
         for (std::int32_t j = 0; j < D; ++j) {
-          const RowData& rd = rows[p * D + j];
-          const double* sl = &sl_rows[(p * D + j) * 7];
-          const double* dl = &dual_rows[(p * D + j) * 7];
-          const double* ap = &aff_prod_rows[(p * D + j) * 7];
-          double* ddr = &dd_rows[(p * D + j) * 7];
-          double dv = 0.0, da = 0.0, dt = 0.0, dj = 0.0, cj = 0.0;
-          for (int k = 0; k < 4; ++k) {
-            dv += rd.a_v[k] * dy[f + k];
-            da += rd.a_a[k] * dy[f + k];
-            dt += rd.a_t[k] * dy[f + k];
-            cj += rd.a_j[k] * y[f + k];
-          }
-          for (int k = 0; k < 4; ++k) dj += (sqrt_bx * rd.a_j[k] + c_half * cj * N0[k]) * dy[f + k];
+          const std::size_t pj = static_cast<std::size_t>(p) * D + j;
+          const double* rd = rows_data + pj * 18u;
+          const double* a_v = rd + 0;
+          const double* a_a = rd + 4;
+          const double* a_t = rd + 8;
+          const double* a_j = rd + 12;
+          const double* sl = &sl_rows[pj * 7u];
+          const double* dl = &dual_rows[pj * 7u];
+          const double* ap = &aff_prod_rows[pj * 7u];
+          double* ddr = &dd_rows[pj * 7u];
+          const double dv = a_v[0] * dy0 + a_v[1] * dy1 + a_v[2] * dy2 + a_v[3] * dy3;
+          const double da = a_a[0] * dy0 + a_a[1] * dy1 + a_a[2] * dy2 + a_a[3] * dy3;
+          const double dt = a_t[0] * dy0 + a_t[1] * dy1 + a_t[2] * dy2 + a_t[3] * dy3;
+          const double aj_dy = a_j[0] * dy0 + a_j[1] * dy1 + a_j[2] * dy2 + a_j[3] * dy3;
+          const double dj = sqrt_bx * aj_dy + c_half * cj_cache[pj] * n0_dy;
           const double ds_arr[7] = {-dv, -da, da, -dt, dt, -dj, dj};
           for (int m = 0; m < 7; ++m) {
             const double ds = ds_arr[m];
@@ -1171,24 +1215,23 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       continue;
     }
 
-    // Reconstruct output states at N_dur uniform nodes & 6-point Gauss-Legendre time integration
+    // Reconstruct output states at N_dur uniform nodes & precomputed 6-point Gauss-Legendre time integration
     last_status_[b] = 0;
     last_success_[b] = 1u;
     last_time_[b * N_dur + 0] = 0.0f;
     double accum_t = 0.0;
+    const double ds_int = 1.0 / static_cast<double>(N_int);
     for (std::int32_t i = 0; i < N_int; ++i) {
-      const double s0 = static_cast<double>(i) / static_cast<double>(N_int);
-      const double ds = 1.0 / static_cast<double>(N_int);
       double dt_cell = 0.0;
       for (int q = 0; q < 6; ++q) {
-        const double sq = s0 + ds * kGlNodes01[q];
-        float n0[4], n1[4], n2[4];
-        const int f = eval_clamped_cubic_basis(sq, n0, n1, n2);
-        double xq = 0.0;
-        for (int k = 0; k < 4; ++k) xq += n0[k] * (best_y[f + k] * base);
+        const std::size_t idx = static_cast<std::size_t>(i) * 6u + q;
+        const int f = gl_int_first_[idx];
+        const float* n0 = &gl_int_N0_[idx * 4u];
+        const double xq = (n0[0] * best_y[f + 0] + n0[1] * best_y[f + 1] +
+                           n0[2] * best_y[f + 2] + n0[3] * best_y[f + 3]) * base;
         dt_cell += kGlWeights01[q] / std::sqrt(std::max(xq, 1.0e-20));
       }
-      accum_t += dt_cell * ds;
+      accum_t += dt_cell * ds_int;
       last_time_[b * N_dur + i + 1] = static_cast<float>(accum_t);
     }
     last_duration_[b] = static_cast<float>(accum_t);
@@ -1220,6 +1263,7 @@ TrajectoryTimeOptResult TrajectoryTimeOpt::timeopt(const TrajectoryTimeOptReques
       }
     }
   }
+  });
 
   has_solved_ = true;
   TrajectoryTimeOptResult res;
@@ -1260,7 +1304,8 @@ TrajectoryTimeOptSamples TrajectoryTimeOpt::sample(const float* times, std::int3
   sample_jerk_.assign(elems, std::numeric_limits<float>::quiet_NaN());
   sample_progress_.assign(static_cast<std::size_t>(B) * S, std::numeric_limits<float>::quiet_NaN());
 
-  for (std::int32_t b = 0; b < B; ++b) {
+  internal::cpu_thread_pool().parallel_for(B, 2, [&](int b_begin, int b_end) {
+  for (std::int32_t b = b_begin; b < b_end; ++b) {
     if (last_success_[b] == 0u) continue;
     const float* sc = &last_spatial_controls_[static_cast<std::size_t>(b) * num_spatial * D];
     const float* tc = &last_timing_controls_[static_cast<std::size_t>(b) * kTimingControls];
@@ -1347,6 +1392,7 @@ TrajectoryTimeOptSamples TrajectoryTimeOpt::sample(const float* times, std::int3
       }
     }
   }
+  });
 
   TrajectoryTimeOptSamples out;
   out.position = sample_pos_.data();

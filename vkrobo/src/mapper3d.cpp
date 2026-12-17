@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "vkrobo/compute_backend.h"
+#include "internal/thread_pool.h"
 
 namespace vkrobo {
 namespace {
@@ -171,9 +172,7 @@ void cpu_pba3d_fallback(
   for (std::size_t i = 0; i < total; ++i) {
     if (occ[i] != 0u) f[i] = 0.0f;
   }
-  auto edt1d = [](const float* src, float* dst, int n) {
-    std::vector<int> v(static_cast<std::size_t>(n));
-    std::vector<float> z(static_cast<std::size_t>(n + 1));
+  auto edt1d = [](const float* src, float* dst, int n, int* v, float* z) {
     int k = 0;
     v[0] = 0;
     z[0] = -kInf;
@@ -182,7 +181,7 @@ void cpu_pba3d_fallback(
       if (src[q] >= kInf * 0.5f) continue;
       float s = 0.0f;
       while (true) {
-        const int r = v[static_cast<std::size_t>(k)];
+        const int r = v[k];
         if (src[r] >= kInf * 0.5f) {
           v[0] = q;
           z[0] = -kInf;
@@ -192,7 +191,7 @@ void cpu_pba3d_fallback(
         }
         s = ((src[q] + static_cast<float>(q * q)) - (src[r] + static_cast<float>(r * r))) /
             (2.0f * static_cast<float>(q - r));
-        if (s <= z[static_cast<std::size_t>(k)]) {
+        if (s <= z[k]) {
           --k;
           if (k < 0) {
             k = 0;
@@ -203,9 +202,9 @@ void cpu_pba3d_fallback(
           }
         } else {
           ++k;
-          v[static_cast<std::size_t>(k)] = q;
-          z[static_cast<std::size_t>(k)] = s;
-          z[static_cast<std::size_t>(k + 1)] = kInf;
+          v[k] = q;
+          z[k] = s;
+          z[k + 1] = kInf;
           break;
         }
       }
@@ -216,38 +215,54 @@ void cpu_pba3d_fallback(
     }
     int kk = 0;
     for (int q = 0; q < n; ++q) {
-      while (z[static_cast<std::size_t>(kk + 1)] < static_cast<float>(q)) ++kk;
-      const float d = static_cast<float>(q - v[static_cast<std::size_t>(kk)]);
-      dst[q] = d * d + src[v[static_cast<std::size_t>(kk)]];
+      while (z[kk + 1] < static_cast<float>(q)) ++kk;
+      const float d = static_cast<float>(q - v[kk]);
+      dst[q] = d * d + src[v[kk]];
     }
   };
 
-  std::vector<float> tmp(static_cast<std::size_t>(std::max({nx, ny, nz})));
-  std::vector<float> out1d(tmp.size());
-  // Z pass
-  for (int x = 0; x < nx; ++x) {
-    for (int y = 0; y < ny; ++y) {
-      float* row = &f[(static_cast<std::size_t>(x) * ny + y) * nz];
-      edt1d(row, out1d.data(), nz);
-      std::memcpy(row, out1d.data(), static_cast<std::size_t>(nz) * sizeof(float));
+  const int max_dim = std::max({nx, ny, nz});
+  // Z pass (parallel over x)
+  internal::cpu_thread_pool().parallel_for(nx, 8, [&](int x_begin, int x_end) {
+    std::vector<int> v(static_cast<std::size_t>(max_dim));
+    std::vector<float> zbuf(static_cast<std::size_t>(max_dim + 1));
+    std::vector<float> out1d(static_cast<std::size_t>(max_dim));
+    for (int x = x_begin; x < x_end; ++x) {
+      for (int y = 0; y < ny; ++y) {
+        float* row = &f[(static_cast<std::size_t>(x) * ny + y) * nz];
+        edt1d(row, out1d.data(), nz, v.data(), zbuf.data());
+        std::memcpy(row, out1d.data(), static_cast<std::size_t>(nz) * sizeof(float));
+      }
     }
-  }
-  // Y pass
-  for (int x = 0; x < nx; ++x) {
-    for (int z = 0; z < nz; ++z) {
-      for (int y = 0; y < ny; ++y) tmp[static_cast<std::size_t>(y)] = f[(static_cast<std::size_t>(x) * ny + y) * nz + z];
-      edt1d(tmp.data(), out1d.data(), ny);
-      for (int y = 0; y < ny; ++y) f[(static_cast<std::size_t>(x) * ny + y) * nz + z] = out1d[static_cast<std::size_t>(y)];
+  });
+  // Y pass (parallel over x)
+  internal::cpu_thread_pool().parallel_for(nx, 8, [&](int x_begin, int x_end) {
+    std::vector<int> v(static_cast<std::size_t>(max_dim));
+    std::vector<float> zbuf(static_cast<std::size_t>(max_dim + 1));
+    std::vector<float> tmp(static_cast<std::size_t>(max_dim));
+    std::vector<float> out1d(static_cast<std::size_t>(max_dim));
+    for (int x = x_begin; x < x_end; ++x) {
+      for (int z = 0; z < nz; ++z) {
+        for (int y = 0; y < ny; ++y) tmp[static_cast<std::size_t>(y)] = f[(static_cast<std::size_t>(x) * ny + y) * nz + z];
+        edt1d(tmp.data(), out1d.data(), ny, v.data(), zbuf.data());
+        for (int y = 0; y < ny; ++y) f[(static_cast<std::size_t>(x) * ny + y) * nz + z] = out1d[static_cast<std::size_t>(y)];
+      }
     }
-  }
-  // X pass
-  for (int y = 0; y < ny; ++y) {
-    for (int z = 0; z < nz; ++z) {
-      for (int x = 0; x < nx; ++x) tmp[static_cast<std::size_t>(x)] = f[(static_cast<std::size_t>(x) * ny + y) * nz + z];
-      edt1d(tmp.data(), out1d.data(), nx);
-      for (int x = 0; x < nx; ++x) f[(static_cast<std::size_t>(x) * ny + y) * nz + z] = out1d[static_cast<std::size_t>(x)];
+  });
+  // X pass (parallel over y)
+  internal::cpu_thread_pool().parallel_for(ny, 8, [&](int y_begin, int y_end) {
+    std::vector<int> v(static_cast<std::size_t>(max_dim));
+    std::vector<float> zbuf(static_cast<std::size_t>(max_dim + 1));
+    std::vector<float> tmp(static_cast<std::size_t>(max_dim));
+    std::vector<float> out1d(static_cast<std::size_t>(max_dim));
+    for (int y = y_begin; y < y_end; ++y) {
+      for (int z = 0; z < nz; ++z) {
+        for (int x = 0; x < nx; ++x) tmp[static_cast<std::size_t>(x)] = f[(static_cast<std::size_t>(x) * ny + y) * nz + z];
+        edt1d(tmp.data(), out1d.data(), nx, v.data(), zbuf.data());
+        for (int x = 0; x < nx; ++x) f[(static_cast<std::size_t>(x) * ny + y) * nz + z] = out1d[static_cast<std::size_t>(x)];
+      }
     }
-  }
+  });
   out_nearest.assign(total, -1);
   out_dist.resize(total);
   for (std::size_t i = 0; i < total; ++i) {
@@ -444,88 +459,116 @@ bool Mapper3D::integrate_depth(
   const float safe_step = block_edge / 1.42f;
   const int num_samples = static_cast<int>(std::ceil(2.0f * trunc / safe_step)) + 1;
 
-  // Stage 1: Ray-band block allocation (wp_integrate_camera_project.py:104-108 parity)
-  std::unordered_set<BlockKey, BlockKeyHash> visible_blocks;
-  for (std::int32_t py = 0; py < height; ++py) {
-    for (std::int32_t px = 0; px < width; ++px) {
-      const float d = depth_hw[static_cast<std::size_t>(py * width + px)];
-      if (!std::isfinite(d) || d < cfg_.depth_minimum_distance || d > cfg_.depth_maximum_distance) {
-        continue;
-      }
-      const Vec3 ray_cam{(static_cast<float>(px) - cx) / fx, (static_cast<float>(py) - cy) / fy, 1.0f};
-      const Vec3 ray_w = quat_rotate(q, ray_cam);
-      for (int s = 0; s < num_samples; ++s) {
-        const float frac = (num_samples > 1) ? (static_cast<float>(s) / static_cast<float>(num_samples - 1)) : 0.5f;
-        const float z_samp = d - trunc + frac * (2.0f * trunc);
-        if (z_samp <= 0.0f) continue;
-        const Vec3 pw = cpos + ray_w * z_samp;
-        const std::int32_t gx = static_cast<std::int32_t>(std::floor((pw.x - cfg_.origin[0]) / vs));
-        const std::int32_t gy = static_cast<std::int32_t>(std::floor((pw.y - cfg_.origin[1]) / vs));
-        const std::int32_t gz = static_cast<std::int32_t>(std::floor((pw.z - cfg_.origin[2]) / vs));
-        visible_blocks.insert({floor_div(gx, bs), floor_div(gy, bs), floor_div(gz, bs)});
+  // Stage 1: Parallel ray-band block allocation with per-thread dedup and adjacent-block caching
+  const float inv_fx = 1.0f / fx;
+  const float inv_fy = 1.0f / fy;
+  const float inv_vs = 1.0f / vs;
+  const int n_threads = internal::cpu_thread_pool().total_threads();
+  std::vector<std::unordered_set<BlockKey, BlockKeyHash>> local_vis(static_cast<std::size_t>(n_threads));
+  internal::cpu_thread_pool().parallel_for_dynamic(height, 16, 16, [&](int tid, int py_begin, int py_end) {
+    auto& vis = local_vis[static_cast<std::size_t>(tid)];
+    bool has_last_bk = false;
+    BlockKey last_bk{0, 0, 0};
+    for (std::int32_t py = py_begin; py < py_end; ++py) {
+      const float ry = (static_cast<float>(py) - cy) * inv_fy;
+      const float* row_d = depth_hw.data() + static_cast<std::size_t>(py) * static_cast<std::size_t>(width);
+      for (std::int32_t px = 0; px < width; ++px) {
+        const float d = row_d[px];
+        if (!std::isfinite(d) || d < cfg_.depth_minimum_distance || d > cfg_.depth_maximum_distance) {
+          continue;
+        }
+        const Vec3 ray_cam{(static_cast<float>(px) - cx) * inv_fx, ry, 1.0f};
+        const Vec3 ray_w = quat_rotate(q, ray_cam);
+        for (int s = 0; s < num_samples; ++s) {
+          const float frac = (num_samples > 1) ? (static_cast<float>(s) / static_cast<float>(num_samples - 1)) : 0.5f;
+          const float z_samp = d - trunc + frac * (2.0f * trunc);
+          if (z_samp <= 0.0f) continue;
+          const Vec3 pw = cpos + ray_w * z_samp;
+          const std::int32_t gx = static_cast<std::int32_t>(std::floor((pw.x - cfg_.origin[0]) * inv_vs));
+          const std::int32_t gy = static_cast<std::int32_t>(std::floor((pw.y - cfg_.origin[1]) * inv_vs));
+          const std::int32_t gz = static_cast<std::int32_t>(std::floor((pw.z - cfg_.origin[2]) * inv_vs));
+          const BlockKey bk{floor_div(gx, bs), floor_div(gy, bs), floor_div(gz, bs)};
+          if (!has_last_bk || !(bk == last_bk)) {
+            vis.insert(bk);
+            last_bk = bk;
+            has_last_bk = true;
+          }
+        }
       }
     }
+  });
+  std::unordered_set<BlockKey, BlockKeyHash> visible_blocks;
+  for (const auto& lv : local_vis) {
+    visible_blocks.insert(lv.begin(), lv.end());
   }
 
-  // Stage 2: Gather-based voxel integration (zero float atomics)
+  // Stage 2: Pre-allocate/fetch blocks on main thread, then integrate blocks in parallel (zero float atomics)
+  std::vector<std::pair<BlockKey, TsdfBlock*>> block_tasks;
+  block_tasks.reserve(visible_blocks.size());
   for (const BlockKey& bk : visible_blocks) {
-    TsdfBlock& blk = impl_->get_or_create(bk, cfg_);
-    const std::int32_t base_x = bk.bx * bs;
-    const std::int32_t base_y = bk.by * bs;
-    const std::int32_t base_z = bk.bz * bs;
-    for (std::int32_t lx = 0; lx < bs; ++lx) {
-      for (std::int32_t ly = 0; ly < bs; ++ly) {
-        for (std::int32_t lz = 0; lz < bs; ++lz) {
-          const Vec3 pw{
-              cfg_.origin[0] + (static_cast<float>(base_x + lx) + 0.5f) * vs,
-              cfg_.origin[1] + (static_cast<float>(base_y + ly) + 0.5f) * vs,
-              cfg_.origin[2] + (static_cast<float>(base_z + lz) + 0.5f) * vs,
-          };
-          const Vec3 pc = quat_rotate_inv(q, pw - cpos);
-          if (pc.z < cfg_.depth_minimum_distance || pc.z > cfg_.depth_maximum_distance) continue;
-          const int u = static_cast<int>(std::lround(pc.x * fx / pc.z + cx));
-          const int v = static_cast<int>(std::lround(pc.y * fy / pc.z + cy));
-          if (u < 0 || u >= width || v < 0 || v >= height) continue;
-          const std::size_t pidx = static_cast<std::size_t>(v * width + u);
-          const float d_obs = depth_hw[pidx];
-          if (!std::isfinite(d_obs) || d_obs < cfg_.depth_minimum_distance || d_obs > cfg_.depth_maximum_distance) {
-            continue;
-          }
-          const float raw_sdf = d_obs - pc.z;
-          if (raw_sdf < -trunc) continue;
-          const float sdf = std::min(raw_sdf, trunc);
-          const float w_add = 1.0f;  // wp_integrate_common.py:61-105
-          const std::size_t li = impl_->local_idx(lx, ly, lz, bs);
-          blk.sdf_sum[li] += sdf * w_add;
-          blk.weight[li] += w_add;
-          if (blk.weight[li] > cfg_.accumulator_w_max) {
-            const float scale = cfg_.accumulator_w_max / blk.weight[li];
-            blk.sdf_sum[li] *= scale;
-            blk.weight[li] = cfg_.accumulator_w_max;
-          }
-          if (std::fabs(raw_sdf) <= trunc) {
-            if (rgb_u8 != nullptr && !blk.rgb_sum.empty()) {
-              blk.rgb_sum[li * 4u + 0u] += static_cast<float>((*rgb_u8)[pidx * 3u + 0u]);
-              blk.rgb_sum[li * 4u + 1u] += static_cast<float>((*rgb_u8)[pidx * 3u + 1u]);
-              blk.rgb_sum[li * 4u + 2u] += static_cast<float>((*rgb_u8)[pidx * 3u + 2u]);
-              blk.rgb_sum[li * 4u + 3u] += 1.0f;
+    block_tasks.emplace_back(bk, &impl_->get_or_create(bk, cfg_));
+  }
+  const int n_blocks = static_cast<int>(block_tasks.size());
+  internal::cpu_thread_pool().parallel_for_dynamic(n_blocks, 4, 4, [&](int /*tid*/, int b_begin, int b_end) {
+    for (int bi = b_begin; bi < b_end; ++bi) {
+      const BlockKey bk = block_tasks[static_cast<std::size_t>(bi)].first;
+      TsdfBlock& blk = *block_tasks[static_cast<std::size_t>(bi)].second;
+      const std::int32_t base_x = bk.bx * bs;
+      const std::int32_t base_y = bk.by * bs;
+      const std::int32_t base_z = bk.bz * bs;
+      for (std::int32_t lx = 0; lx < bs; ++lx) {
+        const float pwx = cfg_.origin[0] + (static_cast<float>(base_x + lx) + 0.5f) * vs;
+        for (std::int32_t ly = 0; ly < bs; ++ly) {
+          const float pwy = cfg_.origin[1] + (static_cast<float>(base_y + ly) + 0.5f) * vs;
+          for (std::int32_t lz = 0; lz < bs; ++lz) {
+            const Vec3 pw{pwx, pwy, cfg_.origin[2] + (static_cast<float>(base_z + lz) + 0.5f) * vs};
+            const Vec3 pc = quat_rotate_inv(q, pw - cpos);
+            if (pc.z < cfg_.depth_minimum_distance || pc.z > cfg_.depth_maximum_distance) continue;
+            const float inv_pcz = 1.0f / pc.z;
+            const int u = static_cast<int>(std::lround(pc.x * fx * inv_pcz + cx));
+            const int v = static_cast<int>(std::lround(pc.y * fy * inv_pcz + cy));
+            if (u < 0 || u >= width || v < 0 || v >= height) continue;
+            const std::size_t pidx = static_cast<std::size_t>(v * width + u);
+            const float d_obs = depth_hw[pidx];
+            if (!std::isfinite(d_obs) || d_obs < cfg_.depth_minimum_distance || d_obs > cfg_.depth_maximum_distance) {
+              continue;
             }
-            if (features_hwd != nullptr && cfg_.feature_dim > 0 && !blk.features.empty()) {
-              const std::size_t D = static_cast<std::size_t>(cfg_.feature_dim);
-              for (std::size_t d = 0; d < D; ++d) {
-                blk.features[li * D + d] += (*features_hwd)[pidx * D + d];
+            const float raw_sdf = d_obs - pc.z;
+            if (raw_sdf < -trunc) continue;
+            const float sdf = std::min(raw_sdf, trunc);
+            const float w_add = 1.0f;  // wp_integrate_common.py:61-105
+            const std::size_t li = impl_->local_idx(lx, ly, lz, bs);
+            blk.sdf_sum[li] += sdf * w_add;
+            blk.weight[li] += w_add;
+            if (blk.weight[li] > cfg_.accumulator_w_max) {
+              const float scale = cfg_.accumulator_w_max / blk.weight[li];
+              blk.sdf_sum[li] *= scale;
+              blk.weight[li] = cfg_.accumulator_w_max;
+            }
+            if (std::fabs(raw_sdf) <= trunc) {
+              if (rgb_u8 != nullptr && !blk.rgb_sum.empty()) {
+                blk.rgb_sum[li * 4u + 0u] += static_cast<float>((*rgb_u8)[pidx * 3u + 0u]);
+                blk.rgb_sum[li * 4u + 1u] += static_cast<float>((*rgb_u8)[pidx * 3u + 1u]);
+                blk.rgb_sum[li * 4u + 2u] += static_cast<float>((*rgb_u8)[pidx * 3u + 2u]);
+                blk.rgb_sum[li * 4u + 3u] += 1.0f;
               }
-              blk.feature_weight[li] += 1.0f;
-            }
-            if (instance_slots_hw != nullptr && !blk.instance.empty()) {
-              const std::uint16_t slot = (*instance_slots_hw)[pidx];
-              if (slot != 0u) blk.instance[li] = slot;
+              if (features_hwd != nullptr && cfg_.feature_dim > 0 && !blk.features.empty()) {
+                const std::size_t D = static_cast<std::size_t>(cfg_.feature_dim);
+                for (std::size_t d = 0; d < D; ++d) {
+                  blk.features[li * D + d] += (*features_hwd)[pidx * D + d];
+                }
+                blk.feature_weight[li] += 1.0f;
+              }
+              if (instance_slots_hw != nullptr && !blk.instance.empty()) {
+                const std::uint16_t slot = (*instance_slots_hw)[pidx];
+                if (slot != 0u) blk.instance[li] = slot;
+              }
             }
           }
         }
       }
     }
-  }
+  });
   return true;
 }
 
@@ -898,24 +941,52 @@ bool Mapper3D::compute_esdf(
   std::vector<float> occ_tsdf(total, 1.0f);
   const float occ_thresh = cfg_.esdf_occupancy_threshold_voxels * cfg_.voxel_size;
 
-  for (int x = 0; x < nx; ++x) {
-    const float wx = cfg_.origin[0] - half_x + (static_cast<float>(x) + 0.5f) * evs;
-    const std::int32_t gx = static_cast<std::int32_t>(std::floor((wx - cfg_.origin[0]) / cfg_.voxel_size));
-    for (int y = 0; y < ny; ++y) {
-      const float wy = cfg_.origin[1] - half_y + (static_cast<float>(y) + 0.5f) * evs;
-      const std::int32_t gy = static_cast<std::int32_t>(std::floor((wy - cfg_.origin[1]) / cfg_.voxel_size));
-      for (int z = 0; z < nz; ++z) {
-        const float wz = cfg_.origin[2] - half_z + (static_cast<float>(z) + 0.5f) * evs;
-        const std::int32_t gz = static_cast<std::int32_t>(std::floor((wz - cfg_.origin[2]) / cfg_.voxel_size));
-        float sdf = 0.0f, w = 0.0f;
-        if (impl_->query_voxel_sdf(gx, gy, gz, cfg_, semantic_filter, sdf, w) && sdf <= occ_thresh) {
-          const std::size_t flat = (static_cast<std::size_t>(x) * ny + y) * nz + z;
-          occ[flat] = 1u;
-          occ_tsdf[flat] = sdf;
+  const std::int32_t bs = cfg_.block_size;
+  const float inv_vs = 1.0f / cfg_.voxel_size;
+  internal::cpu_thread_pool().parallel_for(nx, 8, [&](int x_begin, int x_end) {
+    for (int x = x_begin; x < x_end; ++x) {
+      const float wx = cfg_.origin[0] - half_x + (static_cast<float>(x) + 0.5f) * evs;
+      const std::int32_t gx = static_cast<std::int32_t>(std::floor((wx - cfg_.origin[0]) * inv_vs));
+      const std::int32_t bx = floor_div(gx, bs);
+      const std::int32_t lx = floor_mod(gx, bs);
+      for (int y = 0; y < ny; ++y) {
+        const float wy = cfg_.origin[1] - half_y + (static_cast<float>(y) + 0.5f) * evs;
+        const std::int32_t gy = static_cast<std::int32_t>(std::floor((wy - cfg_.origin[1]) * inv_vs));
+        const std::int32_t by = floor_div(gy, bs);
+        const std::int32_t ly = floor_mod(gy, bs);
+        bool has_cached_bz = false;
+        std::int32_t cached_bz = 0;
+        const TsdfBlock* cached_blk = nullptr;
+        const std::size_t flat_xy = (static_cast<std::size_t>(x) * ny + y) * nz;
+        for (int z = 0; z < nz; ++z) {
+          const float wz = cfg_.origin[2] - half_z + (static_cast<float>(z) + 0.5f) * evs;
+          const std::int32_t gz = static_cast<std::int32_t>(std::floor((wz - cfg_.origin[2]) * inv_vs));
+          const std::int32_t bz = floor_div(gz, bs);
+          if (!has_cached_bz || bz != cached_bz) {
+            cached_bz = bz;
+            has_cached_bz = true;
+            auto it = impl_->blocks.find(BlockKey{bx, by, bz});
+            cached_blk = (it != impl_->blocks.end()) ? &it->second : nullptr;
+          }
+          if (cached_blk == nullptr) continue;
+          const std::size_t li = impl_->local_idx(lx, ly, floor_mod(gz, bs), bs);
+          const float w = cached_blk->weight[li];
+          const float st = cached_blk->static_sdf[li];
+          const bool has_dyn = (w >= cfg_.minimum_tsdf_weight) &&
+                               impl_->voxel_passes_filter(*cached_blk, li, cfg_, semantic_filter);
+          const bool has_stat = std::isfinite(st);
+          if (!has_dyn && !has_stat) continue;
+          const float sdf = (has_dyn && has_stat) ? std::min(cached_blk->sdf_sum[li] / w, st)
+                            : (has_dyn ? (cached_blk->sdf_sum[li] / w) : st);
+          if (sdf <= occ_thresh) {
+            const std::size_t flat = flat_xy + static_cast<std::size_t>(z);
+            occ[flat] = 1u;
+            occ_tsdf[flat] = sdf;
+          }
         }
       }
     }
-  }
+  });
 
   std::vector<std::int32_t> nearest;
   if (backend_ != nullptr) {

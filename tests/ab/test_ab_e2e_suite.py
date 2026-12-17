@@ -91,6 +91,9 @@ def _detect_ab_mode() -> str:
 
 
 AB_MODE = _detect_ab_mode()
+if AB_MODE == "cpu_vs_vulkan":
+    # Guarantee Pure GPU shader comparison rather than comparing CPU vs auto-hybrid CPU.
+    os.environ.setdefault("VKROBO_EXEC_POLICY", "gpu_only")
 AB_RECORDS: List[Tuple[str, str, float, float, str]] = []
 
 

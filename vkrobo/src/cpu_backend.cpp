@@ -2,178 +2,27 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "vkrobo/compute_backend.h"
 #include "vkrobo/target_limits.h"
+#include "internal/thread_pool.h"
+
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <exception>
-#include <functional>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace vkrobo {
 namespace {
 
-// Lightweight persistent thread pool for batch-parallel CPU reference kernels (zero external deps).
-class CpuThreadPool {
- public:
-  CpuThreadPool() {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const unsigned total = std::min(8u, std::max(1u, hw));
-    num_workers_ = (total > 1u) ? (total - 1u) : 0u;
-    workers_.reserve(num_workers_);
-    for (unsigned w = 0; w < num_workers_; ++w) {
-      workers_.emplace_back([this, w]() { worker_loop(w); });
-    }
-  }
-
-  ~CpuThreadPool() {
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      stop_ = true;
-      ++generation_;
-    }
-    cv_start_.notify_all();
-    for (auto& t : workers_) {
-      if (t.joinable()) t.join();
-    }
-  }
-
-  template <typename Fn>
-  void parallel_for(int count, int min_parallel, Fn&& fn) {
-    if (count <= 0) return;
-    if (num_workers_ == 0u || count < min_parallel) {
-      fn(0, count);
-      return;
-    }
-    bool expected = false;
-    if (!in_use_.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
-      fn(0, count);
-      return;
-    }
-
-    // Outer guard releases `in_use_` even if setup throws before workers start.
-    struct InUseGuard {
-      CpuThreadPool* pool;
-      ~InUseGuard() { pool->in_use_.store(false, std::memory_order_release); }
-    } in_use_guard{this};
-
-    const int n_threads = std::min(static_cast<int>(num_workers_ + 1u), count);
-    const int n_workers_active = n_threads - 1;
-    std::function<void(int, int)> task = [&](int s, int e) { fn(s, e); };
-    std::exception_ptr worker_exc = nullptr;
-    std::mutex exc_mu;
-    {
-      std::lock_guard<std::mutex> lk(mu_);
-      current_task_ = &task;
-      current_exc_ = &worker_exc;
-      current_exc_mu_ = &exc_mu;
-      current_count_ = count;
-      current_threads_ = n_threads;
-      remaining_workers_.store(n_workers_active, std::memory_order_relaxed);
-      ++generation_;
-    }
-
-    // Inner guard declared AFTER stack locals so reverse destruction joins all workers
-    // and clears shared pointers BEFORE `exc_mu`, `worker_exc`, and `task` are destroyed.
-    struct WorkerJoinGuard {
-      CpuThreadPool* pool;
-      ~WorkerJoinGuard() {
-        if (pool->remaining_workers_.load(std::memory_order_acquire) > 0) {
-          std::unique_lock<std::mutex> lk(pool->done_mu_);
-          pool->cv_done_.wait(lk, [&]() {
-            return pool->remaining_workers_.load(std::memory_order_acquire) == 0;
-          });
-        }
-        std::lock_guard<std::mutex> lk(pool->mu_);
-        pool->current_task_ = nullptr;
-        pool->current_exc_ = nullptr;
-        pool->current_exc_mu_ = nullptr;
-      }
-    } join_guard{this};
-
-    cv_start_.notify_all();
-
-    const int c_begin = static_cast<int>((static_cast<std::int64_t>(count) * n_workers_active) / n_threads);
-    fn(c_begin, count);
-
-    if (remaining_workers_.load(std::memory_order_acquire) > 0) {
-      std::unique_lock<std::mutex> lk(done_mu_);
-      cv_done_.wait(lk, [&]() { return remaining_workers_.load(std::memory_order_acquire) == 0; });
-    }
-    if (worker_exc) std::rethrow_exception(worker_exc);
-  }
-
- private:
-  void worker_loop(unsigned worker_idx) {
-    std::uint64_t seen_gen = 0;
-    for (;;) {
-      std::function<void(int, int)>* task = nullptr;
-      std::exception_ptr* exc_slot = nullptr;
-      std::mutex* exc_mu = nullptr;
-      int count = 0;
-      int n_threads = 1;
-      {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_start_.wait(lk, [&]() { return generation_ != seen_gen; });
-        seen_gen = generation_;
-        if (stop_) return;
-        task = current_task_;
-        exc_slot = current_exc_;
-        exc_mu = current_exc_mu_;
-        count = current_count_;
-        n_threads = current_threads_;
-      }
-      if (task != nullptr && static_cast<int>(worker_idx) < n_threads - 1) {
-        const int begin = static_cast<int>((static_cast<std::int64_t>(count) * worker_idx) / n_threads);
-        const int end = static_cast<int>((static_cast<std::int64_t>(count) * (worker_idx + 1u)) / n_threads);
-        if (begin < end) {
-          try {
-            (*task)(begin, end);
-          } catch (...) {
-            if (exc_slot != nullptr && exc_mu != nullptr) {
-              std::lock_guard<std::mutex> elk(*exc_mu);
-              if (!*exc_slot) *exc_slot = std::current_exception();
-            }
-          }
-        }
-        if (remaining_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-          std::lock_guard<std::mutex> lk(done_mu_);
-          cv_done_.notify_one();
-        }
-      }
-    }
-  }
-
-  unsigned num_workers_ = 0u;
-  std::vector<std::thread> workers_;
-  std::mutex mu_;
-  std::condition_variable cv_start_;
-  std::mutex done_mu_;
-  std::condition_variable cv_done_;
-  std::uint64_t generation_ = 0;
-  bool stop_ = false;
-  std::function<void(int, int)>* current_task_ = nullptr;
-  std::exception_ptr* current_exc_ = nullptr;
-  std::mutex* current_exc_mu_ = nullptr;
-  int current_count_ = 0;
-  int current_threads_ = 1;
-  std::atomic<int> remaining_workers_{0};
-  std::atomic<bool> in_use_{false};
-};
-
-inline CpuThreadPool& cpu_thread_pool() {
-  static CpuThreadPool pool;
-  return pool;
-}
+using internal::CpuThreadPool;
+using internal::cpu_thread_pool;
 
 constexpr float kSdfEps = 1.0e-6f;
 
@@ -574,7 +423,9 @@ inline Vec4 voxel_local_sdf(
 
 class CpuBackend final : public ComputeBackend {
  public:
-  explicit CpuBackend(const RobotArtifact& artifact) : artifact_(artifact) {}
+  explicit CpuBackend(const RobotArtifact& artifact) : artifact_(artifact) {
+    build_self_collision_link_groups();
+  }
 
   BackendKind kind() const noexcept override { return BackendKind::kCpu; }
   std::string device_name() const override { return "CPU Reference (C++17)"; }
@@ -740,6 +591,97 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  // Fast FK pass that computes only cumul_transforms and robot_spheres (skips unused tool pose/Jacobians).
+  bool compute_kinematics_spheres_only(
+      const std::vector<float>& q_batch,
+      std::int32_t batch_size,
+      std::vector<float>& out_cumul,
+      std::vector<float>& out_spheres,
+      std::string& error_out) {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    const int S = artifact_.num_spheres;
+    if (batch_size <= 0 ||
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D) != q_batch.size()) {
+      error_out = "Invalid q_batch size for compute_kinematics_spheres_only";
+      return false;
+    }
+    out_cumul.resize(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) * 12u);
+    out_spheres.resize(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(S) * 4u);
+
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      float local_m[12];
+      for (int b = b_begin; b < b_end; ++b) {
+        const float* q = q_batch.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
+        float* cumul = out_cumul.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
+        for (int k = 0; k < 12; ++k) cumul[k] = artifact_.fixed_transforms[static_cast<std::size_t>(k)];
+        for (int l = 1; l < L; ++l) {
+          const float* tf = artifact_.fixed_transforms.data() + static_cast<std::size_t>(l * 12);
+          for (int k = 0; k < 12; ++k) local_m[k] = tf[k];
+          const int jtype = artifact_.joint_map_type[static_cast<std::size_t>(l)];
+          if (jtype != static_cast<int>(JointType::kFixed)) {
+            const int jidx = artifact_.joint_map[static_cast<std::size_t>(l)];
+            const float scale = artifact_.joint_offset_map[static_cast<std::size_t>(l * 2 + 0)];
+            const float bias = artifact_.joint_offset_map[static_cast<std::size_t>(l * 2 + 1)];
+            const float q_eff = scale * q[jidx] + bias;
+            if (jtype >= static_cast<int>(JointType::kXPrismatic) &&
+                jtype <= static_cast<int>(JointType::kZPrismatic)) {
+              const int axis = jtype - static_cast<int>(JointType::kXPrismatic);
+              local_m[3] += tf[0 + axis] * q_eff;
+              local_m[7] += tf[4 + axis] * q_eff;
+              local_m[11] += tf[8 + axis] * q_eff;
+            } else if (jtype >= static_cast<int>(JointType::kXRevolute) &&
+                       jtype <= static_cast<int>(JointType::kZRevolute)) {
+              const float s = std::sin(q_eff);
+              const float c = std::cos(q_eff);
+              if (jtype == static_cast<int>(JointType::kXRevolute)) {
+                for (int r = 0; r < 3; ++r) {
+                  const float c1 = tf[r * 4 + 1];
+                  const float c2 = tf[r * 4 + 2];
+                  local_m[r * 4 + 1] = c * c1 + s * c2;
+                  local_m[r * 4 + 2] = c * c2 - s * c1;
+                }
+              } else if (jtype == static_cast<int>(JointType::kYRevolute)) {
+                for (int r = 0; r < 3; ++r) {
+                  const float c0 = tf[r * 4 + 0];
+                  const float c2 = tf[r * 4 + 2];
+                  local_m[r * 4 + 0] = c * c0 - s * c2;
+                  local_m[r * 4 + 2] = c * c2 + s * c0;
+                }
+              } else {  // ZRevolute
+                for (int r = 0; r < 3; ++r) {
+                  const float c0 = tf[r * 4 + 0];
+                  const float c1 = tf[r * 4 + 1];
+                  local_m[r * 4 + 0] = c * c0 + s * c1;
+                  local_m[r * 4 + 1] = c * c1 - s * c0;
+                }
+              }
+            }
+          }
+          const int parent = artifact_.link_map[static_cast<std::size_t>(l)];
+          mul_3x4(
+              cumul + static_cast<std::size_t>(parent) * 12u,
+              local_m,
+              cumul + static_cast<std::size_t>(l) * 12u);
+        }
+        for (int s = 0; s < S; ++s) {
+          const int link_idx = artifact_.link_sphere_map[static_cast<std::size_t>(s)];
+          const float* lm = cumul + static_cast<std::size_t>(link_idx) * 12u;
+          const float lx = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 0)];
+          const float ly = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 1)];
+          const float lz = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 2)];
+          const float lr = artifact_.link_spheres[static_cast<std::size_t>(s * 4 + 3)];
+          const std::size_t out_idx = static_cast<std::size_t>((b * S + s) * 4);
+          out_spheres[out_idx + 0] = lm[0] * lx + lm[1] * ly + lm[2] * lz + lm[3];
+          out_spheres[out_idx + 1] = lm[4] * lx + lm[5] * ly + lm[6] * lz + lm[7];
+          out_spheres[out_idx + 2] = lm[8] * lx + lm[9] * ly + lm[10] * lz + lm[11];
+          out_spheres[out_idx + 3] = lr;
+        }
+      }
+    });
+    return true;
+  }
+
   bool compute_kinematics_backward(
       const std::vector<float>& cumul_transforms,
       const std::vector<float>& grad_spheres,
@@ -877,6 +819,106 @@ class CpuBackend final : public ComputeBackend {
     return true;
   }
 
+  // Fast backward pass for collision-only gradients (no tool pose gradients); skips zero-collision states in O(1).
+  void compute_kinematics_backward_spheres_only(
+      const std::vector<float>& cumul_transforms,
+      const std::vector<float>& grad_spheres,
+      const std::vector<float>& self_dist,
+      const std::vector<float>& world_dist,
+      std::int32_t batch_size,
+      std::vector<float>& out_grad_q) {
+    const int L = artifact_.num_links;
+    const int D = artifact_.num_dof;
+    const int S = artifact_.num_spheres;
+    const int W = artifact_.influence_word_count;
+    out_grad_q.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D), 0.0f);
+
+    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+      std::vector<Vec3> link_moment(static_cast<std::size_t>(L));
+      std::vector<Vec3> link_force(static_cast<std::size_t>(L));
+      for (int b = b_begin; b < b_end; ++b) {
+        const float sd = (static_cast<std::size_t>(b) < self_dist.size()) ? self_dist[static_cast<std::size_t>(b)] : 0.0f;
+        const float wd = (static_cast<std::size_t>(b) < world_dist.size()) ? world_dist[static_cast<std::size_t>(b)] : 0.0f;
+        if (sd == 0.0f && wd == 0.0f) continue;
+
+        const float* cumul = cumul_transforms.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(L) * 12u;
+        std::fill(link_moment.begin(), link_moment.end(), Vec3{0.0f, 0.0f, 0.0f});
+        std::fill(link_force.begin(), link_force.end(), Vec3{0.0f, 0.0f, 0.0f});
+
+        const float* gs = grad_spheres.data() + static_cast<std::size_t>(b) * static_cast<std::size_t>(S) * 4u;
+        bool any_nonzero = false;
+        for (int s = 0; s < S; ++s) {
+          const Vec3 f{gs[s * 4 + 0], gs[s * 4 + 1], gs[s * 4 + 2]};
+          if (f.x == 0.0f && f.y == 0.0f && f.z == 0.0f) continue;
+          any_nonzero = true;
+          const int link_idx = artifact_.link_sphere_map[static_cast<std::size_t>(s)];
+          const float* lm = cumul + static_cast<std::size_t>(link_idx) * 12u;
+          const float lx = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 0u];
+          const float ly = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 1u];
+          const float lz = artifact_.link_spheres[static_cast<std::size_t>(s) * 4u + 2u];
+          const Vec3 p_world{
+              lm[0] * lx + lm[1] * ly + lm[2] * lz + lm[3],
+              lm[4] * lx + lm[5] * ly + lm[6] * lz + lm[7],
+              lm[8] * lx + lm[9] * ly + lm[10] * lz + lm[11],
+          };
+          const Vec3 m = cross3(p_world, f);
+          link_moment[static_cast<std::size_t>(link_idx)].x += m.x;
+          link_moment[static_cast<std::size_t>(link_idx)].y += m.y;
+          link_moment[static_cast<std::size_t>(link_idx)].z += m.z;
+          link_force[static_cast<std::size_t>(link_idx)].x += f.x;
+          link_force[static_cast<std::size_t>(link_idx)].y += f.y;
+          link_force[static_cast<std::size_t>(link_idx)].z += f.z;
+        }
+        if (!any_nonzero) continue;
+
+        for (int j = 0; j < D; ++j) {
+          float gq = 0.0f;
+          const int start = artifact_.joint_links_offsets[static_cast<std::size_t>(j)];
+          const int end = artifact_.joint_links_offsets[static_cast<std::size_t>(j + 1)];
+          for (int k = start; k < end; ++k) {
+            const int jlink = artifact_.joint_links_data[static_cast<std::size_t>(k)];
+            Vec3 sub_m{0.0f, 0.0f, 0.0f};
+            Vec3 sub_f{0.0f, 0.0f, 0.0f};
+            for (int wi = 0; wi < W; ++wi) {
+              std::uint32_t word =
+                  artifact_.joint_link_influence_words[static_cast<std::size_t>(jlink) * static_cast<std::size_t>(W) + static_cast<std::size_t>(wi)];
+              while (word != 0u) {
+                const int bit = __builtin_ctz(word);
+                word &= (word - 1u);
+                const int out_l = wi * 32 + bit;
+                if (out_l >= L) break;
+                sub_m.x += link_moment[static_cast<std::size_t>(out_l)].x;
+                sub_m.y += link_moment[static_cast<std::size_t>(out_l)].y;
+                sub_m.z += link_moment[static_cast<std::size_t>(out_l)].z;
+                sub_f.x += link_force[static_cast<std::size_t>(out_l)].x;
+                sub_f.y += link_force[static_cast<std::size_t>(out_l)].y;
+                sub_f.z += link_force[static_cast<std::size_t>(out_l)].z;
+              }
+            }
+            const float* jm = cumul + static_cast<std::size_t>(jlink) * 12u;
+            const int jtype = artifact_.joint_map_type[static_cast<std::size_t>(jlink)];
+            const float axis_scale = artifact_.joint_offset_map[static_cast<std::size_t>(jlink) * 2u];
+            if (jtype >= static_cast<int>(JointType::kXRevolute) &&
+                jtype <= static_cast<int>(JointType::kZRevolute)) {
+              const int a = jtype - static_cast<int>(JointType::kXRevolute);
+              const Vec3 axis{jm[0 + a], jm[4 + a], jm[8 + a]};
+              const Vec3 j_origin{jm[3], jm[7], jm[11]};
+              const Vec3 torque = cross3(j_origin, sub_f);
+              const Vec3 net_m{sub_m.x - torque.x, sub_m.y - torque.y, sub_m.z - torque.z};
+              gq += axis_scale * (axis.x * net_m.x + axis.y * net_m.y + axis.z * net_m.z);
+            } else if (jtype >= static_cast<int>(JointType::kXPrismatic) &&
+                       jtype <= static_cast<int>(JointType::kZPrismatic)) {
+              const int a = jtype - static_cast<int>(JointType::kXPrismatic);
+              const Vec3 axis{jm[0 + a], jm[4 + a], jm[8 + a]};
+              gq += axis_scale * (axis.x * sub_f.x + axis.y * sub_f.y + axis.z * sub_f.z);
+            }
+          }
+          out_grad_q[static_cast<std::size_t>(b) * static_cast<std::size_t>(D) + static_cast<std::size_t>(j)] = gq;
+        }
+      }
+    });
+  }
+
   bool compute_self_collision(
       const std::vector<float>& robot_spheres,
       std::int32_t batch_size,
@@ -895,41 +937,109 @@ class CpuBackend final : public ComputeBackend {
     out.distances.assign(static_cast<std::size_t>(batch_size), 0.0f);
     out.sphere_gradients.assign(static_cast<std::size_t>(batch_size * S * 4), 0.0f);
 
-    cpu_thread_pool().parallel_for(batch_size, 2048, [&](int b_begin, int b_end) {
+    const int L = artifact_.num_links;
+    cpu_thread_pool().parallel_for_dynamic(batch_size, 64, 16, [&](int /*tid*/, int b_begin, int b_end) {
       std::vector<Vec4> padded(static_cast<std::size_t>(S));
       std::vector<float> best_d(static_cast<std::size_t>(S));
       std::vector<int> best_partner(static_cast<std::size_t>(S));
+      std::vector<float> lmin_x(static_cast<std::size_t>(L));
+      std::vector<float> lmax_x(static_cast<std::size_t>(L));
+      std::vector<float> lmin_y(static_cast<std::size_t>(L));
+      std::vector<float> lmax_y(static_cast<std::size_t>(L));
+      std::vector<float> lmin_z(static_cast<std::size_t>(L));
+      std::vector<float> lmax_z(static_cast<std::size_t>(L));
+      const std::int32_t* lmap = artifact_.link_sphere_map.data();
+      const float* sc_off = artifact_.self_collision_offsets.data();
+      const bool use_broadphase = (mode == SelfCollisionMode::kMax || mode == SelfCollisionMode::kSum) &&
+                                  !sc_link_groups_.empty() && L > 0 &&
+                                  artifact_.link_sphere_map.size() == static_cast<std::size_t>(S);
+
       for (int b = b_begin; b < b_end; ++b) {
       const float* sph_in = robot_spheres.data() + static_cast<std::size_t>(b * S * 4);
       float* grad_out = out.sphere_gradients.data() + static_cast<std::size_t>(b * S * 4);
-      for (int s = 0; s < S; ++s) {
-        padded[static_cast<std::size_t>(s)] = Vec4{
-            sph_in[s * 4 + 0],
-            sph_in[s * 4 + 1],
-            sph_in[s * 4 + 2],
-            sph_in[s * 4 + 3] + artifact_.self_collision_offsets[static_cast<std::size_t>(s)],
-        };
+      if (use_broadphase) {
+        constexpr float kInf = std::numeric_limits<float>::infinity();
+        for (int l = 0; l < L; ++l) {
+          lmin_x[l] = kInf; lmax_x[l] = -kInf;
+          lmin_y[l] = kInf; lmax_y[l] = -kInf;
+          lmin_z[l] = kInf; lmax_z[l] = -kInf;
+        }
+        for (int s = 0; s < S; ++s) {
+          const float sx = sph_in[s * 4 + 0];
+          const float sy = sph_in[s * 4 + 1];
+          const float sz = sph_in[s * 4 + 2];
+          const float sr = sph_in[s * 4 + 3] + sc_off[s];
+          padded[static_cast<std::size_t>(s)] = Vec4{sx, sy, sz, sr};
+          if (sr >= 0.0f) {
+            const int l = lmap[s];
+            if (sx - sr < lmin_x[l]) lmin_x[l] = sx - sr;
+            if (sx + sr > lmax_x[l]) lmax_x[l] = sx + sr;
+            if (sy - sr < lmin_y[l]) lmin_y[l] = sy - sr;
+            if (sy + sr > lmax_y[l]) lmax_y[l] = sy + sr;
+            if (sz - sr < lmin_z[l]) lmin_z[l] = sz - sr;
+            if (sz + sr > lmax_z[l]) lmax_z[l] = sz + sr;
+          }
+        }
+      } else {
+        for (int s = 0; s < S; ++s) {
+          padded[static_cast<std::size_t>(s)] = Vec4{
+              sph_in[s * 4 + 0],
+              sph_in[s * 4 + 1],
+              sph_in[s * 4 + 2],
+              sph_in[s * 4 + 3] + sc_off[s],
+          };
+        }
       }
 
       if (mode == SelfCollisionMode::kMax) {
         float max_d = 0.0f;
         int max_a = -1;
         int max_b = -1;
-        for (int p = 0; p < P; ++p) {
-          const int a = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 0)];
-          const int c = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 1)];
-          const Vec4& sa = padded[static_cast<std::size_t>(a)];
-          const Vec4& sb = padded[static_cast<std::size_t>(c)];
-          if (sa.w < 0.0f || sb.w < 0.0f) continue;
-          const float rsum = sa.w + sb.w;
-          const float dx = sa.x - sb.x;
-          const float dy = sa.y - sb.y;
-          const float dz = sa.z - sb.z;
-          const float d_raw = rsum * rsum - (dx * dx + dy * dy + dz * dz);
-          if (d_raw > max_d) {
-            max_d = d_raw;
-            max_a = a;
-            max_b = c;
+        if (use_broadphase) {
+          for (const auto& grp : sc_link_groups_) {
+            const int la = grp.link_a;
+            const int lb = grp.link_b;
+            if (lmax_x[la] < lmin_x[lb] || lmax_x[lb] < lmin_x[la] ||
+                lmax_y[la] < lmin_y[lb] || lmax_y[lb] < lmin_y[la] ||
+                lmax_z[la] < lmin_z[lb] || lmax_z[lb] < lmin_z[la]) {
+              continue;
+            }
+            const std::size_t end_i = grp.offset + grp.count;
+            for (std::size_t gi = grp.offset; gi < end_i; ++gi) {
+              const int a = sc_grouped_pairs_[gi * 2u + 0u];
+              const int c = sc_grouped_pairs_[gi * 2u + 1u];
+              const Vec4& sa = padded[static_cast<std::size_t>(a)];
+              const Vec4& sb = padded[static_cast<std::size_t>(c)];
+              if (sa.w < 0.0f || sb.w < 0.0f) continue;
+              const float rsum = sa.w + sb.w;
+              const float dx = sa.x - sb.x;
+              const float dy = sa.y - sb.y;
+              const float dz = sa.z - sb.z;
+              const float d_raw = rsum * rsum - (dx * dx + dy * dy + dz * dz);
+              if (d_raw > max_d) {
+                max_d = d_raw;
+                max_a = a;
+                max_b = c;
+              }
+            }
+          }
+        } else {
+          for (int p = 0; p < P; ++p) {
+            const int a = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 0)];
+            const int c = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 1)];
+            const Vec4& sa = padded[static_cast<std::size_t>(a)];
+            const Vec4& sb = padded[static_cast<std::size_t>(c)];
+            if (sa.w < 0.0f || sb.w < 0.0f) continue;
+            const float rsum = sa.w + sb.w;
+            const float dx = sa.x - sb.x;
+            const float dy = sa.y - sb.y;
+            const float dz = sa.z - sb.z;
+            const float d_raw = rsum * rsum - (dx * dx + dy * dy + dz * dz);
+            if (d_raw > max_d) {
+              max_d = d_raw;
+              max_a = a;
+              max_b = c;
+            }
           }
         }
         if (max_d > 0.0f && max_a >= 0) {
@@ -950,6 +1060,44 @@ class CpuBackend final : public ComputeBackend {
         }
       } else if (mode == SelfCollisionMode::kSum) {
         float sum_d = 0.0f;
+        if (use_broadphase) {
+          for (const auto& grp : sc_link_groups_) {
+            const int la = grp.link_a;
+            const int lb = grp.link_b;
+            if (lmax_x[la] < lmin_x[lb] || lmax_x[lb] < lmin_x[la] ||
+                lmax_y[la] < lmin_y[lb] || lmax_y[lb] < lmin_y[la] ||
+                lmax_z[la] < lmin_z[lb] || lmax_z[lb] < lmin_z[la]) {
+              continue;
+            }
+            const std::size_t end_i = grp.offset + grp.count;
+            for (std::size_t gi = grp.offset; gi < end_i; ++gi) {
+              const int a = sc_grouped_pairs_[gi * 2u + 0u];
+              const int c = sc_grouped_pairs_[gi * 2u + 1u];
+              const Vec4& sa = padded[static_cast<std::size_t>(a)];
+              const Vec4& sb = padded[static_cast<std::size_t>(c)];
+              if (sa.w < 0.0f || sb.w < 0.0f) continue;
+              const float rsum = sa.w + sb.w;
+              const float dx = sa.x - sb.x;
+              const float dy = sa.y - sb.y;
+              const float dz = sa.z - sb.z;
+              const float d_raw = rsum * rsum - (dx * dx + dy * dy + dz * dz);
+              if (d_raw > 0.0f) {
+                sum_d += d_raw;
+                const float gx = weight * (sb.x - sa.x);
+                const float gy = weight * (sb.y - sa.y);
+                const float gz = weight * (sb.z - sa.z);
+                grad_out[a * 4 + 0] += gx;
+                grad_out[a * 4 + 1] += gy;
+                grad_out[a * 4 + 2] += gz;
+                grad_out[a * 4 + 3] = -weight;
+                grad_out[c * 4 + 0] -= gx;
+                grad_out[c * 4 + 1] -= gy;
+                grad_out[c * 4 + 2] -= gz;
+                grad_out[c * 4 + 3] = -weight;
+              }
+            }
+          }
+        } else {
         for (int p = 0; p < P; ++p) {
           const int a = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 0)];
           const int c = artifact_.self_collision_pairs[static_cast<std::size_t>(p * 2 + 1)];
@@ -975,6 +1123,7 @@ class CpuBackend final : public ComputeBackend {
             grad_out[c * 4 + 2] -= gz;
             grad_out[c * 4 + 3] = -weight;
           }
+        }
         }
         out.distances[static_cast<std::size_t>(b)] = 0.5f * weight * sum_d;
       } else {  // kPerSphereMax
@@ -1255,16 +1404,24 @@ class CpuBackend final : public ComputeBackend {
     };
 
     auto to_local_pt = [](const InvPose& inv, const Vec3& wp) noexcept -> Vec3 {
+      if (inv.qx == 0.0f && inv.qy == 0.0f && inv.qz == 0.0f && inv.qw == 1.0f) {
+        return Vec3{wp.x + inv.tx, wp.y + inv.ty, wp.z + inv.tz};
+      }
       const Vec3 rot = rotate_quat_wxyz(inv.qw, inv.qx, inv.qy, inv.qz, wp);
       return Vec3{rot.x + inv.tx, rot.y + inv.ty, rot.z + inv.tz};
     };
 
     auto eval_swept_obs = [&](const InvPose& inv, auto&& sdf_fn,
                               const Vec3& cur_w, const Vec3& prev_w, const Vec3& next_w,
-                              bool has_prev, bool has_next, float r_adj) noexcept -> Vec4 {
+                              bool has_prev, bool has_next, float r_adj, float max_half_dist) noexcept -> Vec4 {
       const Vec3 l_cur = to_local_pt(inv, cur_w);
       const Vec4 cur_sdf = sdf_fn(l_cur);
       const float cur_pen = -cur_sdf.x + r_adj;
+      // Exact early exit: rotation preserves segment length, so if cur_pen <= 0 and
+      // sweep_jump >= max(half_dist_prev, half_dist_next), both sweep_seg loops exit at k=0 with 0 contribution.
+      if (cur_pen <= 0.0f && sweep_jump(cur_pen, r_adj) >= max_half_dist) {
+        return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
+      }
       const Vec4 cur_c = activated_contrib(cur_sdf, r_adj);
       Vec4 contrib = cur_c;
 
@@ -1297,16 +1454,62 @@ class CpuBackend final : public ComputeBackend {
       if (has_next) sweep_seg(to_local_pt(inv, next_w));
 
       if (contrib.x > 0.0f) {
+        if (inv.qx == 0.0f && inv.qy == 0.0f && inv.qz == 0.0f && inv.qw == 1.0f) {
+          return contrib;
+        }
         const Vec3 gw = rotate_quat_wxyz(inv.qw, -inv.qx, -inv.qy, -inv.qz, Vec3{contrib.y, contrib.z, contrib.w});
         return Vec4{contrib.x, gw.x, gw.y, gw.z};
       }
       return Vec4{0.0f, 0.0f, 0.0f, 0.0f};
     };
 
+    // Precompute 3x3 rotation matrix rows for active cuboids to accelerate NEON/scalar local transform.
+    struct FastCuboid {
+      std::size_t idx;
+      float r00, r01, r02, tx;
+      float r10, r11, r12, ty;
+      float r20, r21, r22, tz;
+      float hx, hy, hz;
+      std::uint32_t layer_mask;
+      bool is_identity_rot;
+    };
+    std::vector<FastCuboid> fast_cuboids;
+    fast_cuboids.reserve(scene.cuboids.size());
+    for (std::size_t ci = 0; ci < scene.cuboids.size(); ++ci) {
+      const auto& obs = scene.cuboids[ci];
+      if (obs.enabled == 0u) continue;
+      const InvPose& inv = obs.inv_pose;
+      FastCuboid fc{};
+      fc.idx = ci;
+      fc.layer_mask = obs.layer_mask;
+      fc.hx = obs.full_x * 0.5f;
+      fc.hy = obs.full_y * 0.5f;
+      fc.hz = obs.full_z * 0.5f;
+      fc.tx = inv.tx; fc.ty = inv.ty; fc.tz = inv.tz;
+      fc.is_identity_rot = (inv.qx == 0.0f && inv.qy == 0.0f && inv.qz == 0.0f && inv.qw == 1.0f);
+      if (fc.is_identity_rot) {
+        fc.r00 = 1.0f; fc.r01 = 0.0f; fc.r02 = 0.0f;
+        fc.r10 = 0.0f; fc.r11 = 1.0f; fc.r12 = 0.0f;
+        fc.r20 = 0.0f; fc.r21 = 0.0f; fc.r22 = 1.0f;
+      } else {
+        const float w = inv.qw, x = inv.qx, y = inv.qy, z = inv.qz;
+        fc.r00 = 1.0f - 2.0f * (y * y + z * z);
+        fc.r01 = 2.0f * (x * y - w * z);
+        fc.r02 = 2.0f * (x * z + w * y);
+        fc.r10 = 2.0f * (x * y + w * z);
+        fc.r11 = 1.0f - 2.0f * (x * x + z * z);
+        fc.r12 = 2.0f * (y * z - w * x);
+        fc.r20 = 2.0f * (x * z - w * y);
+        fc.r21 = 2.0f * (y * z + w * x);
+        fc.r22 = 1.0f - 2.0f * (x * x + y * y);
+      }
+      fast_cuboids.push_back(fc);
+    }
+
     const float speed_dt0 = options.enable_speed_metric ? std::max(options.speed_dt[0], 1.0e-6f) : 1.0f;
 
     const int total_states_i = static_cast<int>(total_states);
-    cpu_thread_pool().parallel_for(total_states_i, 2048, [&](int s_begin, int s_end) {
+    cpu_thread_pool().parallel_for_dynamic(total_states_i, 64, 16, [&](int /*tid*/, int s_begin, int s_end) {
       for (int si = s_begin; si < s_end; ++si) {
         const int b = si / horizon;
         const int h = si - b * horizon;
@@ -1314,6 +1517,106 @@ class CpuBackend final : public ComputeBackend {
         const bool has_prev = (h > 0);
         const bool has_next = (h < horizon - 1);
         float state_cost_sum = 0.0f;
+
+        // Precompute sphere world half-distances once per sphere for exact early-exit pruning.
+        std::array<float, TargetLimits::kMaxSelfCollisionSpheres> sph_max_hd{};
+        const float* cur_base = robot_spheres.data() + state_idx * static_cast<std::size_t>(S) * 4u;
+        const float* prev_base = has_prev ? (cur_base - static_cast<std::size_t>(S) * 4u) : cur_base;
+        const float* next_base = has_next ? (cur_base + static_cast<std::size_t>(S) * 4u) : cur_base;
+        const int S_lim = std::min(S, TargetLimits::kMaxSelfCollisionSpheres);
+        int s_hd = 0;
+#ifdef __ARM_NEON
+        const float32x4_t v_half = vdupq_n_f32(0.5f);
+        for (; s_hd + 4 <= S_lim; s_hd += 4) {
+          const float32x4x4_t cw = vld4q_f32(cur_base + s_hd * 4);
+          float32x4_t mhd_v = vdupq_n_f32(0.0f);
+          if (has_prev) {
+            const float32x4x4_t pw = vld4q_f32(prev_base + s_hd * 4);
+            const float32x4_t dx = vsubq_f32(pw.val[0], cw.val[0]);
+            const float32x4_t dy = vsubq_f32(pw.val[1], cw.val[1]);
+            const float32x4_t dz = vsubq_f32(pw.val[2], cw.val[2]);
+            const float32x4_t d = vmulq_f32(v_half, vsqrtq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz)));
+            mhd_v = vmaxq_f32(mhd_v, d);
+          }
+          if (has_next) {
+            const float32x4x4_t nw = vld4q_f32(next_base + s_hd * 4);
+            const float32x4_t dx = vsubq_f32(nw.val[0], cw.val[0]);
+            const float32x4_t dy = vsubq_f32(nw.val[1], cw.val[1]);
+            const float32x4_t dz = vsubq_f32(nw.val[2], cw.val[2]);
+            const float32x4_t d = vmulq_f32(v_half, vsqrtq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz)));
+            mhd_v = vmaxq_f32(mhd_v, d);
+          }
+          vst1q_f32(sph_max_hd.data() + s_hd, mhd_v);
+        }
+#endif
+        for (int s = s_hd; s < S_lim; ++s) {
+          float mhd = 0.0f;
+          if (has_prev) {
+            const float dx = prev_base[s * 4 + 0] - cur_base[s * 4 + 0];
+            const float dy = prev_base[s * 4 + 1] - cur_base[s * 4 + 1];
+            const float dz = prev_base[s * 4 + 2] - cur_base[s * 4 + 2];
+            mhd = std::max(mhd, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
+          }
+          if (has_next) {
+            const float dx = next_base[s * 4 + 0] - cur_base[s * 4 + 0];
+            const float dy = next_base[s * 4 + 1] - cur_base[s * 4 + 1];
+            const float dz = next_base[s * 4 + 2] - cur_base[s * 4 + 2];
+            mhd = std::max(mhd, 0.5f * std::sqrt(dx * dx + dy * dy + dz * dz));
+          }
+          sph_max_hd[static_cast<std::size_t>(s)] = mhd;
+        }
+
+#ifdef __ARM_NEON
+        // NEON 4-sphere vectorized cuboid broad-phase pruning mask (bit-exact with scalar eval_swept_obs).
+        std::array<std::uint8_t, TargetLimits::kMaxSelfCollisionSpheres> sph_cuboid_active{};
+        if (!fast_cuboids.empty() && S <= TargetLimits::kMaxSelfCollisionSpheres) {
+          const float32x4_t v_zero = vdupq_n_f32(0.0f);
+          const float32x4_t v_act = vdupq_n_f32(activation_distance);
+          const float32x4_t v_1000 = vdupq_n_f32(1000.0f);
+          int s = 0;
+          for (; s + 4 <= S; s += 4) {
+            const float32x4x4_t sw = vld4q_f32(cur_base + s * 4);
+            const float32x4_t wx = sw.val[0];
+            const float32x4_t wy = sw.val[1];
+            const float32x4_t wz = sw.val[2];
+            const float32x4_t radj = vaddq_f32(sw.val[3], v_act);
+            const float32x4_t mhd = vld1q_f32(sph_max_hd.data() + s);
+            uint32x4_t any_hit = vdupq_n_u32(0u);
+            for (const auto& fc : fast_cuboids) {
+              float32x4_t lx, ly, lz;
+              if (fc.is_identity_rot) {
+                lx = vaddq_f32(wx, vdupq_n_f32(fc.tx));
+                ly = vaddq_f32(wy, vdupq_n_f32(fc.ty));
+                lz = vaddq_f32(wz, vdupq_n_f32(fc.tz));
+              } else {
+                lx = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vdupq_n_f32(fc.tx), wx, fc.r00), wy, fc.r01), wz, fc.r02);
+                ly = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vdupq_n_f32(fc.ty), wx, fc.r10), wy, fc.r11), wz, fc.r12);
+                lz = vmlaq_n_f32(vmlaq_n_f32(vmlaq_n_f32(vdupq_n_f32(fc.tz), wx, fc.r20), wy, fc.r21), wz, fc.r22);
+              }
+              const float32x4_t qx = vsubq_f32(vabsq_f32(lx), vdupq_n_f32(fc.hx));
+              const float32x4_t qy = vsubq_f32(vabsq_f32(ly), vdupq_n_f32(fc.hy));
+              const float32x4_t qz = vsubq_f32(vabsq_f32(lz), vdupq_n_f32(fc.hz));
+              const float32x4_t cx = vmaxq_f32(qx, v_zero);
+              const float32x4_t cy = vmaxq_f32(qy, v_zero);
+              const float32x4_t cz = vmaxq_f32(qz, v_zero);
+              const float32x4_t od = vsqrtq_f32(vmlaq_f32(vmlaq_f32(vmulq_f32(cx, cx), cy, cy), cz, cz));
+              const float32x4_t in_d = vminq_f32(vmaxq_f32(qx, vmaxq_f32(qy, qz)), v_zero);
+              const float32x4_t sdf = vaddq_f32(od, in_d);
+              const float32x4_t clear = vsubq_f32(sdf, radj);
+              // Early-skip iff clear >= 0 && clear < 1000 && max(clear, radj) >= mhd
+              const uint32x4_t c_pos = vcgeq_f32(clear, v_zero);
+              const uint32x4_t c_lt1000 = vcltq_f32(clear, v_1000);
+              const uint32x4_t jump_ok = vcgeq_f32(vmaxq_f32(clear, radj), mhd);
+              const uint32x4_t skip = vandq_u32(vandq_u32(c_pos, c_lt1000), jump_ok);
+              any_hit = vorrq_u32(any_hit, vmvnq_u32(skip));
+            }
+            std::uint32_t lane_hits[4];
+            vst1q_u32(lane_hits, any_hit);
+            for (int k = 0; k < 4; ++k) sph_cuboid_active[static_cast<std::size_t>(s + k)] = (lane_hits[k] != 0u) ? 1u : 0u;
+          }
+          for (; s < S; ++s) sph_cuboid_active[static_cast<std::size_t>(s)] = 1u;
+        }
+#endif
 
         for (int s = 0; s < S; ++s) {
           const std::size_t idx = state_idx * static_cast<std::size_t>(S) + static_cast<std::size_t>(s);
@@ -1325,6 +1628,7 @@ class CpuBackend final : public ComputeBackend {
 
           if (r >= 0.0f && s_mask != 0u) {
             const float r_adj = r + activation_distance;
+            const float mhd = (s < S_lim) ? sph_max_hd[static_cast<std::size_t>(s)] : 1.0e9f;
             const Vec3 cur_w{robot_spheres[idx * 4u + 0u], robot_spheres[idx * 4u + 1u], robot_spheres[idx * 4u + 2u]};
             const Vec3 prev_w = has_prev
                 ? Vec3{robot_spheres[(idx - static_cast<std::size_t>(S)) * 4u + 0u],
@@ -1340,25 +1644,32 @@ class CpuBackend final : public ComputeBackend {
             auto add_v4 = [&](const Vec4& v) noexcept {
               total.x += v.x; total.y += v.y; total.z += v.z; total.w += v.w;
             };
-            for (const auto& obs : scene.cuboids) {
-              if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
-              add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return cuboid_local_sdf(obs, p); },
-                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+#ifdef __ARM_NEON
+            const bool run_cuboids = (S > TargetLimits::kMaxSelfCollisionSpheres) || (sph_cuboid_active[static_cast<std::size_t>(s)] != 0u);
+#else
+            const bool run_cuboids = true;
+#endif
+            if (run_cuboids) {
+              for (const auto& obs : scene.cuboids) {
+                if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
+                add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return cuboid_local_sdf(obs, p); },
+                                      cur_w, prev_w, next_w, has_prev, has_next, r_adj, mhd));
+              }
             }
             for (const auto& obs : scene.capsules) {
               if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
               add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return capsule_local_sdf(obs, p); },
-                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj, mhd));
             }
             for (const auto& obs : scene.cylinders) {
               if (obs.enabled == 0u || (obs.layer_mask & s_mask) == 0u) continue;
               add_v4(eval_swept_obs(obs.inv_pose, [&](const Vec3& p) { return cylinder_local_sdf(obs, p); },
-                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj, mhd));
             }
             for (const auto& hdr : scene.voxel_grids) {
               if (hdr.enabled == 0u || (hdr.layer_mask & s_mask) == 0u) continue;
               add_v4(eval_swept_obs(hdr.inv_pose, [&](const Vec3& p) { return voxel_local_sdf(hdr, scene.voxel_esdf_data, p); },
-                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+                                    cur_w, prev_w, next_w, has_prev, has_next, r_adj, mhd));
             }
             if (!scene.meshes.empty()) {
               Vec3 sweep_min = cur_w;
@@ -1409,7 +1720,7 @@ class CpuBackend final : public ComputeBackend {
                           ? Vec4{q.signed_distance, -q.grad_outward[0], -q.grad_outward[1], -q.grad_outward[2]}
                           : Vec4{max_dist, 0.0f, 0.0f, 0.0f};
                     },
-                    cur_w, prev_w, next_w, has_prev, has_next, r_adj));
+                    cur_w, prev_w, next_w, has_prev, has_next, r_adj, mhd));
               }
             }
           }
@@ -2162,14 +2473,21 @@ class CpuBackend final : public ComputeBackend {
     bound_params.cspace_target_weight = config.cspace_target_weight;
     bound_params.cspace_target_dof_weight = config.cspace_target_dof_weight;
 
+    std::vector<float> zero_tool_pos;
+    std::vector<float> zero_tool_quat;
+    RolloutStepOutput ro{};
+    PoseCostOutput pose_out{};
+    BoundCostOutput bound_out{};
+    const float sc_w = config.check_self_collision ? config.self_collision_weight : 0.0f;
+
     auto eval_ik_rollout = [&](const std::vector<float>& q_in, std::int32_t n_eval, std::int32_t seeds_per_goal,
                                std::vector<float>& total_cost, std::vector<float>& total_grad) -> bool {
       pose_params.num_seeds = seeds_per_goal;
-      std::vector<float> zero_tool_pos(static_cast<std::size_t>(n_eval) * artifact_.num_tool_frames * 3u, 0.0f);
-      std::vector<float> zero_tool_quat(static_cast<std::size_t>(n_eval) * artifact_.num_tool_frames * 4u, 0.0f);
+      const std::size_t zpos_sz = static_cast<std::size_t>(n_eval) * artifact_.num_tool_frames * 3u;
+      const std::size_t zquat_sz = static_cast<std::size_t>(n_eval) * artifact_.num_tool_frames * 4u;
+      if (zero_tool_pos.size() != zpos_sz) zero_tool_pos.assign(zpos_sz, 0.0f);
+      if (zero_tool_quat.size() != zquat_sz) zero_tool_quat.assign(zquat_sz, 0.0f);
 
-      RolloutStepOutput ro{};
-      const float sc_w = config.check_self_collision ? config.self_collision_weight : 0.0f;
       if (!compute_rollout_step(
               q_in, n_eval, active_scene, sc_w, SelfCollisionMode::kMax, config.scene_collision_weight,
               config.optimizer_collision_activation_distance, zero_tool_pos, zero_tool_quat, sphere_collision_mask,
@@ -2177,14 +2495,12 @@ class CpuBackend final : public ComputeBackend {
         return false;
       }
 
-      PoseCostOutput pose_out{};
       if (!compute_pose_cost(
               ro.kinematics.tool_positions, ro.kinematics.tool_quaternions_wxyz, ro.kinematics.tool_jacobians,
               goal_positions, goal_quaternions_wxyz, n_eval, pose_params, pose_out, error_out)) {
         return false;
       }
 
-      BoundCostOutput bound_out{};
       if (!compute_bound_cost(q_in, n_eval, bound_params, bound_out, error_out)) {
         return false;
       }
@@ -2904,125 +3220,127 @@ class CpuBackend final : public ComputeBackend {
         artifact_.gravity[0], artifact_.gravity[1], artifact_.gravity[2],
         artifact_.gravity[3], artifact_.gravity[4], artifact_.gravity[5]};
 
-    std::vector<float> sv(static_cast<std::size_t>(L) * 6u, 0.0f);
-    std::vector<float> sf(static_cast<std::size_t>(L) * 6u, 0.0f);
-    std::vector<float> sR(static_cast<std::size_t>(L) * 9u, 0.0f);
-    std::vector<float> sp(static_cast<std::size_t>(L) * 3u, 0.0f);
+    cpu_thread_pool().parallel_for_dynamic(batch_size, 128, 64, [&](int /*tid*/, int b_begin, int b_end) {
+      std::vector<float> sv(static_cast<std::size_t>(L) * 6u, 0.0f);
+      std::vector<float> sf(static_cast<std::size_t>(L) * 6u, 0.0f);
+      std::vector<float> sR(static_cast<std::size_t>(L) * 9u, 0.0f);
+      std::vector<float> sp(static_cast<std::size_t>(L) * 3u, 0.0f);
 
-    for (std::int32_t b = 0; b < batch_size; ++b) {
-      const std::size_t qb = static_cast<std::size_t>(b) * D;
-      for (std::int32_t k = 0; k < L; ++k) {
-        const std::int32_t jt = artifact_.joint_map_type[k];
-        const std::int32_t ji = artifact_.joint_map[k];
-        const std::int32_t parent = artifact_.link_map[k];
-        const bool is_root = (parent < 0) || (parent == k);
-        float q_eff = 0.0f, qd_eff = 0.0f, qdd_eff = 0.0f;
-        if (jt >= 0 && ji >= 0) {
-          const float scale = artifact_.joint_offset_map[k * 2];
-          const float bias = artifact_.joint_offset_map[k * 2 + 1];
-          q_eff = scale * q[qb + ji] + bias;
-          qd_eff = scale * qd[qb + ji];
-          qdd_eff = scale * qdd[qb + ji];
-        }
-        const float* ft = &artifact_.fixed_transforms[k * 12];
-        float* R = &sR[k * 9];
-        float* p = &sp[k * 3];
-        p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
-        if (jt < 0) {
-          R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
-          R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
-          R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
-        } else if (jt >= 3) {
-          const float s = std::sin(q_eff);
-          const float c = std::cos(q_eff);
-          const int axis = jt - 3;
-          if (axis == 0) {
-            R[0] = ft[0]; R[1] = c * ft[1] + s * ft[2]; R[2] = -s * ft[1] + c * ft[2];
-            R[3] = ft[4]; R[4] = c * ft[5] + s * ft[6]; R[5] = -s * ft[5] + c * ft[6];
-            R[6] = ft[8]; R[7] = c * ft[9] + s * ft[10]; R[8] = -s * ft[9] + c * ft[10];
-          } else if (axis == 1) {
-            R[0] = c * ft[0] - s * ft[2]; R[1] = ft[1]; R[2] = s * ft[0] + c * ft[2];
-            R[3] = c * ft[4] - s * ft[6]; R[4] = ft[5]; R[5] = s * ft[4] + c * ft[6];
-            R[6] = c * ft[8] - s * ft[10]; R[7] = ft[9]; R[8] = s * ft[8] + c * ft[10];
+      for (std::int32_t b = b_begin; b < b_end; ++b) {
+        const std::size_t qb = static_cast<std::size_t>(b) * D;
+        for (std::int32_t k = 0; k < L; ++k) {
+          const std::int32_t jt = artifact_.joint_map_type[k];
+          const std::int32_t ji = artifact_.joint_map[k];
+          const std::int32_t parent = artifact_.link_map[k];
+          const bool is_root = (parent < 0) || (parent == k);
+          float q_eff = 0.0f, qd_eff = 0.0f, qdd_eff = 0.0f;
+          if (jt >= 0 && ji >= 0) {
+            const float scale = artifact_.joint_offset_map[k * 2];
+            const float bias = artifact_.joint_offset_map[k * 2 + 1];
+            q_eff = scale * q[qb + ji] + bias;
+            qd_eff = scale * qd[qb + ji];
+            qdd_eff = scale * qdd[qb + ji];
+          }
+          const float* ft = &artifact_.fixed_transforms[k * 12];
+          float* R = &sR[k * 9];
+          float* p = &sp[k * 3];
+          p[0] = ft[3]; p[1] = ft[7]; p[2] = ft[11];
+          if (jt < 0) {
+            R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
+            R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
+            R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
+          } else if (jt >= 3) {
+            const float s = std::sin(q_eff);
+            const float c = std::cos(q_eff);
+            const int axis = jt - 3;
+            if (axis == 0) {
+              R[0] = ft[0]; R[1] = c * ft[1] + s * ft[2]; R[2] = -s * ft[1] + c * ft[2];
+              R[3] = ft[4]; R[4] = c * ft[5] + s * ft[6]; R[5] = -s * ft[5] + c * ft[6];
+              R[6] = ft[8]; R[7] = c * ft[9] + s * ft[10]; R[8] = -s * ft[9] + c * ft[10];
+            } else if (axis == 1) {
+              R[0] = c * ft[0] - s * ft[2]; R[1] = ft[1]; R[2] = s * ft[0] + c * ft[2];
+              R[3] = c * ft[4] - s * ft[6]; R[4] = ft[5]; R[5] = s * ft[4] + c * ft[6];
+              R[6] = c * ft[8] - s * ft[10]; R[7] = ft[9]; R[8] = s * ft[8] + c * ft[10];
+            } else {
+              R[0] = c * ft[0] + s * ft[1]; R[1] = -s * ft[0] + c * ft[1]; R[2] = ft[2];
+              R[3] = c * ft[4] + s * ft[5]; R[4] = -s * ft[4] + c * ft[5]; R[5] = ft[6];
+              R[6] = c * ft[8] + s * ft[9]; R[7] = -s * ft[8] + c * ft[9]; R[8] = ft[10];
+            }
           } else {
-            R[0] = c * ft[0] + s * ft[1]; R[1] = -s * ft[0] + c * ft[1]; R[2] = ft[2];
-            R[3] = c * ft[4] + s * ft[5]; R[4] = -s * ft[4] + c * ft[5]; R[5] = ft[6];
-            R[6] = c * ft[8] + s * ft[9]; R[7] = -s * ft[8] + c * ft[9]; R[8] = ft[10];
+            R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
+            R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
+            R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
+            p[0] += ft[jt] * q_eff;
+            p[1] += ft[4 + jt] * q_eff;
+            p[2] += ft[8 + jt] * q_eff;
           }
-        } else {
-          R[0] = ft[0]; R[1] = ft[1]; R[2] = ft[2];
-          R[3] = ft[4]; R[4] = ft[5]; R[5] = ft[6];
-          R[6] = ft[8]; R[7] = ft[9]; R[8] = ft[10];
-          p[0] += ft[jt] * q_eff;
-          p[1] += ft[4 + jt] * q_eff;
-          p[2] += ft[8 + jt] * q_eff;
-        }
 
-        float* vk = &sv[k * 6];
-        float* ak = &sf[k * 6];
-        if (is_root) {
-          for (int i = 0; i < 6; ++i) vk[i] = 0.0f;
-          spatial_Xv(R, p, grav, ak);
-        } else {
-          spatial_Xv(R, p, &sv[parent * 6], vk);
-          spatial_Xv(R, p, &sf[parent * 6], ak);
-        }
-        if (jt >= 0 && ji >= 0) {
-          const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
-          vk[s_idx] += qd_eff;
-          ak[s_idx] += qdd_eff;
-          float sj[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-          sj[s_idx] = qd_eff;
-          float c1[3], c2[3], c3[3];
-          cross3(vk, sj, c1);
-          cross3(vk, sj + 3, c2);
-          cross3(vk + 3, sj, c3);
-          ak[0] += c1[0]; ak[1] += c1[1]; ak[2] += c1[2];
-          ak[3] += c2[0] + c3[0]; ak[4] += c2[1] + c3[1]; ak[5] += c2[2] + c3[2];
-        }
-      }
-
-      for (std::int32_t k = 0; k < L; ++k) {
-        if (save_for_backward && forward_cache_out != nullptr) {
-          const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u;
-          for (int i = 0; i < 6; ++i) {
-            (*forward_cache_out)[cb + i] = sv[k * 6 + i];
-            (*forward_cache_out)[cb + 6 + i] = sf[k * 6 + i];
+          float* vk = &sv[k * 6];
+          float* ak = &sf[k * 6];
+          if (is_root) {
+            for (int i = 0; i < 6; ++i) vk[i] = 0.0f;
+            spatial_Xv(R, p, grav, ak);
+          } else {
+            spatial_Xv(R, p, &sv[parent * 6], vk);
+            spatial_Xv(R, p, &sf[parent * 6], ak);
+          }
+          if (jt >= 0 && ji >= 0) {
+            const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
+            vk[s_idx] += qd_eff;
+            ak[s_idx] += qdd_eff;
+            float sj[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            sj[s_idx] = qd_eff;
+            float c1[3], c2[3], c3[3];
+            cross3(vk, sj, c1);
+            cross3(vk, sj + 3, c2);
+            cross3(vk + 3, sj, c3);
+            ak[0] += c1[0]; ak[1] += c1[1]; ak[2] += c1[2];
+            ak[3] += c2[0] + c3[0]; ak[4] += c2[1] + c3[1]; ak[5] += c2[2] + c3[2];
           }
         }
-        float Ia[6], Iv[6], wxfn[3], vxfl[3], wxfl[3];
-        spatial_Ia(k, &sf[k * 6], Ia);
-        spatial_Ia(k, &sv[k * 6], Iv);
-        cross3(&sv[k * 6], Iv, wxfn);
-        cross3(&sv[k * 6 + 3], Iv + 3, vxfl);
-        cross3(&sv[k * 6], Iv + 3, wxfl);
-        sf[k * 6 + 0] = Ia[0] + wxfn[0] + vxfl[0];
-        sf[k * 6 + 1] = Ia[1] + wxfn[1] + vxfl[1];
-        sf[k * 6 + 2] = Ia[2] + wxfn[2] + vxfl[2];
-        sf[k * 6 + 3] = Ia[3] + wxfl[0];
-        sf[k * 6 + 4] = Ia[4] + wxfl[1];
-        sf[k * 6 + 5] = Ia[5] + wxfl[2];
-      }
 
-      for (std::int32_t k = L - 1; k >= 0; --k) {
-        if (save_for_backward && forward_cache_out != nullptr) {
-          const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u + 12u;
-          for (int i = 0; i < 6; ++i) (*forward_cache_out)[cb + i] = sf[k * 6 + i];
+        for (std::int32_t k = 0; k < L; ++k) {
+          if (save_for_backward && forward_cache_out != nullptr) {
+            const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u;
+            for (int i = 0; i < 6; ++i) {
+              (*forward_cache_out)[cb + i] = sv[k * 6 + i];
+              (*forward_cache_out)[cb + 6 + i] = sf[k * 6 + i];
+            }
+          }
+          float Ia[6], Iv[6], wxfn[3], vxfl[3], wxfl[3];
+          spatial_Ia(k, &sf[k * 6], Ia);
+          spatial_Ia(k, &sv[k * 6], Iv);
+          cross3(&sv[k * 6], Iv, wxfn);
+          cross3(&sv[k * 6 + 3], Iv + 3, vxfl);
+          cross3(&sv[k * 6], Iv + 3, wxfl);
+          sf[k * 6 + 0] = Ia[0] + wxfn[0] + vxfl[0];
+          sf[k * 6 + 1] = Ia[1] + wxfn[1] + vxfl[1];
+          sf[k * 6 + 2] = Ia[2] + wxfn[2] + vxfl[2];
+          sf[k * 6 + 3] = Ia[3] + wxfl[0];
+          sf[k * 6 + 4] = Ia[4] + wxfl[1];
+          sf[k * 6 + 5] = Ia[5] + wxfl[2];
         }
-        const std::int32_t jt = artifact_.joint_map_type[k];
-        const std::int32_t ji = artifact_.joint_map[k];
-        if (jt >= 0 && ji >= 0) {
-          const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
-          out.tau[qb + ji] += artifact_.joint_offset_map[k * 2] * sf[k * 6 + s_idx];
-        }
-        const std::int32_t parent = artifact_.link_map[k];
-        if (parent >= 0 && parent != k) {
-          float pf[6];
-          spatial_XTf(&sR[k * 9], &sp[k * 3], &sf[k * 6], pf);
-          for (int i = 0; i < 6; ++i) sf[parent * 6 + i] += pf[i];
+
+        for (std::int32_t k = L - 1; k >= 0; --k) {
+          if (save_for_backward && forward_cache_out != nullptr) {
+            const std::size_t cb = (static_cast<std::size_t>(b) * L + k) * 20u + 12u;
+            for (int i = 0; i < 6; ++i) (*forward_cache_out)[cb + i] = sf[k * 6 + i];
+          }
+          const std::int32_t jt = artifact_.joint_map_type[k];
+          const std::int32_t ji = artifact_.joint_map[k];
+          if (jt >= 0 && ji >= 0) {
+            const int s_idx = (jt >= 3) ? (jt - 3) : (3 + jt);
+            out.tau[qb + ji] += artifact_.joint_offset_map[k * 2] * sf[k * 6 + s_idx];
+          }
+          const std::int32_t parent = artifact_.link_map[k];
+          if (parent >= 0 && parent != k) {
+            float pf[6];
+            spatial_XTf(&sR[k * 9], &sp[k * 3], &sf[k * 6], pf);
+            for (int i = 0; i < 6; ++i) sf[parent * 6 + i] += pf[i];
+          }
         }
       }
-    }
+    });
     return true;
   }
 
@@ -3977,6 +4295,123 @@ class CpuBackend final : public ComputeBackend {
 
   bool supports_gpu_trajopt_loop() const noexcept override { return true; }
 
+  struct FusedScratch {
+    std::vector<float> cumul;
+    std::vector<float> spheres;
+    std::vector<float> grad_spheres;
+    std::vector<float> zero_tp;
+    std::vector<float> zero_tq;
+    SelfCollisionOutput sc;
+    SceneCollisionOutput wc;
+    KinematicsBackwardOutput kb;
+  };
+
+  bool compute_fk_collision_fused_scratch(
+      const std::vector<float>& q_batch,
+      const SceneRuntime* scene_rt,
+      const FusedFkCollisionParams& params,
+      FusedScratch& scratch,
+      FusedFkCollisionOutput& out,
+      std::string& error_out) {
+    if (params.batch_size <= 0 || params.horizon <= 0) {
+      error_out = "Invalid batch_size or horizon for compute_fk_collision_fused";
+      return false;
+    }
+    const std::int32_t total_states = params.swept ? (params.batch_size * params.horizon) : params.batch_size;
+    const std::size_t ts = static_cast<std::size_t>(total_states);
+
+    const std::vector<float>* cumul_ptr = nullptr;
+    const std::vector<float>* spheres_ptr = nullptr;
+    if (params.export_fk) {
+      if (!compute_kinematics(q_batch, total_states, out.fk, error_out)) return false;
+      cumul_ptr = &out.fk.cumul_transforms;
+      spheres_ptr = &out.fk.robot_spheres;
+    } else {
+      if (!compute_kinematics_spheres_only(q_batch, total_states, scratch.cumul, scratch.spheres, error_out)) {
+        return false;
+      }
+      cumul_ptr = &scratch.cumul;
+      spheres_ptr = &scratch.spheres;
+    }
+
+    const std::size_t sph_grad_sz = spheres_ptr->size();
+    std::vector<float>& gs = params.export_grad_spheres ? out.grad_spheres : scratch.grad_spheres;
+    const bool need_gs = params.run_kinematics_backward || params.export_grad_spheres;
+
+    const bool do_self = params.check_self_collision && params.self_collision_weight > 0.0f;
+    const bool do_world = params.check_world_collision && scene_rt != nullptr && params.world_collision_weight > 0.0f;
+
+    if (do_self) {
+      if (!compute_self_collision(*spheres_ptr, total_states, params.self_collision_weight,
+                                  params.self_collision_mode, scratch.sc, error_out)) {
+        return false;
+      }
+      out.self_distances.swap(scratch.sc.distances);
+      if (need_gs) {
+        gs.swap(scratch.sc.sphere_gradients);
+      }
+    } else {
+      out.self_distances.assign(ts, 0.0f);
+      if (need_gs) gs.assign(sph_grad_sz, 0.0f);
+    }
+
+    if (do_world) {
+      // Accumulate directly into gs when do_self already populated it, avoiding an extra full-buffer copy/add.
+      if (need_gs) {
+        scratch.wc.sphere_gradients.swap(gs);
+      }
+      if (do_self && need_gs) {
+        scratch.wc.distances.assign(ts, 0.0f);
+      }
+      const bool accum_into_gs = (do_self && need_gs);
+      if (params.swept) {
+        SweptSceneCollisionOptions opt;
+        opt.sum_distance = true;
+        opt.accumulate = accum_into_gs;
+        opt.enable_speed_metric = params.enable_speed_metric;
+        opt.sphere_collision_mask = params.sphere_collision_mask;
+        opt.speed_dt = params.speed_dt;
+        if (!compute_scene_collision_swept(*spheres_ptr, params.batch_size, params.horizon, *scene_rt,
+                                           params.world_collision_weight, params.world_activation_distance,
+                                           opt, scratch.wc, error_out)) {
+          return false;
+        }
+      } else {
+        SceneCollisionOptions opt;
+        opt.sum_distance = true;
+        opt.accumulate = accum_into_gs;
+        opt.sphere_collision_mask = params.sphere_collision_mask;
+        if (!compute_scene_collision(*spheres_ptr, total_states, *scene_rt,
+                                     params.world_collision_weight, params.world_activation_distance,
+                                     opt, scratch.wc, error_out)) {
+          return false;
+        }
+      }
+      out.world_distances.swap(scratch.wc.distances);
+      if (need_gs) {
+        gs.swap(scratch.wc.sphere_gradients);
+      }
+    } else {
+      out.world_distances.assign(ts, 0.0f);
+    }
+
+    if (params.run_kinematics_backward) {
+      compute_kinematics_backward_spheres_only(
+          *cumul_ptr, gs, out.self_distances, out.world_distances, total_states, out.grad_q);
+    }
+    return true;
+  }
+
+  bool compute_fk_collision_fused(
+      const std::vector<float>& q_batch,
+      const SceneRuntime* scene_rt,
+      const FusedFkCollisionParams& params,
+      FusedFkCollisionOutput& out,
+      std::string& error_out) override {
+    FusedScratch scratch;
+    return compute_fk_collision_fused_scratch(q_batch, scene_rt, params, scratch, out, error_out);
+  }
+
   bool solve_trajopt_lbfgs_loop(
       const std::vector<float>& init_actions,
       const SceneRuntime* scene_rt,
@@ -4036,10 +4471,28 @@ class CpuBackend final : public ComputeBackend {
     out.best_action.assign(static_cast<std::size_t>(B) * static_cast<std::size_t>(opt_dim), 0.0f);
     out.best_cost.assign(static_cast<std::size_t>(B), 0.0f);
 
-    std::vector<std::string> per_err(static_cast<std::size_t>(B));
-    std::vector<std::uint8_t> per_ok(static_cast<std::size_t>(B), 1u);
+    // Per-seed boundary slices (prepared once outside the L-BFGS loop)
+    struct SeedBoundary {
+      std::vector<float> sp, sv, sa, sj, gp, dt1;
+      std::vector<std::uint32_t> imp1;
+    };
+    std::vector<SeedBoundary> bounds(static_cast<std::size_t>(B));
+    for (int b = 0; b < B; ++b) {
+      const std::size_t boff_d = static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
+      bounds[b].sp.assign(params.start_pos.data() + boff_d, params.start_pos.data() + boff_d + D);
+      bounds[b].sv.assign(params.start_vel.data() + boff_d, params.start_vel.data() + boff_d + D);
+      bounds[b].sa.assign(params.start_acc.data() + boff_d, params.start_acc.data() + boff_d + D);
+      bounds[b].sj.assign(params.start_jerk.data() + boff_d, params.start_jerk.data() + boff_d + D);
+      bounds[b].gp.assign(params.goal_pos.data() + boff_d, params.goal_pos.data() + boff_d + D);
+      bounds[b].dt1 = {params.traj_dt[static_cast<std::size_t>(b)]};
+      bounds[b].imp1 = {params.implicit_goal[static_cast<std::size_t>(b)]};
+    }
 
-    // Parallelize across the B independent seeds/candidates: 1 thread dispatch for the ENTIRE loop!
+    // Barrier-free per-seed parallelism: 1 dispatch for the ENTIRE 50-iter loop, keeping all B=4 seeds
+    // pinned on QCS8275's 4 fast Gold cores with zero per-iteration barrier stalls or Silver-core tail latency.
+    std::vector<std::uint8_t> per_ok(static_cast<std::size_t>(B), 1u);
+    std::vector<std::string> per_err(static_cast<std::size_t>(B));
+
     cpu_thread_pool().parallel_for(B, 2, [&](int b_begin, int b_end) {
       std::vector<float> zero_d(static_cast<std::size_t>(D), 0.0f);
       std::vector<float> empty_f;
@@ -4048,23 +4501,17 @@ class CpuBackend final : public ComputeBackend {
       std::vector<float> dt_k(static_cast<std::size_t>(K_ls));
       BSplineForwardOutput bs;
       CspaceStateCostOutput cs_out;
+      FusedScratch fused_scratch;
       FusedFkCollisionOutput fk_fused;
       BSplineBackwardOutput bwd;
       std::vector<float> cand_cost;
+      std::vector<float> cand_grad;
 
       for (int b = b_begin; b < b_end; ++b) {
         std::string lerr;
-        const std::size_t boff_d = static_cast<std::size_t>(b) * static_cast<std::size_t>(D);
         const std::size_t boff_opt = static_cast<std::size_t>(b) * static_cast<std::size_t>(opt_dim);
-
-        std::vector<float> sp(params.start_pos.data() + boff_d, params.start_pos.data() + boff_d + D);
-        std::vector<float> sv(params.start_vel.data() + boff_d, params.start_vel.data() + boff_d + D);
-        std::vector<float> sa(params.start_acc.data() + boff_d, params.start_acc.data() + boff_d + D);
-        std::vector<float> sj(params.start_jerk.data() + boff_d, params.start_jerk.data() + boff_d + D);
-        std::vector<float> gp(params.goal_pos.data() + boff_d, params.goal_pos.data() + boff_d + D);
-        std::vector<float> dt1{params.traj_dt[static_cast<std::size_t>(b)]};
-        std::vector<std::uint32_t> imp1{params.implicit_goal[static_cast<std::size_t>(b)]};
-        std::fill(dt_k.begin(), dt_k.end(), dt1[0]);
+        const SeedBoundary& sb = bounds[static_cast<std::size_t>(b)];
+        std::fill(dt_k.begin(), dt_k.end(), sb.dt1[0]);
 
         auto eval_local = [&](const std::vector<float>& knots_in, std::int32_t M,
                               std::vector<float>& out_c, std::vector<float>& out_g) -> bool {
@@ -4076,24 +4523,22 @@ class CpuBackend final : public ComputeBackend {
           fp.padded_horizon = H;
           const auto& idx_vec = (M == 1) ? z1 : z_k;
           if (!compute_bspline_forward(
-                  knots_in, sp, sv, sa, sj, gp, zero_d, zero_d, zero_d,
-                  idx_vec, idx_vec, dt1, imp1, fp, bs, lerr)) {
+                  knots_in, sb.sp, sb.sv, sb.sa, sb.sj, sb.gp, zero_d, zero_d, zero_d,
+                  idx_vec, idx_vec, sb.dt1, sb.imp1, fp, bs, lerr)) {
             return false;
           }
-
           CspaceStateCostParams csp = params.cspace_params;
           csp.batch_size = M;
           csp.horizon = H;
           csp.compute_effort = false;
           csp.write_state_grad = true;
           csp.write_effort_grad = false;
-          const auto& dt_vec = (M == 1) ? dt1 : dt_k;
+          const auto& dt_vec = (M == 1) ? sb.dt1 : dt_k;
           if (!compute_cspace_state_cost(
                   bs.position, bs.velocity, bs.acceleration, bs.jerk, empty_f,
-                  dt_vec, gp, idx_vec, csp, cs_out, lerr)) {
+                  dt_vec, sb.gp, idx_vec, csp, cs_out, lerr)) {
             return false;
           }
-
           if (do_self || do_world) {
             FusedFkCollisionParams fkp;
             fkp.batch_size = params.swept ? M : (M * H);
@@ -4101,7 +4546,6 @@ class CpuBackend final : public ComputeBackend {
             fkp.swept = params.swept;
             fkp.enable_speed_metric = params.enable_speed_metric;
             if (params.swept && params.enable_speed_metric) {
-              // Matches upstream wp_sweep_collision_kernel.py:187 and scene_collision_swept.comp:447 (uses dt[0]).
               fkp.speed_dt.assign(static_cast<std::size_t>(M), params.traj_dt[0]);
             }
             fkp.check_self_collision = do_self;
@@ -4114,7 +4558,8 @@ class CpuBackend final : public ComputeBackend {
             fkp.run_kinematics_backward = true;
             fkp.export_fk = false;
             fkp.export_grad_spheres = false;
-            if (!compute_fk_collision_fused(bs.position, scene_rt, fkp, fk_fused, lerr)) {
+            if (!compute_fk_collision_fused_scratch(
+                    bs.position, scene_rt, fkp, fused_scratch, fk_fused, lerr)) {
               return false;
             }
           } else {
@@ -4122,13 +4567,11 @@ class CpuBackend final : public ComputeBackend {
             fk_fused.self_distances.clear();
             fk_fused.grad_q.clear();
           }
-
           if (!compute_trajopt_cost_reduce(
                   cs_out.cost, fk_fused.world_distances, fk_fused.self_distances,
                   empty_f, empty_f, M, H, T, false, out_c, lerr)) {
             return false;
           }
-
           BSplineBackwardParams bp;
           bp.batch_size = M;
           bp.num_knots = K;
@@ -4139,10 +4582,10 @@ class CpuBackend final : public ComputeBackend {
           if (!compute_bspline_backward(
                   cs_out.grad_pos, cs_out.grad_vel, cs_out.grad_acc, cs_out.grad_jerk,
                   fk_fused.grad_q, empty_f, empty_f, empty_f,
-                  dt1, idx_vec, imp1, bp, bwd, lerr)) {
+                  sb.dt1, idx_vec, sb.imp1, bp, bwd, lerr)) {
             return false;
           }
-          out_g = std::move(bwd.grad_knots);
+          out_g.swap(bwd.grad_knots);
           return true;
         };
 
@@ -4205,7 +4648,6 @@ class CpuBackend final : public ComputeBackend {
           }
         }
 
-        std::vector<float> cand_grad;
         for (int iter = 0; iter < params.iterations; ++iter) {
           if (!eval_local(lb_st.candidates, K_ls, cand_cost, cand_grad)) {
             per_ok[static_cast<std::size_t>(b)] = 0u;
@@ -4249,7 +4691,66 @@ class CpuBackend final : public ComputeBackend {
   }
 
  private:
+  struct LinkPairGroup {
+    int link_a = 0;
+    int link_b = 0;
+    std::size_t offset = 0;
+    std::size_t count = 0;
+  };
+
+  void build_self_collision_link_groups() {
+    const int L = artifact_.num_links;
+    const int S = artifact_.num_spheres;
+    const int P = artifact_.num_self_collision_pairs;
+    if (L <= 0 || S <= 0 || P <= 0 ||
+        artifact_.link_sphere_map.size() != static_cast<std::size_t>(S) ||
+        artifact_.self_collision_pairs.size() < static_cast<std::size_t>(P) * 2u) {
+      return;
+    }
+    struct KeyPair {
+      int la;
+      int lb;
+      int a;
+      int c;
+      int orig;
+    };
+    std::vector<KeyPair> items;
+    items.reserve(static_cast<std::size_t>(P));
+    for (int p = 0; p < P; ++p) {
+      const int a = artifact_.self_collision_pairs[static_cast<std::size_t>(p) * 2u + 0u];
+      const int c = artifact_.self_collision_pairs[static_cast<std::size_t>(p) * 2u + 1u];
+      if (a < 0 || a >= S || c < 0 || c >= S) return;
+      int la = artifact_.link_sphere_map[static_cast<std::size_t>(a)];
+      int lb = artifact_.link_sphere_map[static_cast<std::size_t>(c)];
+      if (la < 0 || la >= L || lb < 0 || lb >= L) return;
+      if (la > lb) std::swap(la, lb);
+      items.push_back(KeyPair{la, lb, a, c, p});
+    }
+    std::sort(items.begin(), items.end(), [](const KeyPair& x, const KeyPair& y) {
+      if (x.la != y.la) return x.la < y.la;
+      if (x.lb != y.lb) return x.lb < y.lb;
+      return x.orig < y.orig;
+    });
+    sc_grouped_pairs_.clear();
+    sc_grouped_pairs_.reserve(static_cast<std::size_t>(P) * 2u);
+    sc_link_groups_.clear();
+    std::size_t i = 0;
+    while (i < items.size()) {
+      const int la = items[i].la;
+      const int lb = items[i].lb;
+      const std::size_t start_off = sc_grouped_pairs_.size() / 2u;
+      while (i < items.size() && items[i].la == la && items[i].lb == lb) {
+        sc_grouped_pairs_.push_back(items[i].a);
+        sc_grouped_pairs_.push_back(items[i].c);
+        ++i;
+      }
+      sc_link_groups_.push_back(LinkPairGroup{la, lb, start_off, (sc_grouped_pairs_.size() / 2u) - start_off});
+    }
+  }
+
   RobotArtifact artifact_;
+  std::vector<LinkPairGroup> sc_link_groups_;
+  std::vector<std::int32_t> sc_grouped_pairs_;
   std::vector<LineSearchState> cached_ls_;
   std::vector<LbfgsState> cached_lbfgs_;
 };

@@ -160,6 +160,34 @@ class TrajectoryTimeOpt final {
   // 6-point Gauss-Legendre quadrature tables over num_intervals
   std::vector<float> gl_nodes_;                  // [6] in [0, 1]
   std::vector<float> gl_weights_;                // [6] sum = 1
+  std::vector<std::int32_t> gl_int_first_;       // [num_intervals * 6]
+  std::vector<float> gl_int_N0_;                 // [num_intervals * 6 * 4]
+
+  // Reusable per-call scratch buffers (avoids 15+ MB malloc/page-fault churn per timeopt() call)
+  std::vector<float> scratch_path_q_;
+  std::vector<float> scratch_path_qp_;
+  std::vector<float> scratch_path_qpp_;
+  std::vector<float> scratch_path_qppp_;
+  std::vector<float> scratch_rnea_q_;
+  std::vector<float> scratch_rnea_qd_;
+  std::vector<float> scratch_rnea_qdd_;
+  struct SeedScratch {
+    std::vector<float> dyn_g;
+    std::vector<float> dyn_a;
+    std::vector<float> dyn_b;
+    std::vector<double> rows_data;  // flat [pd * 18]: a_v[4], a_a[4], a_t[4], a_j[4], t_hi, t_lo
+    std::vector<std::uint8_t> rows_skip;
+    std::vector<double> sl_rows;
+    std::vector<double> dual_rows;
+    std::vector<double> aff_prod_rows;
+    std::vector<double> dd_rows;
+    std::vector<double> cand_sl_rows;
+    std::vector<double> z_cache;
+    std::vector<double> sqrt_bx_cache;
+    std::vector<double> c_half_cache;
+    std::vector<double> cj_cache;
+  };
+  std::vector<SeedScratch> seed_scratch_;
 
   // Last solve persistent spatial controls & outputs
   std::vector<float> last_spatial_controls_;     // [B, K + 6, D]

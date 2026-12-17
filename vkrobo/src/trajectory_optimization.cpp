@@ -630,7 +630,8 @@ bool TrajectoryOptimizer::validate_impl(
   auto scene_has_obs = [](const SceneRuntime* s) {
     if (s == nullptr) return false;
     const auto& d = s->data();
-    return !d.cuboids.empty() || !d.capsules.empty() || !d.cylinders.empty() || !d.voxel_grids.empty();
+    return !d.cuboids.empty() || !d.capsules.empty() || !d.cylinders.empty() ||
+           !d.voxel_grids.empty() || !d.meshes.empty();
   };
   if (scene_has_obs(scene_)) {
     SceneCollisionOptions opt;

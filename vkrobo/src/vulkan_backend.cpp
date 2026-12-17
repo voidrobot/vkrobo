@@ -420,14 +420,22 @@ class VulkanBackend final : public ComputeBackend {
     if (!ensure_scene_buffers(1u, 1u, 1u, 1u, 4u, 1u, 1u, 1u, 1u, err)) return false;
     if (!ensure_batch_workspace(1, err)) return false;
     if (!ensure_ik_workspace(1, 1, std::max(artifact_.num_dof, 1), 1, 1, err)) return false;
-    // Optional CPU/Vulkan hybrid dispatch threshold for small 1D control/rollout batches.
-    // Defaults to 0 (100% pure GPU shader execution) so golden/parity tests always exercise Vulkan shaders.
+    // Auto CPU/Vulkan hybrid dispatch policy for small control/rollout batches.
+    // Defaults to auto (65536 elements) for real-time embedded SoC deployment.
+    // Set VKROBO_EXEC_POLICY=gpu_only or VKROBO_HYBRID_MIN_ELEMENTS=0 to force 100% pure GPU shaders.
+    hybrid_min_elements_ = 65536u;
+    if (const char* env_policy = std::getenv("VKROBO_EXEC_POLICY")) {
+      const std::string policy(env_policy);
+      if (policy == "gpu_only" || policy == "gpu") {
+        hybrid_min_elements_ = 0u;
+      }
+    }
     if (const char* env_h = std::getenv("VKROBO_HYBRID_MIN_ELEMENTS")) {
       const long v = std::strtol(env_h, nullptr, 10);
-      if (v > 0) {
-        hybrid_min_elements_ = static_cast<std::size_t>(v);
-        cpu_hybrid_ = create_cpu_backend(artifact_);
-      }
+      hybrid_min_elements_ = (v > 0) ? static_cast<std::size_t>(v) : 0u;
+    }
+    if (hybrid_min_elements_ > 0u) {
+      cpu_hybrid_ = create_cpu_backend(artifact_);
     }
     return true;
   }
@@ -654,6 +662,10 @@ class VulkanBackend final : public ComputeBackend {
       err = "Invalid q_batch size for Vulkan compute_kinematics";
       return false;
     }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * S < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_kinematics(q_batch, batch_size, out, err);
+    }
     if (!ensure_batch_workspace(batch_size, err)) return false;
 
     std::memcpy(ws_q_.mapped, q_batch.data(), q_batch.size() * sizeof(float));
@@ -707,6 +719,10 @@ class VulkanBackend final : public ComputeBackend {
       err = "Invalid tensor size for Vulkan compute_kinematics_backward";
       return false;
     }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ && B * S < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_kinematics_backward(
+          cumul_transforms, grad_spheres, grad_tool_pos, grad_tool_quat_wxyz, batch_size, out, err);
+    }
     if (!ensure_batch_workspace(batch_size, err)) return false;
 
     safe_memcpy(ws_cumul_.mapped, cumul_transforms.data(), cumul_transforms.size() * sizeof(float));
@@ -750,6 +766,10 @@ class VulkanBackend final : public ComputeBackend {
     if (batch_size <= 0 || B * static_cast<std::size_t>(S) * 4u != robot_spheres.size()) {
       err = "Invalid robot_spheres size for Vulkan compute_self_collision";
       return false;
+    }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        B * static_cast<std::size_t>(S) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_self_collision(robot_spheres, batch_size, weight, mode, out, err);
     }
     if (!ensure_batch_workspace(batch_size, err)) return false;
 
@@ -799,6 +819,13 @@ class VulkanBackend final : public ComputeBackend {
     if (options.accumulate && (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u)) {
       err = "Pre-sized output buffers required when accumulate=true";
       return false;
+    }
+    const bool sc_has_voxel = !scene_rt.data().voxel_grids.empty();
+    const bool sc_has_mesh = !scene_rt.data().meshes.empty();
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ && !sc_has_voxel &&
+        ((!sc_has_mesh && total < hybrid_min_elements_) || (sc_has_mesh && total <= 8192u))) {
+      return cpu_hybrid_->compute_scene_collision(
+          robot_spheres, batch_size, scene_rt, weight, activation_distance, options, out, err);
     }
 
     if (!ensure_batch_workspace(batch_size, err)) return false;
@@ -892,6 +919,11 @@ class VulkanBackend final : public ComputeBackend {
     if (options.accumulate && (out.distances.size() != dist_size || out.sphere_gradients.size() != total * 4u)) {
       err = "Pre-sized output buffers required when accumulate=true";
       return false;
+    }
+    const bool sw_has_dense = !scene_rt.data().voxel_grids.empty() || !scene_rt.data().meshes.empty();
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ && !sw_has_dense && total < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_scene_collision_swept(
+          robot_spheres, batch_size, horizon, scene_rt, weight, activation_distance, options, out, err);
     }
 
     if (!ensure_batch_workspace(static_cast<std::int32_t>(total_states), err)) return false;
@@ -1107,6 +1139,12 @@ class VulkanBackend final : public ComputeBackend {
       err = "Buffer size mismatch in Vulkan compute_pose_cost";
       return false;
     }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        P * static_cast<std::size_t>(T * G) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_pose_cost(
+          tool_positions, tool_quaternions_wxyz, tool_jacobians, goal_positions, goal_quaternions_wxyz,
+          num_problems, params, out, err);
+    }
     if (!ensure_batch_workspace(num_problems, err)) return false;
     if (!ensure_ik_workspace(num_problems, static_cast<std::int32_t>(n_goal_poses), D, 1, 1, err)) return false;
 
@@ -1168,6 +1206,10 @@ class VulkanBackend final : public ComputeBackend {
     if (artifact_.joint_position_bounds.size() != static_cast<std::size_t>(2 * D)) {
       err = "Artifact missing joint_position_bounds";
       return false;
+    }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(D) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_bound_cost(q_batch, batch_size, params, out, err);
     }
     if (!ensure_batch_workspace(batch_size, err)) return false;
     if (!ensure_ik_workspace(batch_size, 1, D, 1, 1, err)) return false;
@@ -2590,6 +2632,11 @@ class VulkanBackend final : public ComputeBackend {
       err = "Vulkan compute_rnea_forward: invalid dimensions";
       return false;
     }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) < std::max<std::size_t>(hybrid_min_elements_, 262144u)) {
+      return cpu_hybrid_->compute_rnea_forward(
+          q, qd, qdd, batch_size, save_for_backward, forward_cache_out, out, err);
+    }
     const std::size_t out_sz = static_cast<std::size_t>(batch_size) * D;
     const std::size_t cache_sz = save_for_backward ? static_cast<std::size_t>(batch_size) * L * 20u : 4u;
     if (!upload_p3_vec(0, q, err) ||
@@ -3026,6 +3073,10 @@ class VulkanBackend final : public ComputeBackend {
         artifact_.link_inertias.size() != static_cast<std::size_t>(L) * 8u) {
       err = "Vulkan compute_crba_forward: invalid dimensions or missing dynamics extension";
       return false;
+    }
+    if (hybrid_min_elements_ > 0u && cpu_hybrid_ &&
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(L) < hybrid_min_elements_) {
+      return cpu_hybrid_->compute_crba_forward(q, batch_size, out_mass_matrix, err);
     }
     const std::size_t out_sz = static_cast<std::size_t>(batch_size) * D * D;
     if (!ensure_p3_buf(0, q.size() * sizeof(float), err) ||

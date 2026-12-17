@@ -423,6 +423,24 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
               "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/dual_ur10e_artifact"
               "${VKROBO_SPIRV_DIR}"
     )
+    # Force pure GPU shader execution in CTest golden suites so every Vulkan shader & validation check runs.
+    set_tests_properties(
+      vkrobo_phase4b_utilities_dualarm_test
+      vkrobo_phase5c_golden_test
+      vkrobo_phase5e_golden_test
+      vkrobo_phase5f_golden_test
+      vkrobo_phase5g_golden_test
+      vkrobo_phase1_golden_test
+      vkrobo_phase2_golden_test
+      vkrobo_phase3a_golden_test
+      vkrobo_phase3b_legacy_unit_test
+      vkrobo_phase4_golden_test
+      vkrobo_phase4_legacy_unit_test
+      vkrobo_phase5a_golden_test
+      vkrobo_phase5b_golden_test
+      vkrobo_phase5d_golden_test
+      PROPERTIES ENVIRONMENT "VKROBO_EXEC_POLICY=gpu_only"
+    )
   endif()
 endif()
 

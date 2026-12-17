@@ -13,6 +13,7 @@
 #include "vkrobo/compute_backend.h"
 #include "vkrobo/mesh_bvh.h"
 #include "vkrobo/scene.h"
+#include "vkrobo/trajectory_optimization.h"
 
 namespace {
 
@@ -46,6 +47,7 @@ float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 bool run_backend_checks(
     const char* name,
     vkrobo::ComputeBackend& backend,
+    const vkrobo::RobotArtifact& artifact,
     const std::string& golden_dir) {
   auto check_mesh_sdf = [&](const std::string& prefix) -> bool {
     const auto verts = read_bin<float>(golden_dir + "/" + prefix + "_verts.bin");
@@ -289,6 +291,56 @@ bool run_backend_checks(
     }
   }
 
+  // Regression check: TrajectoryOptimization::validate must detect mesh-only scene collisions.
+  if (!scene.set_layers(handle, 0xFFFFFFFFu)) return false;
+  const int D = artifact.num_dof;
+  const std::vector<float> q_home = artifact.default_joint_position.size() == static_cast<std::size_t>(D)
+      ? artifact.default_joint_position
+      : std::vector<float>(static_cast<std::size_t>(D), 0.0f);
+  vkrobo::KinematicsOutput fk_home;
+  if (!backend.compute_kinematics(q_home, 1, fk_home, err)) return false;
+  const std::array<float, 3> sphere0_pos = {
+      fk_home.robot_spheres[0], fk_home.robot_spheres[1], fk_home.robot_spheres[2]};
+  if (!scene.update_pose(handle, sphere0_pos, {1.0f, 0.0f, 0.0f, 0.0f})) return false;
+  vkrobo::RobotArtifact val_art = artifact;
+  val_art.has_dynamics = true;
+  if (val_art.joint_velocity_bounds.size() != static_cast<std::size_t>(2 * D)) {
+    val_art.joint_velocity_bounds.assign(static_cast<std::size_t>(2 * D), 2.0f);
+    for (int j = 0; j < D; ++j) val_art.joint_velocity_bounds[static_cast<std::size_t>(j)] = -2.0f;
+  }
+  if (val_art.joint_acceleration_bounds.size() != static_cast<std::size_t>(2 * D)) {
+    val_art.joint_acceleration_bounds.assign(static_cast<std::size_t>(2 * D), 10.0f);
+    for (int j = 0; j < D; ++j) val_art.joint_acceleration_bounds[static_cast<std::size_t>(j)] = -10.0f;
+  }
+  if (val_art.joint_jerk_bounds.size() != static_cast<std::size_t>(2 * D)) {
+    val_art.joint_jerk_bounds.assign(static_cast<std::size_t>(2 * D), 500.0f);
+    for (int j = 0; j < D; ++j) val_art.joint_jerk_bounds[static_cast<std::size_t>(j)] = -500.0f;
+  }
+  if (val_art.joint_effort_bounds.size() != static_cast<std::size_t>(2 * D)) {
+    val_art.joint_effort_bounds.assign(static_cast<std::size_t>(2 * D), 100.0f);
+    for (int j = 0; j < D; ++j) val_art.joint_effort_bounds[static_cast<std::size_t>(j)] = -100.0f;
+  }
+  vkrobo::TrajectoryOptimizationConfig to_cfg;
+  to_cfg.num_seeds = 1;
+  to_cfg.check_self_collision = false;
+  vkrobo::TrajectoryOptimizer traj_opt(val_art, backend, to_cfg, &scene);
+  const std::vector<float> zero_dof(static_cast<std::size_t>(D), 0.0f);
+  vkrobo::TrajectoryValidationRequest val_req;
+  val_req.position = q_home.data();
+  val_req.velocity = zero_dof.data();
+  val_req.acceleration = zero_dof.data();
+  val_req.jerk = zero_dof.data();
+  val_req.num_samples = 1;
+  std::vector<std::int32_t> val_flags;
+  if (!traj_opt.validate(val_req, val_flags, err)) {
+    std::cerr << "[" << name << "] FAIL: TrajectoryOptimizer::validate failed: " << err << "\n";
+    return false;
+  }
+  if (val_flags.size() != 1u || val_flags[0] == 0) {
+    std::cerr << "[" << name << "] FAIL: TrajectoryOptimizer::validate missed mesh-only collision\n";
+    return false;
+  }
+
   return true;
 }
 
@@ -311,7 +363,7 @@ int main(int argc, char** argv) {
   }
 
   auto cpu = vkrobo::create_cpu_backend(artifact);
-  if (!run_backend_checks("CPU", *cpu, golden_dir)) {
+  if (!run_backend_checks("CPU", *cpu, artifact, golden_dir)) {
     return 1;
   }
 
@@ -321,7 +373,7 @@ int main(int argc, char** argv) {
     std::cerr << "create_vulkan_backend failed: " << err << "\n";
     return 1;
   }
-  if (!run_backend_checks("Vulkan", *vk, golden_dir)) {
+  if (!run_backend_checks("Vulkan", *vk, artifact, golden_dir)) {
     return 1;
   }
   if (vk->validation_error_count() != 0u) {
