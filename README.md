@@ -23,7 +23,24 @@ Designed for deploying cuRobo's service-robot motion generation stack on embedde
 | **Optimization & Planning** | Multi-seed IK, B-spline TrajOpt, IPM TimeOpt, MPC, BiRRT/PRM, MPPI/STOMP/ES, `MotionPlanner` |
 | **Perception & Calibration** | ICP + LM pose calibration, robot segmentation, depth filtering |
 
-## Build & Test
+## Build, Install & Test
+
+### Python Wheel (Zero PyTorch)
+
+Build and install an Architecture-native Python wheel bundling `_vkrobo_native`, `libvkrobo.so`, compiled SPIR-V shaders, and robot assets:
+
+```bash
+# Build wheel (.whl) into ./dist/
+pip wheel . --no-deps -w dist/
+
+# Or build and install directly into the active Python environment
+pip install .
+```
+
+- On offline / system-package environments (Docker, VENTUNO Q with system `pybind11` and `scikit-build-core`), pass `--no-build-isolation`.
+- Override CMake options via `-Ccmake.define.VKROBO_ENABLE_VULKAN=OFF` for CPU-only wheels.
+
+### C++17 Shared Library (`libvkrobo.so`) & Tests
 
 ```bash
 cmake -S . -B build \
@@ -35,12 +52,23 @@ cmake -S . -B build \
 
 cmake --build build -j"$(nproc)"
 ctest --test-dir build --output-on-failure
+
+# Install libvkrobo.so (with SOVERSION), headers, SPIR-V shaders, and find_package(vkrobo) config
+cmake --install build --prefix /usr/local
+
+# Run Python tests against the in-tree build (or directly via `pytest -v tests/python` after `pip install .`)
 PYTHONPATH=python:build pytest -v tests/python
 ```
 
 - CPU-only / no-Python builds: pass `-DVKROBO_ENABLE_VULKAN=OFF -DVKROBO_BUILD_PYTHON=OFF`.
-- Install for downstream CMake (`find_package(vkrobo)`): `cmake --install build --prefix /usr/local`.
 - Clean release builds without golden fixtures: pass `-DVKROBO_BUILD_GOLDEN_TESTS=OFF` (`tests/golden/` and `tests/ab/` are not required at runtime).
+
+### Docker Environment (Optional)
+
+```bash
+docker compose -f docker/compose.yaml build dev
+docker compose -f docker/compose.yaml run --rm dev
+```
 
 ## Quick Start
 
@@ -86,13 +114,13 @@ backend->compute_kinematics(q, /*batch_size=*/1, kin, err);
 ## Repository Layout
 
 ```text
-vkrobo/       # C++17 headers/src, 27 GLSL shaders, pybind11 bindings, C++ tests, vkrobo_ab_bench
-python/       # cuRobo-compatible Python package (vkrobo.*) and ctypes wrapper
-examples/     # 14 headless ported examples (getting_started, guides, reference)
+vkrobo/       # C++17 headers/src (libvkrobo.so), 27 GLSL shaders, pybind11 bindings, C++ tests, vkrobo_ab_bench
+python/       # cuRobo-compatible Python package (vkrobo.*, packaged via scikit-build-core)
+examples/     # 14 ported examples (getting_started, guides, reference) + optional demos (demos/ros2_isaac_sim)
+benchmarks/   # Comparative benchmark suites (moveit2/)
 tests/        # pytest suites (tests/python), live A/B suite (tests/ab), optional golden fixtures (tests/golden)
 assets/       # Robot URDFs, YAML/XRDF configs, bundled vkrobo_artifact_v1 artifacts
 docker/       # ROS 2 Jazzy, Isaac ROS A/B, and Isaac Sim 6.2.0 Docker Compose environments
-ros2_bridge/  # Standalone ROS 2 Jazzy C++ E2E & showcase nodes
 tools/        # CUDA-free offline robot artifact exporter (export_vkrobo_artifact.py)
 ```
 

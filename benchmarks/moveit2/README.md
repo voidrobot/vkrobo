@@ -13,11 +13,11 @@ Compares `apt`-installed ROS 2 Jazzy MoveIt 2 (`OMPL RRTConnect + TOTG`) against
 
 ## Execution
 
-1. On host PC, start Isaac Sim 6.2.0 (`ws/vkrobo/docker/compose.yaml`) and `host_referee_gateway.py` inside `vkrobo-dev:jazzy`.
+1. On host PC, start Isaac Sim 6.2.0 (`docker/compose.yaml`) and `host_referee_gateway.py` inside `vkrobo-dev:jazzy`.
 2. On VENTUNO Q, run:
    ```bash
    source /opt/ros/jazzy/setup.bash
-   python3 examples/moveit_benchmark/run_moveit_bench.py --host-ip <HOST_IP> --out /tmp/moveit_bench.json
-   PYTHONPATH=build-arm64-native:python python3 examples/moveit_benchmark/run_vkrobo_bench.py --host-ip <HOST_IP> --out /tmp/vkrobo_bench.json
-   python3 examples/moveit_benchmark/compare_results.py --moveit /tmp/moveit_bench.json --vkrobo /tmp/vkrobo_bench.json
+   python3 benchmarks/moveit2/run_moveit_bench.py --host-ip <HOST_IP> --out /tmp/moveit_bench.json
+   PYTHONPATH=build-arm64-native:python python3 benchmarks/moveit2/run_vkrobo_bench.py --host-ip <HOST_IP> --out /tmp/vkrobo_bench.json
+   python3 benchmarks/moveit2/compare_results.py --moveit /tmp/moveit_bench.json --vkrobo /tmp/vkrobo_bench.json
    ```

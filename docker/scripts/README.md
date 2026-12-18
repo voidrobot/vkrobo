@@ -1,6 +1,6 @@
 # Host Simulation & Testbench Scripts (`docker/scripts/`)
 
-This directory holds host-only Isaac Sim 6.2.0 testbench scripts (excluded from VENTUNO Q target sync via `tools/target_sync.sh`).
+This directory holds host-only Isaac Sim 6.2.0 testbench scripts for local or LAN simulation.
 
 ## Franka Panda Testbench (`isaac_sim_franka_scene.py`)
 
@@ -12,7 +12,7 @@ Loads the local `assets/robots/franka_description/franka_panda.urdf` (zero Nucle
 
 ### Headless Smoke Test (30 steps + 2-stage reset)
 ```bash
-VKROBO_DDS_PROFILE=fastdds_local.xml docker compose -f ws/vkrobo/docker/compose.yaml --profile sim run --rm \
+VKROBO_DDS_PROFILE=fastdds_local.xml docker compose -f docker/compose.yaml --profile sim run --rm \
   --entrypoint /isaac-sim/python.sh \
   isaac-sim \
   /workspace/vkrobo/docker/scripts/isaac_sim_franka_scene.py --headless --smoke-steps 30
@@ -20,7 +20,7 @@ VKROBO_DDS_PROFILE=fastdds_local.xml docker compose -f ws/vkrobo/docker/compose.
 
 ### Persistent Resident Mode (GUI or Headless)
 ```bash
-VKROBO_DDS_PROFILE=fastdds_local.xml docker compose -f ws/vkrobo/docker/compose.yaml --profile sim run --rm \
+VKROBO_DDS_PROFILE=fastdds_local.xml docker compose -f docker/compose.yaml --profile sim run --rm \
   --entrypoint /isaac-sim/python.sh \
   isaac-sim \
   /workspace/vkrobo/docker/scripts/isaac_sim_franka_scene.py --headless

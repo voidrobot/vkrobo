@@ -153,6 +153,11 @@ add_library(vkrobo SHARED
 
 add_library(vkrobo::vkrobo ALIAS vkrobo)
 
+set_target_properties(vkrobo PROPERTIES
+  VERSION ${PROJECT_VERSION}
+  SOVERSION ${PROJECT_VERSION_MAJOR}
+)
+
 target_include_directories(vkrobo
   PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/vkrobo/include>
@@ -467,45 +472,66 @@ if(VKROBO_BUILD_PYTHON AND NOT CMAKE_CROSSCOMPILING)
 endif()
 
 # ---------------------------------------------------------------------------
-# Install & find_package(vkrobo) Packaging
+# Install & Packaging (Python Wheel via scikit-build-core vs C++ find_package)
 # ---------------------------------------------------------------------------
-include(GNUInstallDirs)
-include(CMakePackageConfigHelpers)
+if(DEFINED SKBUILD)
+  install(TARGETS vkrobo
+    LIBRARY DESTINATION vkrobo
+    RUNTIME DESTINATION vkrobo
+  )
+  if(TARGET _vkrobo_native)
+    install(TARGETS _vkrobo_native
+      LIBRARY DESTINATION vkrobo
+    )
+  endif()
+  if(VKROBO_COMPILE_SHADERS)
+    install(DIRECTORY "${VKROBO_SPIRV_DIR}/"
+      DESTINATION vkrobo/shaders
+      FILES_MATCHING PATTERN "*.spv"
+    )
+  endif()
+  install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/"
+    DESTINATION vkrobo/assets
+  )
+else()
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
 
-install(TARGETS vkrobo
-  EXPORT vkroboTargets
-  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
-  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
-)
-install(DIRECTORY vkrobo/include/vkrobo DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
-set(VKROBO_INSTALL_SHADER_DIR "${CMAKE_INSTALL_DATADIR}/vkrobo/shaders")
-if(VKROBO_COMPILE_SHADERS)
-  install(DIRECTORY "${VKROBO_SPIRV_DIR}/"
-    DESTINATION "${VKROBO_INSTALL_SHADER_DIR}"
-    FILES_MATCHING PATTERN "*.spv"
+  install(TARGETS vkrobo
+    EXPORT vkroboTargets
+    LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  )
+  install(DIRECTORY vkrobo/include/vkrobo DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  set(VKROBO_INSTALL_SHADER_DIR "${CMAKE_INSTALL_DATADIR}/vkrobo/shaders")
+  if(VKROBO_COMPILE_SHADERS)
+    install(DIRECTORY "${VKROBO_SPIRV_DIR}/"
+      DESTINATION "${VKROBO_INSTALL_SHADER_DIR}"
+      FILES_MATCHING PATTERN "*.spv"
+    )
+  endif()
+
+  install(EXPORT vkroboTargets
+    FILE vkroboTargets.cmake
+    NAMESPACE vkrobo::
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
+  )
+
+  configure_package_config_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vkroboConfig.cmake.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
+    INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
+    PATH_VARS VKROBO_INSTALL_SHADER_DIR
+  )
+  write_basic_package_version_file(
+    "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMajorVersion
+  )
+  install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
+    "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
   )
 endif()
-
-install(EXPORT vkroboTargets
-  FILE vkroboTargets.cmake
-  NAMESPACE vkrobo::
-  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
-)
-
-configure_package_config_file(
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/vkroboConfig.cmake.in"
-  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
-  INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
-  PATH_VARS VKROBO_INSTALL_SHADER_DIR
-)
-write_basic_package_version_file(
-  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
-  VERSION "${PROJECT_VERSION}"
-  COMPATIBILITY SameMajorVersion
-)
-install(FILES
-  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfig.cmake"
-  "${CMAKE_CURRENT_BINARY_DIR}/vkroboConfigVersion.cmake"
-  DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/vkrobo"
-)

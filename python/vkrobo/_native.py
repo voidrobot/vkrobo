@@ -15,13 +15,17 @@ from vkrobo.config_io import load_yaml
 from vkrobo.content import get_assets_path, get_robot_configs_path, get_scene_configs_path
 
 try:
-    import _vkrobo_native as native
-except ImportError as exc:
-    raise ImportError(
-        "Failed to import _vkrobo_native. Build vkrobo with -DVKROBO_BUILD_PYTHON=ON "
-        "and add the build directory to PYTHONPATH."
-    ) from exc
+    from vkrobo import _vkrobo_native as native
+except ImportError:
+    try:
+        import _vkrobo_native as native
+    except ImportError as exc:
+        raise ImportError(
+            "Failed to import _vkrobo_native. Install the vkrobo wheel (pip install .) "
+            "or build with -DVKROBO_BUILD_PYTHON=ON and add the build directory to PYTHONPATH."
+        ) from exc
 
+_PKG_ROOT = Path(__file__).resolve().parent
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ARTIFACT_CACHE: dict[Tuple[str, Tuple[str, ...]], Any] = {}
 
@@ -33,14 +37,20 @@ def get_version() -> str:
 def get_spirv_dir() -> str:
     if runtime.spirv_dir and Path(runtime.spirv_dir).is_dir():
         return runtime.spirv_dir
+    candidates = [
+        _PKG_ROOT / "shaders",
+        Path(native.__file__).resolve().parent / "shaders",
+    ]
     d = native.default_spirv_dir()
-    if d and Path(d).is_dir():
-        return d
-    for cand in [
+    if d:
+        candidates.append(Path(d))
+    candidates.extend([
         _REPO_ROOT / "build-x86" / "shaders",
         _REPO_ROOT / "build" / "shaders",
         Path("/usr/local/share/vkrobo/shaders"),
-    ]:
+        Path("/usr/share/vkrobo/shaders"),
+    ])
+    for cand in candidates:
         if cand.is_dir():
             return str(cand)
     return d
@@ -117,7 +127,7 @@ def load_robot_artifact_auto(
     # pre-exported artifact directory: assets/artifacts/<config_stem>/robot_data_manifest.json
     raw_path = Path(str(robot))
     if urdf_path is None and not tool_frames and not raw_path.is_file() and raw_path.parent == Path("."):
-        bundled = _REPO_ROOT / "assets" / "artifacts" / raw_path.stem
+        bundled = Path(get_assets_path()) / "artifacts" / raw_path.stem
         if (bundled / "robot_data_manifest.json").is_file():
             art = _load_artifact_dir(bundled)
             _ARTIFACT_CACHE[key] = art

@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68.0"]
-build-backend = "setuptools.build_meta"
+requires = ["scikit-build-core>=0.10", "pybind11>=2.11"]
+build-backend = "scikit_build_core.build"
 
 [project]
 name = "vkrobo"
@@ -18,6 +18,20 @@ dependencies = [
 scipy = ["scipy>=1.10"]
 test = ["pytest>=7.0", "scipy>=1.10"]
 
-[tool.setuptools.packages.find]
-where = ["python"]
-include = ["vkrobo*"]
+[tool.scikit-build]
+cmake.version = ">=3.22"
+cmake.build-type = "Release"
+cmake.args = [
+    "-DVKROBO_ENABLE_VULKAN=ON",
+    "-DVKROBO_COMPILE_SHADERS=ON",
+    "-DVKROBO_BUILD_TESTS=OFF",
+    "-DVKROBO_BUILD_GOLDEN_TESTS=OFF",
+    "-DVKROBO_BUILD_PYTHON=ON",
+]
+wheel.packages = ["python/vkrobo"]
+sdist.exclude = [
+    "build*",
+    "dist",
+    "tests/golden",
+    ".pytest_cache",
+]

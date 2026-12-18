@@ -6,19 +6,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
+_PKG_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def _resolve_assets_dir() -> Path:
+    pkg_assets = _PKG_ROOT / "assets"
+    if pkg_assets.is_dir():
+        return pkg_assets
+    return _REPO_ROOT / "assets"
+
+
 def get_assets_path() -> str:
-    return str(_REPO_ROOT / "assets")
+    return str(_resolve_assets_dir())
 
 
 def get_robot_configs_path() -> str:
-    return str(_REPO_ROOT / "assets" / "configs")
+    return str(_resolve_assets_dir() / "configs")
 
 
 def get_world_configs_path() -> str:
-    return str(_REPO_ROOT / "assets" / "configs" / "scene")
+    return str(_resolve_assets_dir() / "configs" / "scene")
 
 
 def get_scene_configs_path() -> str:
