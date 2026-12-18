@@ -17,7 +17,7 @@ from vkrobo.inverse_kinematics import InverseKinematics, InverseKinematicsCfg
 from vkrobo.kinematics import Kinematics, KinematicsCfg, KinematicsState
 from vkrobo.scene import Scene, SceneData
 from vkrobo.trajectory_optimizer import TrajectoryOptimizerResult
-from vkrobo.types import DeviceCfg, GoalToolPose, JointState, Pose, SplineLayout, ToolPoseCriteria
+from vkrobo.types import DeviceCfg, GoalToolPose, JointState, Pose, SplineLayout
 
 
 @dataclass

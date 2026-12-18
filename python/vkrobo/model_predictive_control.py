@@ -7,14 +7,13 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 import numpy as np
 
 from vkrobo._native import as_f32, native
 from vkrobo.kinematics import KinematicsState
 from vkrobo.motion_planner import MotionPlanner, MotionPlannerCfg
-from vkrobo.scene import Scene
 from vkrobo.types import DeviceCfg, GoalToolPose, JointState, Pose
 
 
@@ -257,6 +256,7 @@ class ModelPredictiveControl:
         ori_err = np.array([0.0], dtype=np.float32)
         if self._goal_pos is not None:
             fk = self.compute_kinematics(next_act)
+            assert fk.tool_poses is not None
             ee_p = fk.tool_poses.position[0, 0, :, :]
             ee_q = fk.tool_poses.quaternion[0, 0, :, :]
             pos_err = np.array([float(np.max(np.linalg.norm(ee_p - self._goal_pos, axis=-1)))], dtype=np.float32)

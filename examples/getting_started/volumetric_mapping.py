@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from vkrobo.perception import FilterDepth, Mapper, MapperCfg
-from vkrobo.scene import Cuboid, Scene, SceneData
+from vkrobo.scene import Cuboid, SceneData
 from vkrobo.types import CameraObservation, Pose
 
 

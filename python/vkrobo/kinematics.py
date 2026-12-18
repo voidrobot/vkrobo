@@ -202,6 +202,7 @@ class Kinematics:
 
     def get_link_poses(self, joint_position: np.ndarray, query_link_names: List[str]) -> Pose:
         st = self.compute_kinematics(joint_position)
+        assert st.tool_poses is not None
         if len(query_link_names) == 1:
             return st.tool_poses.get_link_pose(query_link_names[0])
         poses = [st.tool_poses.get_link_pose(ln) for ln in query_link_names]

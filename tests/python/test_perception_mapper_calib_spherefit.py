@@ -15,8 +15,6 @@ from vkrobo.perception import (
     PoseDetector,
     RobotMesh,
     RobotSegmenter,
-    SDFDetectorCfg,
-    SDFPoseDetector,
 )
 from vkrobo.scene import Mesh
 from vkrobo.sphere_fit import SphereFitType, estimate_sphere_count, fit_spheres_to_mesh

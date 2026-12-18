@@ -4,13 +4,13 @@
 
 from __future__ import annotations
 
-from typing import List
+from typing import Any, List
 
 import numpy as np
 
 from vkrobo.motion_planner import MotionPlanner, MotionPlannerCfg
 from vkrobo.trajectory_optimizer import TrajectoryOptimizerResult
-from vkrobo.types import GoalToolPose, JointState
+from vkrobo.types import GoalToolPose, JointState, Pose
 
 
 class BatchMotionPlanner(MotionPlanner):
@@ -22,20 +22,26 @@ class BatchMotionPlanner(MotionPlanner):
 
     def plan_pose(
         self,
-        goal_tool_poses: GoalToolPose,
+        goal_tool_poses: GoalToolPose | Pose,
         current_state: JointState,
+        use_implicit_goal: bool = True,
         max_attempts: int = 1,
-        success_ratio: float = 1.0,
         enable_graph_attempt: int = 0,
+        tool_relative_transform_target: Any = None,
         finetune_attempts: int = 1,
         outer_iterations: int = 1,
-        **kwargs,
+        success_ratio: float = 1.0,
+        **kwargs: Any,
     ) -> TrajectoryOptimizerResult:
+        if isinstance(goal_tool_poses, Pose):
+            goal_tool_poses = GoalToolPose.from_poses({self.tool_frames[0]: goal_tool_poses})
         B = goal_tool_poses.batch_size
         if B == 1:
             return super().plan_pose(
                 goal_tool_poses, current_state,
+                use_implicit_goal=use_implicit_goal,
                 max_attempts=max_attempts, enable_graph_attempt=enable_graph_attempt,
+                tool_relative_transform_target=tool_relative_transform_target,
                 finetune_attempts=finetune_attempts, outer_iterations=outer_iterations,
             )
         results: List[TrajectoryOptimizerResult] = []

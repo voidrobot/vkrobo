@@ -126,14 +126,14 @@ S5_OBSTACLES: List[BoxObstacle] = S2_OBSTACLES
 # 8 reachable 6-DoF panda_hand poses (top-down / angled grasp orientations, wxyz)
 # around the cluttered pillars and top bar.
 S5_POSE_TASKS: List[PoseTask] = [
-    PoseTask("s5_1", Q_HOME, (0.45, -0.22, 0.45, 0.0, 1.0, 0.0, 0.0)),
-    PoseTask("s5_2", Q_HOME, (0.45,  0.22, 0.45, 0.0, 1.0, 0.0, 0.0)),
-    PoseTask("s5_3", Q_HOME, (0.55, -0.18, 0.35, 0.0, 1.0, 0.0, 0.0)),
-    PoseTask("s5_4", Q_HOME, (0.55,  0.18, 0.55, 0.0, 1.0, 0.0, 0.0)),
-    PoseTask("s5_5", Q_HOME, (0.35, -0.42, 0.42, 0.0, 0.9239, -0.3827, 0.0)),
-    PoseTask("s5_6", Q_HOME, (0.35,  0.42, 0.42, 0.0, 0.9239,  0.3827, 0.0)),
-    PoseTask("s5_7", Q_HOME, (0.52,  0.00, 0.62, 0.0, 1.0, 0.0, 0.0)),
-    PoseTask("s5_8", Q_HOME, (0.28,  0.00, 0.60, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_1", tuple(Q_HOME), (0.45, -0.22, 0.45, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_2", tuple(Q_HOME), (0.45,  0.22, 0.45, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_3", tuple(Q_HOME), (0.55, -0.18, 0.35, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_4", tuple(Q_HOME), (0.55,  0.18, 0.55, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_5", tuple(Q_HOME), (0.35, -0.42, 0.42, 0.0, 0.9239, -0.3827, 0.0)),
+    PoseTask("s5_6", tuple(Q_HOME), (0.35,  0.42, 0.42, 0.0, 0.9239,  0.3827, 0.0)),
+    PoseTask("s5_7", tuple(Q_HOME), (0.52,  0.00, 0.62, 0.0, 1.0, 0.0, 0.0)),
+    PoseTask("s5_8", tuple(Q_HOME), (0.28,  0.00, 0.60, 0.0, 1.0, 0.0, 0.0)),
 ]
 
 # ---------------------------------------------------------------------------

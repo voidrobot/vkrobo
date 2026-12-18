@@ -530,8 +530,7 @@ bool load_robot_from_urdf(
     auto it = children_of.find(cur);
     if (it == children_of.end()) continue;
     for (const ParsedJoint* j : it->second) {
-      if (link_to_idx.find(j->child) == link_to_idx.end()) {
-        link_to_idx[j->child] = static_cast<int>(ordered_links.size());
+      if (link_to_idx.try_emplace(j->child, static_cast<int>(ordered_links.size())).second) {
         ordered_links.push_back(j->child);
         parent_joint_of[j->child] = j;
       }
@@ -565,6 +564,10 @@ bool load_robot_from_urdf(
   out = RobotArtifact{};
   out.num_links = L;
   out.num_dof = D;
+  out.base_link = ordered_links[0];
+  out.link_names = ordered_links;
+  out.joint_names.reserve(static_cast<std::size_t>(D));
+  for (int d = 0; d < D; ++d) out.joint_names.push_back(active_joints[d]->name);
   out.fixed_transforms.assign(static_cast<std::size_t>(L) * 12u, 0.0f);
   out.joint_map_type.assign(static_cast<std::size_t>(L), -1);
   out.joint_map.assign(static_cast<std::size_t>(L), -1);
@@ -675,9 +678,11 @@ bool load_robot_from_urdf(
         return false;
       }
       out.tool_frame_map.push_back(it->second);
+      out.tool_frames.push_back(tf);
     }
   } else {
     out.tool_frame_map.push_back(L - 1);
+    out.tool_frames.push_back(ordered_links[L - 1]);
   }
   out.num_tool_frames = static_cast<std::int32_t>(out.tool_frame_map.size());
 

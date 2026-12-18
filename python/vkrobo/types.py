@@ -263,6 +263,7 @@ class Pose:
         return M
 
     def to_list(self, q_xyzw: bool = False) -> List[float]:
+        assert self.position is not None and self.quaternion is not None
         p = self.position.reshape(-1, 3)[0]
         q = self.quaternion.reshape(-1, 4)[0]
         if q_xyzw:
@@ -292,6 +293,7 @@ class Pose:
         return Pose(position=pos.astype(np.float32), quaternion=_quat_normalize(quat), name=self.name)
 
     def transform_points(self, points: np.ndarray) -> np.ndarray:
+        assert self.position is not None
         pts = as_f32(points)
         R = self.get_rotation_matrix()
         if pts.ndim == 2 and R.ndim == 3 and R.shape[0] == 1:
@@ -299,6 +301,7 @@ class Pose:
         return (np.einsum("...ij,...nj->...ni", R, pts) + self.position[..., None, :]).astype(np.float32)
 
     def linear_distance(self, other: "Pose") -> np.ndarray:
+        assert self.position is not None and other.position is not None
         return np.linalg.norm(self.position - other.position, axis=-1).astype(np.float32)
 
     def angular_distance(self, other: "Pose") -> np.ndarray:
@@ -691,14 +694,14 @@ class ToolPoseCriteria:
     @classmethod
     def track_position(cls, xyz=(1.0, 1.0, 1.0), *, error_frame=PoseErrorFrame.WORLD,
                        device_cfg: Optional[DeviceCfg] = None) -> "ToolPoseCriteria":
-        return cls(xyz=tuple(float(v) for v in xyz), rpy=(0.0, 0.0, 0.0),
+        return cls(xyz=(float(xyz[0]), float(xyz[1]), float(xyz[2])), rpy=(0.0, 0.0, 0.0),
                    error_frame=error_frame, device_cfg=device_cfg or DeviceCfg())
 
     @classmethod
     def track_orientation(cls, rpy=(0.001, 0.001, 0.001), non_terminal_scale: float = 1.0, *,
                           error_frame=PoseErrorFrame.WORLD,
                           device_cfg: Optional[DeviceCfg] = None) -> "ToolPoseCriteria":
-        return cls(xyz=(0.0, 0.0, 0.0), rpy=tuple(float(v) for v in rpy),
+        return cls(xyz=(0.0, 0.0, 0.0), rpy=(float(rpy[0]), float(rpy[1]), float(rpy[2])),
                    non_terminal_scale=float(non_terminal_scale),
                    error_frame=error_frame, device_cfg=device_cfg or DeviceCfg())
 
@@ -706,7 +709,8 @@ class ToolPoseCriteria:
     def track_pose(cls, xyz=(1.0, 1.0, 1.0), rpy=(1.0, 1.0, 1.0), non_terminal_scale: float = 0.1, *,
                    error_frame=PoseErrorFrame.WORLD,
                    device_cfg: Optional[DeviceCfg] = None) -> "ToolPoseCriteria":
-        return cls(xyz=tuple(float(v) for v in xyz), rpy=tuple(float(v) for v in rpy),
+        return cls(xyz=(float(xyz[0]), float(xyz[1]), float(xyz[2])),
+                   rpy=(float(rpy[0]), float(rpy[1]), float(rpy[2])),
                    non_terminal_scale=float(non_terminal_scale),
                    error_frame=error_frame, device_cfg=device_cfg or DeviceCfg())
 

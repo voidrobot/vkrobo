@@ -50,7 +50,7 @@ def write_checkerboard_png(path: Path, size: int = 256) -> None:
 
 def create_checker_ground_plane(stage, texture_path: Path) -> None:
     """Create a 10m x 10m offline ground plane mesh with subtle checkerboard PBR material."""
-    from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade, Vt
+    from pxr import Sdf, UsdGeom, UsdPhysics, UsdShade, Vt
 
     write_checkerboard_png(texture_path)
 
@@ -439,13 +439,14 @@ def main() -> int:
                 franka.apply_action(ArticulationAction(joint_positions=q_cmd))
                 if pose_idx != prev_pose_idx:
                     prev_pose_idx = pose_idx
-                    if target_marker is not None and golden_goal_pos is not None:
-                        target_marker.set_world_pose(position=golden_goal_pos[pose_idx].astype(np.float64))
-                    print(
-                        f"[vkrobo-sim] Golden IK Pose #{pose_idx + 1}/{num_poses} "
-                        f"goal_xyz={np.round(golden_goal_pos[pose_idx], 4).tolist()}",
-                        flush=True,
-                    )
+                    if golden_goal_pos is not None:
+                        if target_marker is not None:
+                            target_marker.set_world_pose(position=golden_goal_pos[pose_idx].astype(np.float64))
+                        print(
+                            f"[vkrobo-sim] Golden IK Pose #{pose_idx + 1}/{num_poses} "
+                            f"goal_xyz={np.round(golden_goal_pos[pose_idx], 4).tolist()}",
+                            flush=True,
+                        )
 
             world.step(render=(not args.headless) or (not args.disable_ros2))
             step += 1

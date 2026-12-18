@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from vkrobo._native import native
 from vkrobo.config_io import load_yaml, write_yaml
+from vkrobo.content import get_assets_path
 from vkrobo.robot_parser import UrdfRobotParser
 from vkrobo.sphere_fit import SphereFitMetrics, SphereFitType, fit_spheres_to_mesh
 
@@ -36,10 +37,26 @@ class RobotBuilder:
 
     @classmethod
     def from_config(cls, config_path: str | Path) -> "RobotBuilder":
-        data = load_yaml(config_path)
+        cfg_p = Path(config_path)
+        data = load_yaml(cfg_p)
         kin = data.get("robot_cfg", data).get("kinematics", {})
-        urdf = kin.get("urdf_path")
-        asset = kin.get("asset_root_path")
+        raw_urdf = kin.get("urdf_path")
+        if not raw_urdf:
+            raise ValueError(f"Robot config {cfg_p} does not specify kinematics.urdf_path")
+        urdf: Optional[Path] = None
+        for cand in (
+            Path(raw_urdf),
+            cfg_p.parent / raw_urdf,
+            Path(get_assets_path()) / "robots" / str(raw_urdf).replace("robot/", "", 1),
+            Path(get_assets_path()) / raw_urdf,
+        ):
+            if cand.is_file():
+                urdf = cand
+                break
+        if urdf is None:
+            raise FileNotFoundError(f"URDF '{raw_urdf}' referenced by {cfg_p} not found")
+        raw_asset = kin.get("asset_root_path")
+        asset = Path(raw_asset) if raw_asset and Path(raw_asset).is_dir() else urdf.parent
         ee = [kin["ee_link"]] if kin.get("ee_link") else None
         b = cls(urdf_path=urdf, asset_path=asset, tool_frames=ee)
         if isinstance(kin.get("collision_spheres"), dict):

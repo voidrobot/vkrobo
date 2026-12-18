@@ -218,7 +218,7 @@ inline float point_aabb_dist_sq(const Vec3& p, const BvhNode& n) noexcept {
 }
 
 inline Vec3 fetch_feature_normal(const MeshTriNormals& tn, int feature) noexcept {
-  const float* src = tn.n_face;
+  const float* src = nullptr;
   switch (feature) {
     case 1: src = tn.n_v0; break;
     case 2: src = tn.n_v1; break;

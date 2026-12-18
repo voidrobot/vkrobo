@@ -13,7 +13,7 @@ from vkrobo.kinematics import KinematicsCfg
 from vkrobo.scene import Cuboid, Scene
 from vkrobo.trajectory_optimizer import TrajectoryOptimizer, TrajectoryOptimizerCfg
 from vkrobo.trajectory_timeopt import TrajectoryTimeOpt, TrajectoryTimeOptCfg
-from vkrobo.types import DeviceCfg, GoalToolPose, JointState
+from vkrobo.types import DeviceCfg, JointState
 
 
 def test_collision_checker_self_and_scene() -> None:

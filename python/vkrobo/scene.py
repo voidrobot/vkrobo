@@ -16,7 +16,7 @@ from vkrobo.config_io import load_yaml
 from vkrobo.types import DeviceCfg, Pose
 
 
-def _pose_to_pos_quat(pose: Optional[Sequence[float]]) -> Tuple[List[float], List[float]]:
+def _pose_to_pos_quat(pose: Optional[Pose | Sequence[float]]) -> Tuple[List[float], List[float]]:
     if pose is None:
         return [0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]
     if isinstance(pose, Pose):
@@ -47,6 +47,7 @@ class Obstacle:
             self.pose = [float(x) for x in self.pose]
 
     def get_transform_matrix(self) -> np.ndarray:
+        assert self.pose is not None
         return Pose.from_list(self.pose).get_matrix()[0]
 
 
@@ -66,6 +67,7 @@ class Sphere(Obstacle):
             self.pose = [p[0], p[1], p[2], 1.0, 0.0, 0.0, 0.0]
         super().__post_init__()
         if self.position is None:
+            assert self.pose is not None
             self.position = list(self.pose[:3])
 
 
@@ -120,9 +122,11 @@ class VoxelGrid(Obstacle):
         if self.feature_tensor is not None and np.asarray(self.feature_tensor).ndim == 3:
             s = np.asarray(self.feature_tensor).shape
             return int(s[0]), int(s[1]), int(s[2])
-        return tuple(max(1, int(round(d / self.voxel_size))) for d in self.dims)
+        g = [max(1, int(round(d / self.voxel_size))) for d in self.dims]
+        return g[0], g[1], g[2]
 
     def clone(self) -> "VoxelGrid":
+        assert self.pose is not None
         return VoxelGrid(
             name=self.name,
             pose=list(self.pose),
@@ -241,29 +245,29 @@ class Scene:
         if runtime is not None:
             rt.clear()
         handles: Dict[str, Any] = {}
-        for ob in self.cuboid or []:
-            pos, quat = _pose_to_pos_quat(ob.pose)
-            handles[ob.name] = rt.add_cuboid(pos, quat, [float(d) for d in ob.dims])
-        for ob in self.sphere or []:
-            pos, _ = _pose_to_pos_quat(ob.pose)
-            handles[ob.name] = rt.add_sphere(pos, float(ob.radius))
-        for ob in self.capsule or []:
-            pos, quat = _pose_to_pos_quat(ob.pose)
-            handles[ob.name] = rt.add_capsule(pos, quat, [float(x) for x in ob.base],
-                                              [float(x) for x in ob.tip], float(ob.radius))
-        for ob in self.cylinder or []:
-            pos, quat = _pose_to_pos_quat(ob.pose)
-            handles[ob.name] = rt.add_cylinder(pos, quat, float(ob.radius), float(ob.height))
-        for ob in self.mesh or []:
-            pos, quat = _pose_to_pos_quat(ob.pose)
-            verts, faces = ob.get_mesh_data()
-            handles[ob.name] = rt.add_mesh(pos, quat, verts, faces)
-        for ob in self.voxel or []:
-            if ob.feature_tensor is not None:
-                pos, quat = _pose_to_pos_quat(ob.pose)
-                arr = as_f32(ob.feature_tensor)
-                nx, ny, nz = ob.get_grid_shape()
-                handles[ob.name] = rt.add_voxel_grid(pos, quat, nx, ny, nz, float(ob.voxel_size), arr.reshape(-1))
+        for cub in self.cuboid or []:
+            pos, quat = _pose_to_pos_quat(cub.pose)
+            handles[cub.name] = rt.add_cuboid(pos, quat, [float(d) for d in cub.dims])
+        for sph in self.sphere or []:
+            pos, _ = _pose_to_pos_quat(sph.pose)
+            handles[sph.name] = rt.add_sphere(pos, float(sph.radius))
+        for cap in self.capsule or []:
+            pos, quat = _pose_to_pos_quat(cap.pose)
+            handles[cap.name] = rt.add_capsule(pos, quat, [float(x) for x in cap.base],
+                                               [float(x) for x in cap.tip], float(cap.radius))
+        for cyl in self.cylinder or []:
+            pos, quat = _pose_to_pos_quat(cyl.pose)
+            handles[cyl.name] = rt.add_cylinder(pos, quat, float(cyl.radius), float(cyl.height))
+        for msh in self.mesh or []:
+            pos, quat = _pose_to_pos_quat(msh.pose)
+            verts, faces = msh.get_mesh_data()
+            handles[msh.name] = rt.add_mesh(pos, quat, verts, faces)
+        for vox in self.voxel or []:
+            if vox.feature_tensor is not None:
+                pos, quat = _pose_to_pos_quat(vox.pose)
+                arr = as_f32(vox.feature_tensor)
+                nx, ny, nz = vox.get_grid_shape()
+                handles[vox.name] = rt.add_voxel_grid(pos, quat, nx, ny, nz, float(vox.voxel_size), arr.reshape(-1))
         return rt, handles
 
 

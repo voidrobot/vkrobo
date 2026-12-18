@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from vkrobo.kinematics import KinematicsCfg
 from vkrobo.servo import JointTargetServo

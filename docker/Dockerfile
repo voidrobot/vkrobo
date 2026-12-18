@@ -17,13 +17,17 @@ ENV RMW_IMPLEMENTATION=rmw_fastrtps_cpp
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     ca-certificates \
+    clang-tidy \
     cmake \
+    cppcheck \
     curl \
     g++-aarch64-linux-gnu \
+    gcovr \
     git \
     glslang-tools \
     glslc \
     gnupg \
+    lcov \
     libvulkan-dev \
     lsb-release \
     mesa-vulkan-drivers \
@@ -33,13 +37,34 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-colcon-common-extensions \
     python3-dev \
     python3-numpy \
+    python3-pip \
     python3-pytest \
     python3-scipy \
+    python3-venv \
     python3-yaml \
     ros-jazzy-rmw-fastrtps-cpp \
     ros-jazzy-rosbag2-storage-sqlite3 \
+    valgrind \
     vulkan-tools \
     vulkan-validationlayers \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh \
+    && uv pip install --system --break-system-packages \
+        coverage \
+        lizard \
+        mutmut \
+        mypy \
+        pytest-cov \
+        radon \
+        ruff
+
+ARG MULL_VERSION=0.39.2
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    clang-18 \
+    && curl -fsSL "https://github.com/mull-project/mull/releases/download/${MULL_VERSION}/Mull-${MULL_VERSION}-ubuntu-amd64-24.04.deb" -o /tmp/mull.deb \
+    && curl -fsSL "https://github.com/mull-project/mull/releases/download/${MULL_VERSION}/Mull-18-${MULL_VERSION}-LLVM-18.1.3-ubuntu-amd64-24.04.deb" -o /tmp/mull-18.deb \
+    && apt-get install -y --no-install-recommends /tmp/mull.deb /tmp/mull-18.deb \
+    && rm -f /tmp/mull.deb /tmp/mull-18.deb \
     && rm -rf /var/lib/apt/lists/*
 
 RUN echo "source /opt/ros/jazzy/setup.bash" >> /etc/bash.bashrc
@@ -73,12 +98,7 @@ RUN curl -fsSL "${CUDA_KEYRING_URL}" -o /tmp/cuda-keyring.deb \
     && echo "deb [signed-by=/usr/share/keyrings/nvidia-isaac-ros.gpg] https://isaac.download.nvidia.com/isaac-ros/${ISAAC_ROS_RELEASE} noble main" \
         > /etc/apt/sources.list.d/nvidia-isaac-ros.list \
     && apt-get update \
-    && apt-get install -y --no-install-recommends \
-        python3-dev \
-        python3-pip \
-        python3-venv \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace/vkrobo
 

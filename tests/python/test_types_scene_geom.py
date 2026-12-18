@@ -20,18 +20,14 @@ from vkrobo.config_io import (
     write_yaml,
 )
 from vkrobo.logging import log_and_raise, setup_logger
-from vkrobo.scene import Capsule, Cuboid, Cylinder, Mesh, Scene, SceneData, Sphere, VoxelGrid
+from vkrobo.scene import Capsule, Cylinder, Scene, SceneData, Sphere
 from vkrobo.types import (
-    CameraObservation,
-    DeviceCfg,
     GoalToolPose,
     JointState,
-    LidarObservation,
     Pose,
     PoseErrorFrame,
     SequenceGoalToolPose,
     SplineLayout,
-    ToolPose,
     ToolPoseCriteria,
 )
 

@@ -9,7 +9,7 @@ import numpy as np
 from vkrobo.batch_motion_planner import BatchMotionPlanner
 from vkrobo.model_predictive_control import ModelPredictiveControl, ModelPredictiveControlCfg
 from vkrobo.motion_planner import MotionPlanner, MotionPlannerCfg
-from vkrobo.motion_retargeter import MotionRetargeter, MotionRetargeterCfg, SequenceGoalToolPose
+from vkrobo.motion_retargeter import MotionRetargeter, MotionRetargeterCfg
 from vkrobo.optim import (
     EvolutionStrategies,
     EvolutionStrategiesCfg,

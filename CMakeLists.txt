@@ -328,6 +328,15 @@ if(VKROBO_BUILD_TESTS AND BUILD_TESTING)
             "${VKROBO_SPIRV_DIR}"
   )
 
+  add_executable(vkrobo_qa_hardening_core_test vkrobo/tests/qa_hardening_core_test.cpp)
+  target_link_libraries(vkrobo_qa_hardening_core_test PRIVATE vkrobo::vkrobo)
+  add_test(
+    NAME vkrobo_qa_hardening_core_test
+    COMMAND vkrobo_qa_hardening_core_test
+            "${VKROBO_FRANKA_ARTIFACT}"
+            "${VKROBO_SPIRV_DIR}"
+  )
+
   add_executable(vkrobo_ab_bench vkrobo/tools/vkrobo_ab_bench.cpp)
   target_link_libraries(vkrobo_ab_bench PRIVATE vkrobo::vkrobo)
 

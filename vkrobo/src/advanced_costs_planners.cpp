@@ -65,7 +65,7 @@ inline Vec3 cross3(const Vec3& a, const Vec3& b) noexcept {
   return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
 }
 
-bool solve_spd(std::vector<double> A, const std::vector<double>& b, int n, std::vector<double>& x) {
+bool solve_spd(const std::vector<double>& A, const std::vector<double>& b, int n, std::vector<double>& x) {
   std::vector<double> L(static_cast<std::size_t>(n * n), 0.0);
   for (int i = 0; i < n; ++i) {
     for (int j = 0; j <= i; ++j) {

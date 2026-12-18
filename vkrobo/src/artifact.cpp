@@ -39,10 +39,10 @@ struct JsonValue {
   double as_number() const { return std::get<double>(data); }
 
   const JsonValue* find(const std::string& key) const noexcept {
-    if (!is_object()) return nullptr;
-    const auto& obj = as_object();
-    const auto it = obj.find(key);
-    return (it == obj.end()) ? nullptr : &it->second;
+    const auto* obj = std::get_if<Object>(&data);
+    if (obj == nullptr) return nullptr;
+    const auto it = obj->find(key);
+    return (it == obj->end()) ? nullptr : &it->second;
   }
 };
 

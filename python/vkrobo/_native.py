@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -15,7 +14,7 @@ from vkrobo.config_io import load_yaml
 from vkrobo.content import get_assets_path, get_robot_configs_path, get_scene_configs_path
 
 try:
-    from vkrobo import _vkrobo_native as native
+    from vkrobo import _vkrobo_native as native  # type: ignore[attr-defined]
 except ImportError:
     try:
         import _vkrobo_native as native

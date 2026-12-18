@@ -325,8 +325,8 @@ def run_benchmark(host_ip: Optional[str], port: int, out_path: str) -> Dict[str,
 
     s5_times, s5_lens, s5_accs, s5_jerks = [], [], [], []
     s5_ok = 0
-    for task in S5_POSE_TASKS:
-        ok, ms, traj, dt = _plan_pose_task(planner5, task)
+    for ptask in S5_POSE_TASKS:
+        ok, ms, traj, dt = _plan_pose_task(planner5, ptask)
         if ok:
             s5_ok += 1
             s5_times.append(ms)

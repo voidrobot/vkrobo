@@ -366,15 +366,15 @@ def export_robot_artifact(
         for jn in cspace_joint_names:
             if jn in lock_joints:
                 continue
-            j = urdf_joints.get(jn)
-            if j is None or j["type"] == "fixed" or j["mimic"] is not None:
+            jnt = urdf_joints.get(jn)
+            if jnt is None or jnt["type"] == "fixed" or jnt["mimic"] is not None:
                 continue
             active_joint_names.append(jn)
     else:
         for ln in link_names[1:]:
-            j = parent_joint_of[ln]
-            if j is not None and j["type"] != "fixed" and j["name"] not in lock_joints and j["mimic"] is None:
-                active_joint_names.append(j["name"])
+            jnt = parent_joint_of[ln]
+            if jnt is not None and jnt["type"] != "fixed" and jnt["name"] not in lock_joints and jnt["mimic"] is None:
+                active_joint_names.append(jnt["name"])
 
     active_joint_idx = {jn: i for i, jn in enumerate(active_joint_names)}
     L = len(link_names)
@@ -395,8 +395,9 @@ def export_robot_artifact(
 
     for l_idx in range(1, L):
         lname = link_names[l_idx]
-        j = parent_joint_of[lname]
-        assert j is not None
+        j_opt = parent_joint_of[lname]
+        assert j_opt is not None
+        j = j_opt
         link_map[l_idx] = link_index[j["parent"]]
         if j.get("quat_wxyz") is not None:
             rot = quat_wxyz_to_matrix(j["quat_wxyz"])
@@ -517,11 +518,11 @@ def export_robot_artifact(
     sc_pairs: list[list[int]] = []
     for i in range(S):
         la = sphere_link_names[i]
-        for j in range(i + 1, S):
-            lb = sphere_link_names[j]
+        for k in range(i + 1, S):
+            lb = sphere_link_names[k]
             if la == lb or (la, lb) in sc_ignore:
                 continue
-            sc_pairs.append([i, j])
+            sc_pairs.append([i, k])
 
     # Joint bounds & default joint position
     pos_bounds = np.zeros((2, D), dtype=np.float32)

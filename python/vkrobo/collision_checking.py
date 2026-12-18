@@ -82,6 +82,7 @@ class RobotCollisionChecker:
         self, q: np.ndarray | JointState, env_query_idx: Any = None
     ) -> Tuple[np.ndarray, np.ndarray]:
         st = self.get_kinematics(q)
+        assert st.robot_spheres is not None
         sph = st.robot_spheres.reshape(-1, int(self.artifact.num_spheres), 4)
         world_d = self.get_collision_distance(sph, env_query_idx)
         self_d = self.get_self_collision_distance(sph)

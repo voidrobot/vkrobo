@@ -7,11 +7,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from vkrobo._native import as_f32, as_i32, as_u8, create_backend, load_robot_artifact_auto, native
+from vkrobo._native import as_f32, as_u8, create_backend, load_robot_artifact_auto, native
 from vkrobo.kinematics import Kinematics
 from vkrobo.scene import Mesh, Scene, SceneData, VoxelGrid
 from vkrobo.types import CameraObservation, DeviceCfg, LidarObservation, Pose
@@ -213,8 +213,10 @@ class Mapper:
         self._native.clear_static_channel()
         sc = scene.scene if isinstance(scene, SceneData) else scene
         for c in sc.cuboid or []:
+            assert c.pose is not None
             self._native.stamp_cuboid(c.pose[:3], c.pose[3:7], [float(x) for x in c.dims])
         for s in sc.sphere or []:
+            assert s.pose is not None
             self._native.stamp_sphere(s.pose[:3], float(s.radius))
 
     def compute_esdf(self, esdf_origin: Optional[List[float]] = None) -> VoxelGrid:
@@ -351,6 +353,7 @@ class RobotMesh:
 
     def update(self, joint_angles: np.ndarray) -> None:
         st = self.kinematics.compute_kinematics(as_f32(joint_angles))
+        assert st.robot_spheres is not None
         sph = st.robot_spheres.reshape(-1, 4)
         vs, fs = [], []
         v_off = 0

@@ -10,7 +10,7 @@ from typing import Dict
 import numpy as np
 
 from vkrobo.motion_retargeter import MotionRetargeter, MotionRetargeterCfg, SequenceGoalToolPose
-from vkrobo.types import JointState, ToolPoseCriteria
+from vkrobo.types import ToolPoseCriteria
 
 
 def _build_tool_pose_criteria(ik_map: Dict[str, dict]) -> Dict[str, ToolPoseCriteria]:
