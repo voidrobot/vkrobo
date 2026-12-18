@@ -25,13 +25,11 @@ cmake.args = [
     "-DVKROBO_ENABLE_VULKAN=ON",
     "-DVKROBO_COMPILE_SHADERS=ON",
     "-DVKROBO_BUILD_TESTS=OFF",
-    "-DVKROBO_BUILD_GOLDEN_TESTS=OFF",
     "-DVKROBO_BUILD_PYTHON=ON",
 ]
 wheel.packages = ["python/vkrobo"]
 sdist.exclude = [
     "build*",
     "dist",
-    "tests/golden",
     ".pytest_cache",
 ]

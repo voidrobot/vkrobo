@@ -12,7 +12,7 @@ Designed for deploying cuRobo's service-robot motion generation stack on embedde
 - **Zero CUDA / PyTorch / Warp**: Single C++17 core (`libvkrobo`) with 27 offline-compiled GLSL 450 → SPIR-V shaders and a CPU/NEON + Vulkan hybrid backend.
 - **Embedded Vulkan 1.3 Ready**: Verified on Qualcomm Dragonwing QCS8275 / Adreno A623 (Arduino VENTUNO Q) and desktop Vulkan 1.3 GPUs.
 - **Multi-Language API**: Native C++17 headers, minimal C ABI (`vkrobo/c_api.h`), and a `pybind11` + NumPy/DLPack Python package (`vkrobo.*`) compatible with cuRobo `v0.9.0`.
-- **Parity Verified**: 21 CTest suites, 93 `pytest` tests, and 15-domain live A/B suites validated against cuRobo `v0.9.0` (`42498cf`).
+- **Parity Verified**: Validated against cuRobo `v0.9.0` (`42498cf`) with 12 product CTest suites and 93 `pytest` unit tests included in-repo.
 
 ## Capabilities
 
@@ -61,7 +61,6 @@ PYTHONPATH=python:build pytest -v tests/python
 ```
 
 - CPU-only / no-Python builds: pass `-DVKROBO_ENABLE_VULKAN=OFF -DVKROBO_BUILD_PYTHON=OFF`.
-- Clean release builds without golden fixtures: pass `-DVKROBO_BUILD_GOLDEN_TESTS=OFF` (`tests/golden/` and `tests/ab/` are not required at runtime).
 
 ### Docker Environment (Optional)
 
@@ -118,7 +117,7 @@ vkrobo/       # C++17 headers/src (libvkrobo.so), 27 GLSL shaders, pybind11 bind
 python/       # cuRobo-compatible Python package (vkrobo.*, packaged via scikit-build-core)
 examples/     # 14 ported examples (getting_started, guides, reference) + optional demos (demos/ros2_isaac_sim)
 benchmarks/   # Comparative benchmark suites (moveit2/)
-tests/        # pytest suites (tests/python), live A/B suite (tests/ab), optional golden fixtures (tests/golden)
+tests/        # Python unit test suite (tests/python, 93 pytest tests)
 assets/       # Robot URDFs, YAML/XRDF configs, bundled vkrobo_artifact_v1 artifacts
 docker/       # ROS 2 Jazzy, Isaac ROS A/B, and Isaac Sim 6.2.0 Docker Compose environments
 tools/        # CUDA-free offline robot artifact exporter (export_vkrobo_artifact.py)
